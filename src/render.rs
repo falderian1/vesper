@@ -1,0 +1,567 @@
+//! Software renderer: terminal grid -> premultiplied ARGB8888 pixels.
+
+use crate::font::{self, FontSet};
+use crate::term::{A_BOLD, A_DIM, A_HIDDEN, A_ITALIC, A_REVERSE, A_STRIKE, A_UNDERLINE, C_DEFAULT, C_INDEXED, C_KIND_MASK, C_RGB, Terminal};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    pub fn contains(&self, px: f64, py: f64) -> bool {
+        px >= self.x as f64 && py >= self.y as f64 && px < (self.x + self.w) as f64 && py < (self.y + self.h) as f64
+    }
+    pub fn intersect(&self, o: &Rect) -> Rect {
+        let x0 = self.x.max(o.x);
+        let y0 = self.y.max(o.y);
+        let x1 = (self.x + self.w).min(o.x + o.w);
+        let y1 = (self.y + self.h).min(o.y + o.h);
+        Rect { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+
+impl Selection {
+    pub fn ordered(a: (usize, usize), b: (usize, usize)) -> Selection {
+        if a <= b {
+            Selection { start: a, end: b }
+        } else {
+            Selection { start: b, end: a }
+        }
+    }
+    pub fn contains(&self, line: usize, col: usize) -> bool {
+        let p = (line, col);
+        p >= self.start && p <= self.end
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct View {
+    pub cursor_on: bool,
+    pub scroll_offset: usize,
+    pub selection: Option<Selection>,
+}
+
+pub struct Theme {
+    pub dark: bool,
+    pub fg: u32,
+    pub bg: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    pub alpha: u8,
+    pub palette: [u32; 256],
+    pub ui_bg: u32,
+    pub ui_fg: u32,
+    pub ui_active_bg: u32,
+    pub ui_active_fg: u32,
+    pub border: u32,
+    pub split: u32,
+}
+
+impl Theme {
+    pub fn new(alpha: u8, dark: bool) -> Theme {
+        let base16: [u32; 16] = if dark {
+            [
+                0x1e2127, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
+                0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
+            ]
+        } else {
+            [
+                0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0x62656f,
+                0xa0a1a7, 0xca4a42, 0x3f8f3e, 0xa87300, 0x2f6ae0, 0x8f1f8d, 0x08709f, 0x1e2127,
+            ]
+        };
+        let mut palette = [0u32; 256];
+        palette[..16].copy_from_slice(&base16);
+        let levels = [0u8, 95, 135, 175, 215, 255];
+        for i in 16..232 {
+            let n = i - 16;
+            let r = levels[n / 36] as u32;
+            let g = levels[(n / 6) % 6] as u32;
+            let b = levels[n % 6] as u32;
+            palette[i] = (r << 16) | (g << 8) | b;
+        }
+        for i in 232..256 {
+            let v = (8 + (i - 232) * 10) as u32;
+            palette[i] = (v << 16) | (v << 8) | v;
+        }
+        let (fg, bg, cursor, selection, ui_bg, ui_fg, ui_active_bg, ui_active_fg, border, split) = if dark {
+            (0xd7dae0, 0x1b1e24, 0x61afef, 0x3e4b5e, 0x15171c, 0x8b93a1, 0x252a33, 0xe6e9ef, 0x61afef, 0x2c313c)
+        } else {
+            (0x383a42, 0xfafafa, 0x4078f2, 0xc9d9fb, 0xe9eaef, 0x6b6f7b, 0xffffff, 0x1e2127, 0x4078f2, 0xd4d6dc)
+        };
+        Theme {
+            dark,
+            fg,
+            bg,
+            cursor,
+            selection,
+            alpha,
+            palette,
+            ui_bg,
+            ui_fg,
+            ui_active_bg,
+            ui_active_fg,
+            border,
+            split,
+        }
+    }
+
+    #[inline]
+    pub fn resolve(&self, packed: u32, default_rgb: u32) -> u32 {
+        match packed & C_KIND_MASK {
+            C_INDEXED => self.palette[(packed & 0xff) as usize],
+            C_RGB => packed & 0x00ff_ffff,
+            C_DEFAULT => default_rgb,
+            _ => default_rgb,
+        }
+    }
+}
+
+#[inline]
+pub fn premult(rgb: u32, a: u8) -> u32 {
+    let r = (rgb >> 16) & 0xff;
+    let g = (rgb >> 8) & 0xff;
+    let b = rgb & 0xff;
+    let a32 = a as u32;
+    let pr = (r * a32 + 127) / 255;
+    let pg = (g * a32 + 127) / 255;
+    let pb = (b * a32 + 127) / 255;
+    (a32 << 24) | (pr << 16) | (pg << 8) | pb
+}
+
+#[inline]
+fn blend_px(dst: u32, rgb: u32, cov: u32) -> u32 {
+    if cov == 0 {
+        return dst;
+    }
+    if cov >= 255 {
+        return 0xff00_0000 | (rgb & 0x00ff_ffff);
+    }
+    let inv = 255 - cov;
+    let r = (((rgb >> 16) & 0xff) * cov + ((dst >> 16) & 0xff) * inv + 127) / 255;
+    let g = (((rgb >> 8) & 0xff) * cov + ((dst >> 8) & 0xff) * inv + 127) / 255;
+    let b = ((rgb & 0xff) * cov + (dst & 0xff) * inv + 127) / 255;
+    let a = (255 * cov + ((dst >> 24) & 0xff) * inv + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Fill rect with a solid premultiplied color (replaces pixels). Clipped to clip.
+pub fn fill_rect(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, r: Rect, rgb: u32, alpha: u8) {
+    let c = clip.intersect(&r).intersect(&Rect::new(0, 0, bw as i32, bh as i32));
+    if c.w <= 0 || c.h <= 0 {
+        return;
+    }
+    let px = premult(rgb, alpha);
+    for y in c.y..c.y + c.h {
+        let start = y as usize * bw + c.x as usize;
+        let end = start + c.w as usize;
+        buf[start..end].fill(px);
+    }
+}
+
+/// Fill rect with fully opaque rgb.
+pub fn fill_rect_opaque(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, r: Rect, rgb: u32) {
+    fill_rect(buf, bw, bh, clip, r, rgb, 255);
+}
+
+pub fn draw_border(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, r: Rect, rgb: u32, thickness: i32) {
+    let t = thickness.max(1);
+    fill_rect_opaque(buf, bw, bh, clip, Rect::new(r.x, r.y, r.w, t), rgb);
+    fill_rect_opaque(buf, bw, bh, clip, Rect::new(r.x, r.y + r.h - t, r.w, t), rgb);
+    fill_rect_opaque(buf, bw, bh, clip, Rect::new(r.x, r.y, t, r.h), rgb);
+    fill_rect_opaque(buf, bw, bh, clip, Rect::new(r.x + r.w - t, r.y, t, r.h), rgb);
+}
+
+#[derive(Clone)]
+struct ShapedGlyph {
+    gid: u16,
+    x: f32, // px offset from run origin
+    y: f32, // px offset above baseline (hb y-up)
+}
+
+struct Shaped {
+    glyphs: Vec<ShapedGlyph>,
+}
+
+type ShapeKey = (u8, String);
+
+pub struct Renderer {
+    pub fonts: FontSet,
+    pub theme: Theme,
+    shapes: HashMap<ShapeKey, Rc<Shaped>>,
+}
+
+impl Renderer {
+    pub fn new(px: f32, alpha: u8, dark: bool) -> Option<Renderer> {
+        let fonts = FontSet::new(px, 1.0)?;
+        Some(Renderer { fonts, theme: Theme::new(alpha, dark), shapes: HashMap::new() })
+    }
+
+    pub fn toggle_theme(&mut self) {
+        let alpha = self.theme.alpha;
+        let dark = self.theme.dark;
+        self.theme = Theme::new(alpha, !dark);
+    }
+
+    pub fn cell_w(&self) -> usize {
+        self.fonts.cell_w
+    }
+
+    pub fn cell_h(&self) -> usize {
+        self.fonts.cell_h
+    }
+
+    pub fn set_px(&mut self, px: f32, dpi: f32) {
+        self.fonts.set_size(px, dpi);
+        self.shapes.clear();
+    }
+
+    pub fn drop_font_pages(&self) {
+        self.fonts.drop_pages();
+    }
+
+    fn style_of(attrs: u32) -> u8 {
+        let bold = attrs & A_BOLD != 0;
+        let italic = attrs & A_ITALIC != 0;
+        match (bold, italic) {
+            (false, false) => font::STYLE_REGULAR,
+            (true, false) => font::STYLE_BOLD,
+            (false, true) => font::STYLE_ITALIC,
+            (true, true) => font::STYLE_BOLD_ITALIC,
+        }
+    }
+
+    fn shape(&mut self, style: u8, text: &str) -> Rc<Shaped> {
+        let key = (style, text.to_string());
+        if let Some(s) = self.shapes.get(&key) {
+            return s.clone();
+        }
+        let mut glyphs = Vec::new();
+        if let Some((bytes, scale)) = self.fonts.shape_data(style) {
+            if let Some(face) = rustybuzz::Face::from_slice(bytes, 0) {
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.push_str(text);
+                buffer.guess_segment_properties();
+                let output = rustybuzz::shape(&face, &[], buffer);
+                let infos = output.glyph_infos();
+                let positions = output.glyph_positions();
+                let mut pen_x = 0.0f32;
+                for (info, pos) in infos.iter().zip(positions.iter()) {
+                    let gx = pen_x + pos.x_offset as f32 * scale;
+                    let gy = pos.y_offset as f32 * scale;
+                    glyphs.push(ShapedGlyph { gid: info.glyph_id as u16, x: gx, y: gy });
+                    pen_x += pos.x_advance as f32 * scale;
+                }
+            }
+        }
+        let shaped = Rc::new(Shaped { glyphs });
+        if self.shapes.len() >= 256 {
+            self.shapes.clear();
+        }
+        self.shapes.insert(key, shaped.clone());
+        shaped
+    }
+
+    /// Render one pane's terminal into the buffer. `pane` is the pixel rect of the pane.
+    pub fn render_pane(&mut self, buf: &mut [u32], bw: usize, bh: usize, pane: Rect, term: &Terminal, view: &View) {
+        let (cw, chh) = (self.fonts.cell_w as i32, self.fonts.cell_h as i32);
+        if pane.w <= 0 || pane.h <= 0 || cw <= 0 || chh <= 0 {
+            return;
+        }
+        let cols = ((pane.w / cw) as usize).min(term.cols());
+        let rows = ((pane.h / chh) as usize).min(term.rows());
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let clip = pane.intersect(&Rect::new(0, 0, bw as i32, bh as i32));
+        // Pane base background with configured alpha.
+        fill_rect(buf, bw, bh, clip, pane, self.theme.bg, self.theme.alpha);
+
+        let sb = term.scrollback.len();
+        let cursor = term.cursor();
+        let cursor_visible = view.cursor_on && view.scroll_offset == 0 && term.cursor_visible;
+        let base_bg_alpha = self.theme.alpha;
+        let fg_default = self.theme.fg;
+        let bg_default = self.theme.bg;
+
+        for y in 0..rows {
+            let line_idx_signed = sb as isize - view.scroll_offset as isize + y as isize;
+            if line_idx_signed < 0 {
+                continue;
+            }
+            let line_idx = line_idx_signed as usize;
+            let Some(line) = term.line_cells(line_idx) else { continue };
+            let row_y = pane.y + y as i32 * chh;
+            let baseline_y = row_y + self.fonts.baseline;
+
+            // --- Backgrounds ---
+            for x in 0..cols.min(line.len()) {
+                let cell = line[x];
+                let is_cursor = cursor_visible && cursor.1 == y && cursor.0 == x;
+                let selected = view.selection.map(|s| s.contains(line_idx, x)).unwrap_or(false);
+                let reverse = cell.attrs() & A_REVERSE != 0;
+                let (bg_rgb, bg_a) = if is_cursor {
+                    (self.theme.cursor, 255u8)
+                } else if selected {
+                    (self.theme.selection, 255)
+                } else if reverse {
+                    (self.theme.resolve(cell.fg, fg_default), 255)
+                } else if (cell.bg & C_KIND_MASK) != C_DEFAULT {
+                    (self.theme.resolve(cell.bg, bg_default), 255)
+                } else {
+                    (bg_default, base_bg_alpha)
+                };
+                let span = if cell.is_wide() { 2 } else { 1 };
+                let _ = span;
+                let cell_rect = if cell.is_widecont() {
+                    Rect::new(pane.x + x as i32 * cw, row_y, cw, chh)
+                } else {
+                    Rect::new(pane.x + x as i32 * cw, row_y, cw * span, chh)
+                };
+                let is_base = !is_cursor && !selected && !reverse && (cell.bg & C_KIND_MASK) == C_DEFAULT;
+                if !is_base {
+                    fill_rect(buf, bw, bh, clip, cell_rect, bg_rgb, bg_a);
+                }
+            }
+
+            // --- Foreground text ---
+            let mut x = 0usize;
+            let ncols = cols.min(line.len());
+            while x < ncols {
+                let cell = line[x];
+                if cell.is_widecont() {
+                    x += 1;
+                    continue;
+                }
+                let is_cursor = cursor_visible && cursor.1 == y && cursor.0 == x;
+                let ch = cell.ch();
+                let attrs = cell.attrs();
+                let hidden = attrs & A_HIDDEN != 0;
+                let reverse = attrs & A_REVERSE != 0;
+                let mut fg_rgb = if reverse {
+                    self.theme.resolve(cell.bg, bg_default)
+                } else {
+                    self.theme.resolve(cell.fg, fg_default)
+                };
+                if attrs & A_DIM != 0 && !reverse {
+                    fg_rgb = dim(fg_rgb);
+                }
+                if is_cursor {
+                    fg_rgb = bg_default;
+                }
+                let cell_x = pane.x + x as i32 * cw;
+
+                if cell.is_wide() {
+                    if !hidden && ch != ' ' && !is_cursor {
+                        let gid = self.fonts.gid(Self::style_of(attrs), ch);
+                        let g = self.fonts.glyph(Self::style_of(attrs), gid);
+                        blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
+                    }
+                    if attrs & A_UNDERLINE != 0 && !is_cursor {
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - 2, cw * 2, 1), fg_rgb, 255);
+                    }
+                    if attrs & A_STRIKE != 0 && !is_cursor {
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw * 2, 1), fg_rgb, 255);
+                    }
+                    x += 2;
+                    continue;
+                }
+
+                let style = Self::style_of(attrs);
+
+                // Single-cell paths: cursor, hidden, reverse.
+                if hidden {
+                    x += 1;
+                    continue;
+                }
+                if is_cursor || reverse {
+                    if ch != ' ' {
+                        let gid = self.fonts.gid(style, ch);
+                        let g = self.fonts.glyph(style, gid);
+                        blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
+                    }
+                    if attrs & A_UNDERLINE != 0 && !is_cursor {
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - 2, cw, 1), fg_rgb, 255);
+                    }
+                    if attrs & A_STRIKE != 0 && !is_cursor {
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw, 1), fg_rgb, 255);
+                    }
+                    x += 1;
+                    continue;
+                }
+
+                // Gather a same-style run for shaping.
+                let run_start = x;
+                let mut rx = x;
+                let mut run_text = String::new();
+                while rx < ncols {
+                    let c = line[rx];
+                    if rx > run_start {
+                        if c.is_widecont() || c.is_wide() {
+                            break;
+                        }
+                        if cursor_visible && cursor.1 == y && cursor.0 == rx {
+                            break;
+                        }
+                        let ca = c.attrs();
+                        if ca & (A_HIDDEN | A_REVERSE) != 0 || Self::style_of(ca) != style {
+                            break;
+                        }
+                        let mut c_fg = self.theme.resolve(c.fg, fg_default);
+                        if ca & A_DIM != 0 {
+                            c_fg = dim(c_fg);
+                        }
+                        if c_fg != fg_rgb {
+                            break;
+                        }
+                    }
+                    run_text.push(c.ch());
+                    rx += 1;
+                    if run_text.len() >= 128 {
+                        break;
+                    }
+                }
+
+                if rx - run_start >= 2 {
+                    let shaped = self.shape(style, &run_text);
+                    let run_x = cell_x as f32;
+                    for sg in &shaped.glyphs {
+                        let g = self.fonts.glyph(style, sg.gid);
+                        if g.w == 0 || g.h == 0 {
+                            continue;
+                        }
+                        let pen_x = (run_x + sg.x).round() as i32;
+                        let pen_y = (baseline_y as f32 - sg.y).round() as i32;
+                        blend_glyph(buf, bw, bh, clip, pen_x + g.left, pen_y + g.top, g, fg_rgb);
+                    }
+                } else if ch != ' ' {
+                    let gid = self.fonts.gid(style, ch);
+                    let g = self.fonts.glyph(style, gid);
+                    blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
+                }
+
+                // Decoration lines across the run.
+                let end_x = pane.x + rx as i32 * cw;
+                if attrs & A_UNDERLINE != 0 {
+                    fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - 2, end_x - cell_x, 1), fg_rgb, 255);
+                }
+                if attrs & A_STRIKE != 0 {
+                    let sy = row_y + chh * 45 / 100;
+                    fill_rect(buf, bw, bh, clip, Rect::new(cell_x, sy, end_x - cell_x, 1), fg_rgb, 255);
+                }
+                x = rx.max(x + 1);
+            }
+        }
+    }
+
+    /// Draw simple UI text (no shaping) at a baseline, clipped. Returns advance width.
+    pub fn draw_ui_text(
+        &mut self,
+        buf: &mut [u32],
+        bw: usize,
+        bh: usize,
+        clip: Rect,
+        x: i32,
+        baseline_y: i32,
+        text: &str,
+        style: u8,
+        rgb: u32,
+    ) -> i32 {
+        let cw = self.fonts.cell_w as i32;
+        let mut pen = x;
+        for c in text.chars() {
+            if c != ' ' {
+                let gid = self.fonts.gid(style, c);
+                let g = self.fonts.glyph(style, gid);
+                blend_glyph(buf, bw, bh, clip, pen + g.left, baseline_y + g.top, g, rgb);
+            }
+            pen += cw;
+        }
+        pen
+    }
+}
+
+fn dim(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xff;
+    let g = (rgb >> 8) & 0xff;
+    let b = rgb & 0xff;
+    ((r * 2 / 3) << 16) | ((g * 2 / 3) << 8) | (b * 2 / 3)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_glyph(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    clip: Rect,
+    x0: i32,
+    y0: i32,
+    g: &font::RasterGlyph,
+    fg_rgb: u32,
+) {
+    if g.w == 0 || g.h == 0 {
+        return;
+    }
+    for gy in 0..g.h {
+        let y = y0 + gy as i32;
+        if y < clip.y || y >= clip.y + clip.h || y < 0 || y >= bh as i32 {
+            continue;
+        }
+        let row = &g.cov[gy * g.w..(gy + 1) * g.w];
+        let dst_row = y as usize * bw;
+        for gx in 0..g.w {
+            let cov = row[gx] as u32;
+            if cov == 0 {
+                continue;
+            }
+            let x = x0 + gx as i32;
+            if x < clip.x || x >= clip.x + clip.w || x < 0 || x >= bw as i32 {
+                continue;
+            }
+            let i = dst_row + x as usize;
+            buf[i] = blend_px(buf[i], fg_rgb, cov);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premult_and_blend() {
+        let p = premult(0xff8000, 128);
+        assert_eq!((p >> 24) & 0xff, 128);
+        let b = blend_px(p, 0xffffff, 128);
+        assert_eq!((b >> 24) & 0xff, 192);
+        assert_eq!((b >> 16) & 0xff, 192);
+    }
+
+    #[test]
+    fn theme_palette() {
+        let t = Theme::new(255, true);
+        assert_eq!(t.resolve(crate::term::color_indexed(1), 0), 0xe06c75);
+        assert_eq!(t.resolve(crate::term::color_rgb(1, 2, 3), 0), 0x010203);
+        assert_eq!(t.resolve(0, 0x123456), 0x123456);
+        // cube color 16 = black, 196 = pure red
+        assert_eq!(t.resolve(crate::term::color_indexed(196), 0), 0xff0000);
+        let l = Theme::new(255, false);
+        assert_eq!(l.bg, 0xfafafa);
+        assert_eq!(l.resolve(crate::term::color_indexed(4), 0), 0x4078f2);
+    }
+}

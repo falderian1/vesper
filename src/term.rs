@@ -1,0 +1,1548 @@
+//! Terminal state model: cell grid, VT parsing, scrollback. No I/O here.
+
+use std::collections::VecDeque;
+use unicode_width::UnicodeWidthChar;
+use vte::{Params, Perform};
+
+// Cell layout: 12 bytes. Low 21 bits of ch_attrs hold the codepoint, upper bits attrs.
+pub const CH_MASK: u32 = 0x1F_FFFF;
+pub const A_BOLD: u32 = 1 << 21;
+pub const A_DIM: u32 = 1 << 22;
+pub const A_ITALIC: u32 = 1 << 23;
+pub const A_UNDERLINE: u32 = 1 << 24;
+pub const A_BLINK: u32 = 1 << 25;
+pub const A_REVERSE: u32 = 1 << 26;
+pub const A_HIDDEN: u32 = 1 << 27;
+pub const A_STRIKE: u32 = 1 << 28;
+pub const A_WIDE: u32 = 1 << 29; // leading half of wide char
+pub const A_WIDECONT: u32 = 1 << 30; // continuation cell
+pub const A_WRAPPED: u32 = 1 << 31; // last cell of a soft-wrapped row
+
+pub const C_DEFAULT: u32 = 0;
+pub const C_INDEXED: u32 = 1 << 30;
+pub const C_RGB: u32 = 2 << 30;
+pub const C_KIND_MASK: u32 = 3 << 30;
+
+#[inline]
+pub fn color_indexed(i: u8) -> u32 {
+    C_INDEXED | i as u32
+}
+
+#[inline]
+pub fn color_rgb(r: u8, g: u8, b: u8) -> u32 {
+    C_RGB | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Cell {
+    pub ch_attrs: u32,
+    pub fg: u32,
+    pub bg: u32,
+}
+
+impl Cell {
+    #[inline]
+    pub fn blank(bg: u32) -> Self {
+        Cell { ch_attrs: b' ' as u32, fg: C_DEFAULT, bg }
+    }
+    #[inline]
+    pub fn ch(&self) -> char {
+        char::from_u32(self.ch_attrs & CH_MASK).unwrap_or(' ')
+    }
+    #[inline]
+    pub fn attrs(&self) -> u32 {
+        self.ch_attrs & !CH_MASK
+    }
+    #[inline]
+    pub fn is_wide(&self) -> bool {
+        self.ch_attrs & A_WIDE != 0
+    }
+    #[inline]
+    pub fn is_widecont(&self) -> bool {
+        self.ch_attrs & A_WIDECONT != 0
+    }
+    #[inline]
+    pub fn is_wrapped(&self) -> bool {
+        self.ch_attrs & A_WRAPPED != 0
+    }
+}
+
+#[derive(Clone)]
+struct SavedCursor {
+    cx: usize,
+    cy: usize,
+    fg: u32,
+    bg: u32,
+    attrs: u32,
+    origin: bool,
+    wrap_pending: bool,
+}
+
+#[derive(Clone)]
+pub struct Screen {
+    pub cols: usize,
+    pub rows: usize,
+    pub cells: Vec<Cell>,
+    pub cx: usize,
+    pub cy: usize,
+    pub wrap_pending: bool,
+    pub scroll_top: usize,
+    pub scroll_bottom: usize,
+    pub origin: bool,
+    pub insert: bool,
+    pub autowrap: bool,
+    saved: Option<SavedCursor>,
+}
+
+impl Screen {
+    fn new(cols: usize, rows: usize, bg: u32) -> Self {
+        Screen {
+            cols,
+            rows,
+            cells: vec![Cell::blank(bg); cols * rows],
+            cx: 0,
+            cy: 0,
+            wrap_pending: false,
+            scroll_top: 0,
+            scroll_bottom: rows.saturating_sub(1),
+            origin: false,
+            insert: false,
+            autowrap: true,
+            saved: None,
+        }
+    }
+    #[inline]
+    fn idx(&self, x: usize, y: usize) -> usize {
+        y * self.cols + x
+    }
+    #[inline]
+    pub fn row(&self, y: usize) -> &[Cell] {
+        &self.cells[y * self.cols..(y + 1) * self.cols]
+    }
+    #[cfg(test)]
+    fn cell(&self, x: usize, y: usize) -> Cell {
+        self.cells[self.idx(x, y)]
+    }
+    fn clear_row(&mut self, y: usize, bg: u32) {
+        let start = y * self.cols;
+        let row = &mut self.cells[start..start + self.cols];
+        for c in row.iter_mut() {
+            *c = Cell::blank(bg);
+        }
+    }
+}
+
+pub struct Terminal {
+    pub main: Screen,
+    pub alt: Option<Screen>,
+    pub alt_active: bool,
+    pub scrollback: VecDeque<Vec<Cell>>,
+    pub scrollback_bytes: usize,
+    pub scrollback_cap: usize,
+    pub fg: u32,
+    pub bg: u32,
+    pub attrs: u32,
+    pub cursor_visible: bool,
+    pub bracketed_paste: bool,
+    pub app_cursor: bool,
+    pub app_keypad: bool,
+    /// Mouse reporting modes: bit 0 = 1000 (press/release), bit 1 = 1002 (button-motion),
+    /// bit 2 = 1003 (any-motion).
+    pub mouse_mode: u8,
+    pub mouse_sgr: bool,
+    pub title: String,
+    pub replies: Vec<u8>,
+    pub clipboard_set: Option<Vec<u8>>,
+    pub clipboard_query: bool,
+    pub bell: bool,
+    pub dirty: bool,
+    last_printed: Option<Cell>,
+}
+
+impl Terminal {
+    pub fn new(cols: usize, rows: usize, scrollback_cap: usize) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        Terminal {
+            main: Screen::new(cols, rows, C_DEFAULT),
+            alt: None,
+            alt_active: false,
+            scrollback: VecDeque::new(),
+            scrollback_bytes: 0,
+            scrollback_cap,
+            fg: C_DEFAULT,
+            bg: C_DEFAULT,
+            attrs: 0,
+            cursor_visible: true,
+            bracketed_paste: false,
+            app_cursor: false,
+            app_keypad: false,
+            mouse_mode: 0,
+            mouse_sgr: false,
+            title: String::new(),
+            replies: Vec::new(),
+            clipboard_set: None,
+            clipboard_query: false,
+            bell: false,
+            dirty: true,
+            last_printed: None,
+        }
+    }
+
+    #[inline]
+    pub fn screen(&self) -> &Screen {
+        if self.alt_active {
+            self.alt.as_ref().unwrap_or(&self.main)
+        } else {
+            &self.main
+        }
+    }
+    #[inline]
+    pub fn screen_mut(&mut self) -> &mut Screen {
+        if self.alt_active {
+            self.alt.as_mut().unwrap()
+        } else {
+            &mut self.main
+        }
+    }
+    #[inline]
+    pub fn cols(&self) -> usize {
+        self.screen().cols
+    }
+    #[inline]
+    pub fn rows(&self) -> usize {
+        self.screen().rows
+    }
+    #[inline]
+    pub fn cursor(&self) -> (usize, usize) {
+        let s = self.screen();
+        (s.cx, s.cy)
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let (oc, or) = (self.cols(), self.rows());
+        if oc == cols && or == rows {
+            return;
+        }
+        self.reflow_main(cols, rows);
+        if let Some(alt) = self.alt.as_mut() {
+            let bg = self.bg;
+            resize_screen(alt, cols, rows, bg);
+            alt.scroll_top = 0;
+            alt.scroll_bottom = alt.rows - 1;
+        }
+        self.dirty = true;
+    }
+
+    /// Rebuild the main screen and scrollback at a new size, reflowing soft-wrapped lines.
+    fn reflow_main(&mut self, new_cols: usize, new_rows: usize) {
+        let old_main = std::mem::replace(&mut self.main, Screen::new(new_cols, new_rows, C_DEFAULT));
+        let sb_len = self.scrollback.len();
+        let total_source_rows = sb_len + old_main.rows;
+        let cursor_source_row = sb_len + old_main.cy;
+        let cursor_cx = old_main.cx;
+        let cursor_active = !self.alt_active;
+
+        // 1. Merge soft-wrapped rows into logical lines.
+        let mut logicals: Vec<Vec<Cell>> = Vec::new();
+        let mut cur: Vec<Cell> = Vec::new();
+        let mut prev_wrapped = false;
+        let mut cursor_map: Option<(usize, usize)> = None; // (logical line index, cell offset)
+        for idx in 0..total_source_rows {
+            let row: &[Cell] = if idx < sb_len { &self.scrollback[idx] } else { old_main.row(idx - sb_len) };
+            if !prev_wrapped && !cur.is_empty() {
+                logicals.push(std::mem::take(&mut cur));
+            }
+            let wrapped = row.last().map(|c| c.is_wrapped()).unwrap_or(false);
+            let contains_cursor = cursor_active && idx == cursor_source_row;
+            let mut end = row.len();
+            if !wrapped {
+                let min_end = if contains_cursor { (cursor_cx + 1).min(row.len()) } else { 0 };
+                while end > min_end && is_trim_blank(&row[end - 1]) {
+                    end -= 1;
+                }
+            }
+            let base = cur.len();
+            for c in &row[..end] {
+                let mut c = *c;
+                c.ch_attrs &= !A_WRAPPED;
+                cur.push(c);
+            }
+            if contains_cursor {
+                let off = if end == 0 { base } else { base + cursor_cx.min(end - 1) };
+                cursor_map = Some((logicals.len(), off));
+            }
+            prev_wrapped = wrapped;
+        }
+        if !cur.is_empty() || logicals.is_empty() {
+            logicals.push(cur);
+        }
+
+        // 2. Re-split logical lines at the new width.
+        let mut out_rows: Vec<Vec<Cell>> = Vec::new();
+        let mut new_cursor: Option<(usize, usize)> = None;
+        for (li, line) in logicals.iter().enumerate() {
+            let mut chunks: Vec<Vec<Cell>> = Vec::new();
+            let mut chunk: Vec<Cell> = Vec::new();
+            let mut i = 0;
+            while i < line.len() {
+                let cell = line[i];
+                let wide = cell.is_wide() && i + 1 < line.len() && line[i + 1].is_widecont();
+                if wide && chunk.len() + 2 > new_cols {
+                    while chunk.len() < new_cols {
+                        chunk.push(Cell::blank(C_DEFAULT));
+                    }
+                    chunks.push(std::mem::take(&mut chunk));
+                    if new_cols < 2 {
+                        i += 2; // degenerate 1-column grid cannot hold wide pairs
+                    }
+                    continue;
+                }
+                chunk.push(cell);
+                if wide {
+                    chunk.push(line[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if chunk.len() >= new_cols {
+                    chunks.push(std::mem::take(&mut chunk));
+                }
+            }
+            if !chunk.is_empty() || chunks.is_empty() {
+                chunks.push(chunk);
+            }
+            let nchunks = chunks.len();
+            let base_row = out_rows.len();
+            for (ci, mut ch) in chunks.into_iter().enumerate() {
+                ch.resize(new_cols, Cell::blank(C_DEFAULT));
+                if ci + 1 < nchunks {
+                    if let Some(last) = ch.last_mut() {
+                        last.ch_attrs |= A_WRAPPED;
+                    }
+                }
+                out_rows.push(ch);
+            }
+            if let Some((cl, off)) = cursor_map {
+                if cl == li {
+                    let ci = (off / new_cols).min(nchunks.saturating_sub(1));
+                    let cx = (off % new_cols).min(new_cols - 1);
+                    new_cursor = Some((base_row + ci, cx));
+                }
+            }
+        }
+
+        // 3. Split overflow into scrollback and install the new visible screen.
+        let total = out_rows.len();
+        let overflow = total.saturating_sub(new_rows);
+        self.scrollback = out_rows[..overflow].iter().cloned().collect();
+        self.scrollback_bytes = overflow * new_cols * std::mem::size_of::<Cell>();
+        self.evict_scrollback();
+
+        let mut cells: Vec<Cell> = Vec::with_capacity(new_cols * new_rows);
+        for y in 0..new_rows {
+            let src_y = overflow + y;
+            if src_y < total {
+                cells.extend_from_slice(&out_rows[src_y]);
+            } else {
+                cells.extend(std::iter::repeat(Cell::blank(C_DEFAULT)).take(new_cols));
+            }
+        }
+        let (cx, cy) = match new_cursor {
+            Some((by, bx)) => (bx.min(new_cols - 1), by.saturating_sub(overflow).min(new_rows - 1)),
+            None => (old_main.cx.min(new_cols - 1), old_main.cy.min(new_rows - 1)),
+        };
+        self.main = Screen {
+            cols: new_cols,
+            rows: new_rows,
+            cells,
+            cx,
+            cy,
+            wrap_pending: false,
+            scroll_top: 0,
+            scroll_bottom: new_rows - 1,
+            origin: old_main.origin,
+            insert: old_main.insert,
+            autowrap: old_main.autowrap,
+            saved: old_main.saved,
+        };
+    }
+
+    #[inline]
+    pub fn mouse_tracking(&self) -> bool {
+        self.mouse_mode != 0
+    }
+
+    #[inline]
+    pub fn mouse_any_motion(&self) -> bool {
+        self.mouse_mode & 4 != 0
+    }
+
+    #[inline]
+    pub fn mouse_button_motion(&self) -> bool {
+        self.mouse_mode & 2 != 0
+    }
+
+    fn evict_scrollback(&mut self) {
+        let cell = std::mem::size_of::<Cell>();
+        while self.scrollback_bytes > self.scrollback_cap {
+            match self.scrollback.pop_front() {
+                Some(row) => self.scrollback_bytes = self.scrollback_bytes.saturating_sub(row.len() * cell),
+                None => break,
+            }
+        }
+    }
+
+    pub fn push_scrollback(&mut self, row: Vec<Cell>) {
+        self.scrollback_bytes += row.len() * std::mem::size_of::<Cell>();
+        self.scrollback.push_back(row);
+        self.evict_scrollback();
+    }
+
+    pub fn line_cells(&self, line: usize) -> Option<&[Cell]> {
+        let sb = self.scrollback.len();
+        if line < sb {
+            self.scrollback.get(line).map(|v| v.as_slice())
+        } else {
+            let y = line - sb;
+            let s = self.screen();
+            if y < s.rows {
+                Some(s.row(y))
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.scrollback.clear();
+        self.scrollback_bytes = 0;
+    }
+
+    // ---- screen helpers ----
+
+    fn erase_rows(&mut self, y0: usize, y1: usize) {
+        let bg = self.bg;
+        if self.alt_active {
+            let alt = self.alt.as_mut().unwrap();
+            for y in y0..y1 {
+                alt.clear_row(y, bg);
+            }
+        } else {
+            for y in y0..y1 {
+                self.main.clear_row(y, bg);
+            }
+        }
+    }
+
+    fn linefeed(&mut self) {
+        let bg = self.bg;
+        if self.alt_active {
+            let s = self.alt.as_mut().unwrap();
+            s.wrap_pending = false;
+            if s.cy == s.scroll_bottom {
+                scroll_region(s, 1, bg, true);
+            } else if s.cy + 1 < s.rows {
+                s.cy += 1;
+            }
+            return;
+        }
+        let s = &mut self.main;
+        s.wrap_pending = false;
+        if s.cy == s.scroll_bottom {
+            if s.scroll_top == 0 && s.scroll_bottom == s.rows - 1 {
+                let row = s.row(0).to_vec();
+                let cols = s.cols;
+                let bottom = s.scroll_bottom;
+                self.push_scrollback(row);
+                let s = &mut self.main;
+                let end = (bottom + 1) * cols;
+                s.cells.copy_within(cols..end, 0);
+                s.clear_row(bottom, bg);
+            } else {
+                scroll_region(s, 1, bg, true);
+            }
+        } else if s.cy + 1 < s.rows {
+            s.cy += 1;
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        let bg = self.bg;
+        let alt = self.alt_active;
+        let s = if alt { self.alt.as_mut().unwrap() } else { &mut self.main };
+        if s.cy == s.scroll_top {
+            scroll_region(s, 1, bg, false);
+        } else if s.cy > 0 {
+            s.cy -= 1;
+        }
+    }
+
+    fn puts(&mut self, c: char) {
+        let w = c.width().unwrap_or(1);
+        if w == 0 {
+            // Combining mark: attach to previous cell as its own char (best effort: ignore).
+            return;
+        }
+        let w = if w > 2 { 2 } else { w };
+        let bg = self.bg;
+        let fg = self.fg;
+        let attrs = self.attrs;
+        let cols = self.cols();
+        let rows = self.rows();
+
+        // Handle deferred wrap.
+        {
+            let s = self.screen_mut();
+            if s.wrap_pending {
+                s.wrap_pending = false;
+                if s.autowrap {
+                    let last = s.idx(s.cols - 1, s.cy);
+                    s.cells[last].ch_attrs |= A_WRAPPED;
+                    // set cx to last col so linefeed logic is straightforward
+                    s.cx = s.cols - 1;
+                    self.linefeed();
+                    // linefeed leaves cx at last col; move to col 0
+                    self.screen_mut().cx = 0;
+                } else {
+                    s.cx = s.cols - 1;
+                }
+            }
+        }
+
+        // If a wide char doesn't fit at the last column, wrap first.
+        if w == 2 {
+            let s = self.screen_mut();
+            if s.cx + 1 >= cols {
+                if s.autowrap {
+                    let last = s.idx(s.cols - 1, s.cy);
+                    s.cells[last].ch_attrs |= A_WRAPPED;
+                    s.wrap_pending = false;
+                    self.linefeed();
+                    self.screen_mut().cx = 0;
+                } else {
+                    s.cx = cols.saturating_sub(2);
+                }
+            }
+        }
+
+        let (cx, cy) = {
+            let s = self.screen_mut();
+            (s.cx.min(s.cols - 1), s.cy.min(rows - 1))
+        };
+        if self.screen().insert {
+            let s = self.screen_mut();
+            let row_start = s.idx(0, cy);
+            let row_end = row_start + s.cols;
+            let x = cx;
+            if x + w < s.cols {
+                s.cells.copy_within(row_start + x..row_end - w, row_start + x + w);
+            }
+            for k in 0..w {
+                let i = row_start + x + k;
+                s.cells[i] = Cell::blank(bg);
+            }
+        }
+
+        let mut cell = Cell { ch_attrs: c as u32 | attrs, fg, bg };
+        if w == 2 {
+            cell.ch_attrs |= A_WIDE;
+        }
+        let s = self.screen_mut();
+        let i = s.idx(cx, cy);
+        s.cells[i] = cell;
+        if w == 2 && cx + 1 < s.cols {
+            let cont = Cell { ch_attrs: A_WIDECONT | (b' ' as u32) | attrs, fg, bg };
+            s.cells[i + 1] = cont;
+        }
+        self.last_printed = Some(cell);
+        let s = self.screen_mut();
+        if cx + w >= s.cols {
+            s.cx = s.cols - 1;
+            s.wrap_pending = true;
+        } else {
+            s.cx = cx + w;
+            s.wrap_pending = false;
+        }
+        self.dirty = true;
+    }
+
+    fn carriage_return(&mut self) {
+        let s = self.screen_mut();
+        s.cx = 0;
+        s.wrap_pending = false;
+    }
+
+    fn tab(&mut self) {
+        let cols = self.cols();
+        let s = self.screen_mut();
+        let mut x = (s.cx / 8 + 1) * 8;
+        if x >= cols {
+            x = cols - 1;
+        }
+        s.cx = x;
+        s.wrap_pending = false;
+    }
+
+    fn backspace(&mut self) {
+        let s = self.screen_mut();
+        s.wrap_pending = false;
+        if s.cx > 0 {
+            s.cx -= 1;
+        }
+    }
+
+    fn save_cursor(&mut self) {
+        let (fg, bg, attrs) = (self.fg, self.bg, self.attrs);
+        let s = self.screen_mut();
+        s.saved = Some(SavedCursor {
+            cx: s.cx,
+            cy: s.cy,
+            fg,
+            bg,
+            attrs,
+            origin: s.origin,
+            wrap_pending: s.wrap_pending,
+        });
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = self.screen_mut().saved.take();
+        if let Some(sc) = saved {
+            let cols = self.cols();
+            let rows = self.rows();
+            self.fg = sc.fg;
+            self.bg = sc.bg;
+            self.attrs = sc.attrs;
+            let s = self.screen_mut();
+            s.cx = sc.cx.min(cols - 1);
+            s.cy = sc.cy.min(rows - 1);
+            s.origin = sc.origin;
+            s.wrap_pending = sc.wrap_pending;
+            s.saved = Some(sc);
+        }
+    }
+
+    fn enter_alt(&mut self, save_cursor: bool, clear: bool) {
+        if save_cursor {
+            self.save_cursor();
+        }
+        if self.alt.is_none() {
+            let (c, r) = (self.cols(), self.rows());
+            self.alt = Some(Screen::new(c, r, self.bg));
+        }
+        if clear {
+            let bg = self.bg;
+            if let Some(alt) = self.alt.as_mut() {
+                for cell in alt.cells.iter_mut() {
+                    *cell = Cell::blank(bg);
+                }
+                alt.cx = 0;
+                alt.cy = 0;
+                alt.wrap_pending = false;
+                alt.scroll_top = 0;
+                alt.scroll_bottom = alt.rows.saturating_sub(1);
+            }
+        }
+        self.alt_active = true;
+        self.dirty = true;
+    }
+
+    fn leave_alt(&mut self, restore_cursor: bool) {
+        self.alt_active = false;
+        if restore_cursor {
+            self.restore_cursor();
+        }
+        self.dirty = true;
+    }
+
+    fn reset(&mut self) {
+        let (cols, rows) = (self.cols(), self.rows());
+        let cap = self.scrollback_cap;
+        let title = std::mem::take(&mut self.title);
+        let keep_cb = self.clipboard_set.take();
+        let _ = keep_cb;
+        *self = Terminal::new(cols, rows, cap);
+        self.title = title;
+    }
+
+    // ---- SGR ----
+
+    fn sgr_reset(&mut self) {
+        self.fg = C_DEFAULT;
+        self.bg = C_DEFAULT;
+        self.attrs = 0;
+    }
+
+    fn sgr(&mut self, params: &Params) {
+        let slices: Vec<&[u16]> = params.iter().collect();
+        if slices.is_empty() {
+            self.sgr_reset();
+            return;
+        }
+        let mut i = 0;
+        while i < slices.len() {
+            let p = slices[i];
+            let code = p[0];
+            match code {
+                0 => self.sgr_reset(),
+                1 => self.attrs |= A_BOLD,
+                2 => self.attrs |= A_DIM,
+                3 => self.attrs |= A_ITALIC,
+                4 => self.attrs |= A_UNDERLINE,
+                5 | 6 => self.attrs |= A_BLINK,
+                7 => self.attrs |= A_REVERSE,
+                8 => self.attrs |= A_HIDDEN,
+                9 => self.attrs |= A_STRIKE,
+                21 | 22 => self.attrs &= !(A_BOLD | A_DIM),
+                23 => self.attrs &= !A_ITALIC,
+                24 => self.attrs &= !A_UNDERLINE,
+                25 => self.attrs &= !A_BLINK,
+                27 => self.attrs &= !A_REVERSE,
+                28 => self.attrs &= !A_HIDDEN,
+                29 => self.attrs &= !A_STRIKE,
+                30..=37 => self.fg = color_indexed((code - 30) as u8),
+                38 => {
+                    let (color, used) = parse_extended_color(&slices, i);
+                    if let Some(c) = color {
+                        self.fg = c;
+                    }
+                    i += used;
+                }
+                39 => self.fg = C_DEFAULT,
+                40..=47 => self.bg = color_indexed((code - 40) as u8),
+                48 => {
+                    let (color, used) = parse_extended_color(&slices, i);
+                    if let Some(c) = color {
+                        self.bg = c;
+                    }
+                    i += used;
+                }
+                49 => self.bg = C_DEFAULT,
+                90..=97 => self.fg = color_indexed((code - 90 + 8) as u8),
+                100..=107 => self.bg = color_indexed((code - 100 + 8) as u8),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    // ---- CSI ----
+
+    fn mode(&mut self, params: &Params, private: bool, enable: bool) {
+        if !private {
+            for p in params.iter() {
+                match p[0] {
+                    4 => self.screen_mut().insert = enable,
+                    20 => self.screen_mut().autowrap = false, // LNLM (newline mode) not supported
+                    _ => {}
+                }
+            }
+            return;
+        }
+        for p in params.iter() {
+            match p[0] {
+                1 => self.app_cursor = enable,
+                6 => {
+                    let s = self.screen_mut();
+                    s.origin = enable;
+                    s.cx = 0;
+                    s.cy = if enable { s.scroll_top } else { 0 };
+                    s.wrap_pending = false;
+                }
+                7 => self.screen_mut().autowrap = enable,
+                25 => self.cursor_visible = enable,
+                47 | 1047 => {
+                    if enable {
+                        self.enter_alt(false, p[0] == 1047);
+                    } else {
+                        self.leave_alt(false);
+                    }
+                }
+                1048 => {
+                    if enable {
+                        self.save_cursor();
+                    } else {
+                        self.restore_cursor();
+                    }
+                }
+                1049 => {
+                    if enable {
+                        self.enter_alt(true, true);
+                    } else {
+                        self.leave_alt(true);
+                    }
+                }
+                2004 => self.bracketed_paste = enable,
+                9 | 1000 => set_flag(&mut self.mouse_mode, 1, enable),
+                1002 => set_flag(&mut self.mouse_mode, 2, enable),
+                1003 => set_flag(&mut self.mouse_mode, 4, enable),
+                1006 => self.mouse_sgr = enable,
+                _ => {}
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn csi(&mut self, params: &Params, intermediates: &[u8], action: char) {
+        let slices: Vec<&[u16]> = params.iter().collect();
+        let private = intermediates.first() == Some(&b'?');
+        let n = |idx: usize, def: usize| -> usize {
+            match slices.get(idx) {
+                Some(s) => {
+                    let v = s[0] as usize;
+                    if v == 0 {
+                        def
+                    } else {
+                        v
+                    }
+                }
+                None => def,
+            }
+        };
+        let count = |idx: usize| -> usize {
+            match slices.get(idx) {
+                Some(s) => s[0].max(1) as usize,
+                None => 1,
+            }
+        };
+        let rows = self.rows();
+        let cols = self.cols();
+        match action {
+            'A' => {
+                let s = self.screen_mut();
+                let top = if s.cy >= s.scroll_top { s.scroll_top } else { 0 };
+                s.cy = s.cy.saturating_sub(count(0)).max(top);
+                s.wrap_pending = false;
+            }
+            'B' | 'e' => {
+                let s = self.screen_mut();
+                let bottom = if s.cy <= s.scroll_bottom { s.scroll_bottom } else { rows - 1 };
+                s.cy = (s.cy + count(0)).min(bottom);
+                s.wrap_pending = false;
+            }
+            'C' | 'a' => {
+                let s = self.screen_mut();
+                s.cx = (s.cx + count(0)).min(cols - 1);
+                s.wrap_pending = false;
+            }
+            'D' => {
+                let s = self.screen_mut();
+                s.cx = s.cx.saturating_sub(count(0));
+                s.wrap_pending = false;
+            }
+            'E' => {
+                let s = self.screen_mut();
+                s.cy = (s.cy + count(0)).min(rows - 1);
+                s.cx = 0;
+                s.wrap_pending = false;
+            }
+            'F' => {
+                let s = self.screen_mut();
+                s.cy = s.cy.saturating_sub(count(0));
+                s.cx = 0;
+                s.wrap_pending = false;
+            }
+            'G' | '`' => {
+                let s = self.screen_mut();
+                s.cx = (n(0, 1) - 1).min(cols - 1);
+                s.wrap_pending = false;
+            }
+            'd' => {
+                let base = if self.screen().origin { self.screen().scroll_top } else { 0 };
+                let s = self.screen_mut();
+                s.cy = (base + n(0, 1) - 1).min(rows - 1);
+                s.wrap_pending = false;
+            }
+            'H' | 'f' => {
+                let base = if self.screen().origin { self.screen().scroll_top } else { 0 };
+                let r = n(0, 1) - 1;
+                let c = n(1, 1) - 1;
+                let s = self.screen_mut();
+                s.cy = (base + r).min(rows - 1);
+                s.cx = c.min(cols - 1);
+                s.wrap_pending = false;
+            }
+            'J' => {
+                let mode = n(0, 0);
+                let (cx, cy) = self.cursor();
+                let bg = self.bg;
+                match mode {
+                    0 => {
+                        // cursor to end
+                        let s = self.screen_mut();
+                        for x in cx..cols {
+                            let i = s.idx(x, cy);
+                            s.cells[i] = Cell::blank(bg);
+                        }
+                        self.erase_rows(cy + 1, rows);
+                    }
+                    1 => {
+                        self.erase_rows(0, cy);
+                        let s = self.screen_mut();
+                        for x in 0..=cx.min(cols - 1) {
+                            let i = s.idx(x, cy);
+                            s.cells[i] = Cell::blank(bg);
+                        }
+                    }
+                    2 => self.erase_rows(0, rows),
+                    3 => self.clear_scrollback(),
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            'K' => {
+                let mode = n(0, 0);
+                let (cx, cy) = self.cursor();
+                let bg = self.bg;
+                let s = self.screen_mut();
+                let start = cy * cols;
+                match mode {
+                    0 => {
+                        for x in cx..cols {
+                            s.cells[start + x] = Cell::blank(bg);
+                        }
+                    }
+                    1 => {
+                        for x in 0..=cx {
+                            s.cells[start + x] = Cell::blank(bg);
+                        }
+                    }
+                    2 => s.clear_row(cy, bg),
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            'L' => {
+                let cnt = count(0);
+                let (cy, top, bottom) = {
+                    let s = self.screen();
+                    (s.cy, s.scroll_top, s.scroll_bottom)
+                };
+                if cy >= top && cy <= bottom {
+                    let saved = (self.screen().scroll_top, self.screen().scroll_bottom);
+                    {
+                        let s = self.screen_mut();
+                        s.scroll_top = cy;
+                        s.scroll_bottom = bottom;
+                    }
+                    self.scroll_down_region_only(cnt);
+                    let s = self.screen_mut();
+                    s.scroll_top = saved.0;
+                    s.scroll_bottom = saved.1;
+                }
+            }
+            'M' => {
+                let cnt = count(0);
+                let (cy, top, bottom) = {
+                    let s = self.screen();
+                    (s.cy, s.scroll_top, s.scroll_bottom)
+                };
+                if cy >= top && cy <= bottom {
+                    let saved = (self.screen().scroll_top, self.screen().scroll_bottom);
+                    {
+                        let s = self.screen_mut();
+                        s.scroll_top = cy;
+                        s.scroll_bottom = bottom;
+                    }
+                    self.scroll_up_region_only(cnt);
+                    let s = self.screen_mut();
+                    s.scroll_top = saved.0;
+                    s.scroll_bottom = saved.1;
+                }
+            }
+            'P' => {
+                let cnt = count(0).min(cols);
+                let (cx, cy) = self.cursor();
+                let bg = self.bg;
+                let s = self.screen_mut();
+                let start = cy * cols;
+                let tail = cols - cx;
+                let cnt = cnt.min(tail);
+                if cnt < tail {
+                    s.cells.copy_within(start + cx + cnt..start + cols, start + cx);
+                }
+                for x in (cols - cnt)..cols {
+                    s.cells[start + x] = Cell::blank(bg);
+                }
+                s.wrap_pending = false;
+                self.dirty = true;
+            }
+            '@' => {
+                let cnt = count(0).min(cols);
+                let (cx, cy) = self.cursor();
+                let bg = self.bg;
+                let s = self.screen_mut();
+                let start = cy * cols;
+                let tail = cols - cx;
+                let cnt = cnt.min(tail);
+                if cnt < tail {
+                    s.cells.copy_within(start + cx..start + cols - cnt, start + cx + cnt);
+                }
+                for x in cx..cx + cnt {
+                    s.cells[start + x] = Cell::blank(bg);
+                }
+                s.wrap_pending = false;
+                self.dirty = true;
+            }
+            'X' => {
+                let cnt = count(0);
+                let (cx, cy) = self.cursor();
+                let bg = self.bg;
+                let s = self.screen_mut();
+                let start = cy * cols;
+                for x in cx..(cx + cnt).min(cols) {
+                    s.cells[start + x] = Cell::blank(bg);
+                }
+                self.dirty = true;
+            }
+            'S' => self.scroll_up_region_only(count(0)),
+            'T' => self.scroll_down_region_only(count(0)),
+            'r' => {
+                let top = n(0, 1) - 1;
+                let bottom = n(1, rows) - 1;
+                if top < bottom && bottom < rows {
+                    let s = self.screen_mut();
+                    s.scroll_top = top;
+                    s.scroll_bottom = bottom;
+                    s.origin = false;
+                    s.cx = 0;
+                    s.cy = 0;
+                    s.wrap_pending = false;
+                }
+            }
+            's' => self.save_cursor(),
+            'u' => self.restore_cursor(),
+            'm' => self.sgr(params),
+            'h' => self.mode(params, private, true),
+            'l' => self.mode(params, private, false),
+            'n' => {
+                let code = n(0, 0);
+                match code {
+                    5 => self.replies.extend_from_slice(b"\x1b[0n"),
+                    6 => {
+                        let (cx, cy) = self.cursor();
+                        self.replies.extend_from_slice(format!("\x1b[{};{}R", cy + 1, cx + 1).as_bytes());
+                    }
+                    _ => {}
+                }
+            }
+            'c' => {
+                if private {
+                    self.replies.extend_from_slice(b"\x1b[?62;1;2;6;7;9;15;18;21;22c");
+                } else {
+                    self.replies.extend_from_slice(b"\x1b[?1;2c");
+                }
+            }
+            'b' => {
+                // REP: repeat last printed char
+                if let Some(cell) = self.last_printed.take() {
+                    let ch = cell.ch();
+                    for _ in 0..count(0) {
+                        self.puts(ch);
+                    }
+                    self.last_printed = Some(cell);
+                }
+            }
+            'g' | 'q' | 't' | 'p' | '!' | '~' => {}
+            _ => {}
+        }
+    }
+
+    fn scroll_up_region_only(&mut self, n: usize) {
+        let bg = self.bg;
+        if self.alt_active {
+            scroll_region(self.alt.as_mut().unwrap(), n as isize, bg, true);
+        } else {
+            // Explicit CSI S scrolls do not add to scrollback.
+            scroll_region(&mut self.main, n as isize, bg, true);
+        }
+        self.dirty = true;
+    }
+
+    fn scroll_down_region_only(&mut self, n: usize) {
+        let bg = self.bg;
+        let s = if self.alt_active { self.alt.as_mut().unwrap() } else { &mut self.main };
+        scroll_region(s, n as isize, bg, false);
+        self.dirty = true;
+    }
+
+    fn osc(&mut self, params: &[&[u8]]) {
+        let Some(&cmd) = params.first() else { return };
+        match cmd {
+            b"0" | b"1" | b"2" => {
+                if params.len() > 1 {
+                    let mut s = String::new();
+                    for (i, part) in params[1..].iter().enumerate() {
+                        if i > 0 {
+                            s.push(';');
+                        }
+                        s.push_str(&String::from_utf8_lossy(part));
+                    }
+                    self.title = s.chars().filter(|c| !c.is_control()).collect();
+                    self.dirty = true;
+                }
+            }
+            b"52" => {
+                if params.len() >= 3 {
+                    let sel = params[1];
+                    let data = params[2];
+                    if data == b"?" {
+                        self.clipboard_query = true;
+                    } else {
+                        if let Some(decoded) = base64_decode(data) {
+                            if decoded.len() <= 1024 * 1024 {
+                                let _ = sel;
+                                self.clipboard_set = Some(decoded);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_trim_blank(c: &Cell) -> bool {
+    c.ch() == ' '
+        && c.fg == C_DEFAULT
+        && c.bg == C_DEFAULT
+        && !c.is_widecont()
+        && (c.attrs() & !A_WRAPPED) == 0
+}
+
+fn set_flag(mode: &mut u8, bit: u8, enable: bool) {
+    if enable {
+        *mode |= bit;
+    } else {
+        *mode &= !bit;
+    }
+}
+
+fn scroll_region(s: &mut Screen, n: isize, bg: u32, up: bool) {
+    let top = s.scroll_top.min(s.rows - 1);
+    let bottom = s.scroll_bottom.min(s.rows - 1);
+    if top > bottom {
+        return;
+    }
+    let region = bottom - top + 1;
+    let cnt = (n.unsigned_abs()).min(region);
+    if cnt == 0 {
+        return;
+    }
+    let cols = s.cols;
+    let start = top * cols;
+    let end = (bottom + 1) * cols;
+    if up {
+        s.cells.copy_within(start + cnt * cols..end, start);
+        for y in (bottom + 1 - cnt)..=bottom {
+            s.clear_row(y, bg);
+        }
+    } else {
+        s.cells.copy_within(start..end - cnt * cols, start + cnt * cols);
+        for y in top..(top + cnt) {
+            s.clear_row(y, bg);
+        }
+    }
+}
+
+fn resize_screen(s: &mut Screen, cols: usize, rows: usize, bg: u32) {
+    let old_cols = s.cols;
+    let old_rows = s.rows;
+    let mut cells = vec![Cell::blank(bg); cols * rows];
+    let copy_rows = old_rows.min(rows);
+    let copy_cols = old_cols.min(cols);
+    for y in 0..copy_rows {
+        let src = y * old_cols;
+        let dst = y * cols;
+        cells[dst..dst + copy_cols].copy_from_slice(&s.cells[src..src + copy_cols]);
+    }
+    s.cells = cells;
+    s.cols = cols;
+    s.rows = rows;
+    s.scroll_top = 0;
+    s.scroll_bottom = rows - 1;
+    s.cx = s.cx.min(cols - 1);
+    s.cy = s.cy.min(rows - 1);
+    if s.cx == cols - 1 {
+        s.wrap_pending = false;
+    }
+}
+
+fn parse_extended_color(slices: &[&[u16]], i: usize) -> (Option<u32>, usize) {
+    let p = slices[i];
+    // Colon form: single slice [38, 5, n] or [38, 2, r, g, b] / [38, 2, cs, r, g, b]
+    if p.len() > 1 {
+        match p.get(1).copied().unwrap_or(0) {
+            5 => {
+                if let Some(&n) = p.get(2) {
+                    return (Some(color_indexed((n & 0xff) as u8)), 0);
+                }
+            }
+            2 => {
+                let off = if p.len() >= 6 { 3 } else { 2 };
+                if p.len() >= off + 3 {
+                    let r = (p[off] & 0xff) as u8;
+                    let g = (p[off + 1] & 0xff) as u8;
+                    let b = (p[off + 2] & 0xff) as u8;
+                    return (Some(color_rgb(r, g, b)), 0);
+                }
+            }
+            _ => {}
+        }
+        return (None, 0);
+    }
+    let kind = slices.get(i + 1).map(|s| s[0]).unwrap_or(0);
+    match kind {
+        5 => {
+            if let Some(s) = slices.get(i + 2) {
+                return (Some(color_indexed((s[0] & 0xff) as u8)), 2);
+            }
+            (None, 1)
+        }
+        2 => {
+            if i + 4 < slices.len() {
+                let r = (slices[i + 2][0] & 0xff) as u8;
+                let g = (slices[i + 3][0] & 0xff) as u8;
+                let b = (slices[i + 4][0] & 0xff) as u8;
+                return (Some(color_rgb(r, g, b)), 4);
+            }
+            (None, 1)
+        }
+        _ => (None, 1),
+    }
+}
+
+impl Perform for Terminal {
+    fn print(&mut self, c: char) {
+        self.puts(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x07 => self.bell = true,
+            0x08 => self.backspace(),
+            0x09 => self.tab(),
+            0x0A | 0x0B | 0x0C => self.linefeed(),
+            0x0D => self.carriage_return(),
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore {
+            return;
+        }
+        self.csi(params, intermediates, action);
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore {
+            return;
+        }
+        if !intermediates.is_empty() {
+            return;
+        }
+        match byte {
+            b'7' => self.save_cursor(),
+            b'8' => self.restore_cursor(),
+            b'D' => self.linefeed(),
+            b'E' => {
+                self.carriage_return();
+                self.linefeed();
+            }
+            b'M' => self.reverse_index(),
+            b'c' => self.reset(),
+            b'=' => self.app_keypad = true,
+            b'>' => self.app_keypad = false,
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        self.osc(params);
+    }
+}
+
+impl Terminal {
+    /// Feed raw PTY bytes through the parser.
+    pub fn feed(&mut self, parser: &mut vte::Parser, bytes: &[u8]) {
+        for &b in bytes {
+            parser.advance(self, b);
+        }
+    }
+
+    /// Extract text between two linear cell positions (history coordinates).
+    /// start <= end, both inclusive. Line breaks are inserted at row ends unless wrapped.
+    pub fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        let mut out = String::new();
+        let (mut line, mut col) = start;
+        loop {
+            let Some(cells) = self.line_cells(line) else { break };
+            let last_col = cells.len().saturating_sub(1);
+            if line == end.0 {
+                let stop = end.1.min(last_col);
+                push_cells(&mut out, &cells[col.min(cells.len())..=stop]);
+                break;
+            }
+            let slice = if col < cells.len() { &cells[col..] } else { &cells[cells.len()..] };
+            // trim trailing spaces on hard-wrapped-free lines
+            push_cells_trimmed(&mut out, slice);
+            if !slice.last().map(|c| c.is_wrapped()).unwrap_or(false) {
+                out.push('\n');
+            }
+            line += 1;
+            col = 0;
+            if line > end.0 || self.line_cells(line).is_none() {
+                break;
+            }
+        }
+        out
+    }
+}
+
+fn push_cells(out: &mut String, cells: &[Cell]) {
+    for c in cells {
+        if c.is_widecont() {
+            continue;
+        }
+        out.push(c.ch());
+    }
+}
+
+fn push_cells_trimmed(out: &mut String, cells: &[Cell]) {
+    let mut tmp = String::new();
+    push_cells(&mut tmp, cells);
+    let trimmed = tmp.trim_end_matches(' ');
+    out.push_str(trimmed);
+}
+
+// ---- base64 ----
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18 & 63) as usize] as char);
+        out.push(B64[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for &c in data {
+        if c == b'=' || c == b'\n' || c == b'\r' || c == b' ' {
+            continue;
+        }
+        let v = val(c)? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(cols: usize, rows: usize) -> (Terminal, vte::Parser) {
+        (Terminal::new(cols, rows, 1 << 20), vte::Parser::new())
+    }
+    fn run(t: &mut Terminal, p: &mut vte::Parser, s: &str) {
+        for &b in s.as_bytes() {
+            p.advance(t, b);
+        }
+    }
+    fn row_text(t: &Terminal, y: usize) -> String {
+        t.screen().row(y).iter().filter(|c| !c.is_widecont()).map(|c| c.ch()).collect()
+    }
+
+    #[test]
+    fn prints_and_wraps() {
+        let (mut t, mut p) = term(5, 3);
+        run(&mut t, &mut p, "abcdefg");
+        assert_eq!(row_text(&t, 0), "abcde");
+        assert_eq!(row_text(&t, 1), "fg   ");
+        assert!(t.screen().row(0)[4].is_wrapped());
+        assert_eq!(t.cursor(), (2, 1));
+    }
+
+    #[test]
+    fn crlf_and_scrollback() {
+        let (mut t, mut p) = term(4, 2);
+        run(&mut t, &mut p, "aa\r\nbb\r\ncc");
+        assert_eq!(t.scrollback.len(), 1);
+        assert_eq!(row_text(&t, 0), "bb  ");
+        assert_eq!(row_text(&t, 1), "cc  ");
+    }
+
+    #[test]
+    fn cursor_moves_and_erase() {
+        let (mut t, mut p) = term(10, 4);
+        run(&mut t, &mut p, "hello\x1b[2;3Hxy\x1b[1;1H\x1b[K");
+        assert_eq!(row_text(&t, 0), "          ");
+        assert_eq!(row_text(&t, 1), "  xy      ");
+    }
+
+    #[test]
+    fn sgr_colors() {
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\x1b[31mR\x1b[1;38;2;1;2;3mT\x1b[0mN");
+        let r = t.screen().cell(0, 0);
+        assert_eq!(r.fg, color_indexed(1));
+        let x = t.screen().cell(1, 0);
+        assert_eq!(x.fg, color_rgb(1, 2, 3));
+        assert_ne!(x.attrs() & A_BOLD, 0);
+        assert_eq!(t.screen().cell(2, 0).fg, C_DEFAULT);
+    }
+
+    #[test]
+    fn alt_screen_roundtrip() {
+        let (mut t, mut p) = term(5, 3);
+        run(&mut t, &mut p, "main");
+        run(&mut t, &mut p, "\x1b[?1049hALT");
+        assert_eq!(row_text(&t, 0), "ALT  ");
+        run(&mut t, &mut p, "\x1b[?1049l");
+        assert_eq!(row_text(&t, 0), "main ");
+        assert_eq!(t.cursor(), (4, 0));
+    }
+
+    #[test]
+    fn wide_chars() {
+        let (mut t, mut p) = term(6, 2);
+        run(&mut t, &mut p, "a\u{4e2d}b");
+        let c = t.screen().cell(1, 0);
+        assert!(c.is_wide());
+        let cont = t.screen().cell(2, 0);
+        assert!(cont.is_widecont());
+        assert_eq!(t.screen().cell(3, 0).ch(), 'b');
+        assert_eq!(row_text(&t, 0), "a\u{4e2d}b  ");
+    }
+
+    #[test]
+    fn resize_and_scrollback_cap() {
+        let mut t = Terminal::new(10, 2, 10 * 12 * 2);
+        let mut p = vte::Parser::new();
+        run(&mut t, &mut p, "1\r\n2\r\n3\r\n4\r\n5");
+        assert!(t.scrollback.len() <= 2);
+        assert_eq!(row_text(&t, 1), "5         ");
+        t.resize(20, 4);
+        assert_eq!(t.cols(), 20);
+        assert_eq!(t.rows(), 4);
+    }
+
+    #[test]
+    fn selection_across_lines() {
+        let (mut t, mut p) = term(5, 3);
+        run(&mut t, &mut p, "abcde12345");
+        let txt = t.selection_text((0, 0), (0, 4));
+        assert_eq!(txt, "abcde");
+        let txt = t.selection_text((0, 1), (1, 2));
+        assert_eq!(txt, "bcde123");
+    }
+
+    #[test]
+    fn osc_title_and_clipboard() {
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\x1b]2;hello\x07\x1b]52;c;aGk=\x07");
+        assert_eq!(t.title, "hello");
+        assert_eq!(t.clipboard_set.as_deref(), Some(b"hi".as_slice()));
+        assert_eq!(base64_encode(b"hi"), "aGk=");
+    }
+
+    fn logical_text(t: &Terminal) -> String {
+        let mut out = String::new();
+        let sb = t.scrollback.len();
+        for line in 0..sb + t.rows() {
+            let cells = t.line_cells(line).unwrap();
+            for c in cells {
+                if !c.is_widecont() {
+                    out.push(c.ch());
+                }
+            }
+            out.push(if cells.last().map(|c| c.is_wrapped()).unwrap_or(false) { '|' } else { '\n' });
+        }
+        out
+    }
+
+    #[test]
+    fn reflow_widening() {
+        let (mut t, mut p) = term(10, 4);
+        run(&mut t, &mut p, "abcdefghijKLMNO");
+        assert_eq!(row_text(&t, 0), "abcdefghij");
+        assert_eq!(row_text(&t, 1), "KLMNO     ");
+        t.resize(20, 4);
+        assert_eq!(row_text(&t, 0), "abcdefghijKLMNO     ");
+        assert_eq!(row_text(&t, 1), "                    ");
+        assert_eq!(t.cursor(), (15, 0));
+    }
+
+    #[test]
+    fn reflow_narrowing_and_cursor() {
+        let (mut t, mut p) = term(20, 4);
+        run(&mut t, &mut p, "ABCDEFGHIJKLMNOPQRSTUVWXY");
+        assert_eq!(t.cursor(), (5, 1));
+        t.resize(10, 4);
+        assert_eq!(row_text(&t, 0), "ABCDEFGHIJ");
+        assert_eq!(row_text(&t, 1), "KLMNOPQRST");
+        assert_eq!(row_text(&t, 2), "UVWXY     ");
+        assert!(t.screen().row(0)[9].is_wrapped());
+        assert!(t.screen().row(1)[9].is_wrapped());
+        assert!(!t.screen().row(2)[9].is_wrapped());
+        assert_eq!(t.cursor(), (5, 2));
+    }
+
+    #[test]
+    fn reflow_scrollback_lines() {
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "0123456789abcdefghij\r\nlast");
+        // Wrapped logical line 20 chars + explicit newline + "last".
+        t.resize(20, 3);
+        assert_eq!(row_text(&t, 0), "0123456789abcdefghij");
+        assert_eq!(row_text(&t, 1), "last                ");
+    }
+
+    #[test]
+    fn mouse_modes() {
+        let (mut t, mut p) = term(10, 2);
+        assert!(!t.mouse_tracking());
+        run(&mut t, &mut p, "\x1b[?1000h\x1b[?1006h");
+        assert!(t.mouse_tracking());
+        assert!(t.mouse_sgr);
+        assert!(!t.mouse_button_motion());
+        run(&mut t, &mut p, "\x1b[?1002h");
+        assert!(t.mouse_button_motion());
+        run(&mut t, &mut p, "\x1b[?1003h");
+        assert!(t.mouse_any_motion());
+        run(&mut t, &mut p, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        assert!(!t.mouse_tracking());
+        assert!(!t.mouse_sgr);
+    }
+}
