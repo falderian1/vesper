@@ -54,17 +54,30 @@ Run `cargo test` for the unit tests (VT grid, selection, key encoding, renderer)
 - Tab strip: click to switch, click `x` or middle-click to close, click `+` to open a tab,
   drag empty strip area to move the window (CSD). Drag window edges to resize (CSD).
 
+## Configuration
+
+Optional config file at `$XDG_CONFIG_HOME/wisp/config` (normally
+`~/.config/wisp/config`). Set `WISP_CONFIG=/path/to/file` to use another path, or set it
+empty to disable file loading. Format is `key = value`, `#` starts a comment, quotes are
+optional, `~/` expands in paths. See `config.example` for a documented template.
+
+Keys: `font`, `font_size`, `alpha`, `padding`, `theme`, `scale`, `scrollback_kb`,
+`shell`. Unknown keys and bad values print a warning and are ignored.
+Precedence: `WISP_*` environment variables > config file > defaults.
+
 ## Environment
 
+- `WISP_CONFIG` — config file path (empty disables the config file).
 - `WISP_FONT` — path to a TTF; `Regular` in the name is swapped for `Bold`, `Italic`,
   `BoldItalic` to find the other faces.
 - `WISP_FONT_SIZE` — ab_glyph pixel height, default `18`.
 - `WISP_ALPHA` — background opacity 0.1–1.0, default `0.92`.
 - `WISP_PADDING` — inner padding in logical pixels, 0–64, default `8`.
 - `WISP_THEME` — `dark` (default) or `light`.
-- `WISP_SCALE` — force output scale factor (0.5–4.0); otherwise compositor-provided.
+- `WISP_SCALE` — force output scale factor (0.5–4.0) or `auto`; default follows compositor.
 - `WISP_SCROLLBACK_KB` — scrollback byte cap in KB, default `1024` (1 MB).
-- `SHELL` — shell to spawn, default `/bin/sh`.
+- `WISP_SHELL` — shell override (beats config `shell` and `$SHELL`).
+- `SHELL` — shell to spawn when no override is set, default `/bin/sh`.
 
 Default font search: CaskaydiaCove Nerd Font Mono, Adwaita Mono, Liberation Mono
 (`/usr/share/fonts/...`). No fontconfig/freetype link dependency.

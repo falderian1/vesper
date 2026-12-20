@@ -77,8 +77,8 @@ pub struct FontSet {
 }
 
 impl FontSet {
-    pub fn new(px: f32, dpi: f32) -> Option<FontSet> {
-        let paths = resolve_paths();
+    pub fn new(px: f32, dpi: f32, font: Option<&str>) -> Option<FontSet> {
+        let paths = resolve_paths(font);
         if paths[0].is_none() {
             return None;
         }
@@ -215,18 +215,18 @@ impl FontSet {
     }
 }
 
-fn resolve_paths() -> [Option<String>; 4] {
-    if let Ok(custom) = std::env::var("WISP_FONT") {
+fn resolve_paths(custom: Option<&str>) -> [Option<String>; 4] {
+    if let Some(custom) = custom {
         if !custom.is_empty() {
             let p = |suffix: &str| {
                 let path = if custom.contains("Regular") {
                     custom.replace("Regular", suffix)
                 } else {
-                    custom.clone()
+                    custom.to_string()
                 };
                 if std::path::Path::new(&path).exists() { Some(path) } else { None }
             };
-            let reg = Some(custom.clone()).filter(|p| std::path::Path::new(p).exists());
+            let reg = Some(custom.to_string()).filter(|p| std::path::Path::new(p).exists());
             if reg.is_some() {
                 return [reg, p("Bold"), p("Italic"), p("BoldItalic")];
             }

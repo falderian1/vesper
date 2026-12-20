@@ -83,6 +83,8 @@ scale fallback), `zwp_primary_selection_device_manager_v1`. Blur and IME not use
 ## Module map (actual files)
 
 ```
+src/config.rs   defaults <- config file ($XDG_CONFIG_HOME/wisp/config or
+                WISP_CONFIG) <- WISP_* env; parser + precedence + tests
 src/main.rs     entry point
 src/term.rs     vte::Perform handler, Screen/Terminal, packed Cell, scrollback,
                 modes, SGR/CSI/OSC, selection text, base64 (unit tested)
@@ -149,10 +151,11 @@ before blocking read.
 
 ## Tests & verification
 
-- `cargo test`: 18 tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
+- `cargo test`: 23 tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
   wide chars, resize/cap, reflow widening/narrowing/scrollback/cursor mapping, selection
   text, OSC title/52, mouse mode parsing, mouse report encodings (SGR + legacy),
-  renderer premult/palette, xkb typing/modifiers, special keys. All pass.
+  renderer premult/palette, xkb typing/modifiers, special keys, config parsing/
+  clamping/env precedence. All pass.
 - Manual Wayland verification: configure/buffer commit logs, rendered frame dumps
   (screenshots via temporary debug PPM, removed) for colors, bold/italic faces,
   ligatures, unicode, split panes with focus border and tab strip, server-side

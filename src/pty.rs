@@ -21,8 +21,8 @@ struct WinSize {
 }
 
 impl Pty {
-    pub fn spawn(cols: u16, rows: u16, cell_w: u16, cell_h: u16) -> io::Result<Pty> {
-        let (shell, argv0) = shell_command();
+    pub fn spawn(cols: u16, rows: u16, cell_w: u16, cell_h: u16, shell_override: Option<&str>) -> io::Result<Pty> {
+        let (shell, argv0) = shell_command(shell_override);
         let shell_c = CString::new(shell.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell path"))?;
         let argv0_c = CString::new(argv0.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "argv0"))?;
 
@@ -153,8 +153,12 @@ impl Drop for Pty {
     }
 }
 
-fn shell_command() -> (String, String) {
-    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+fn shell_command(override_shell: Option<&str>) -> (String, String) {
+    let shell = override_shell
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "/bin/sh".into());
     let base = shell.rsplit('/').next().unwrap_or("sh").to_string();
     (shell, format!("-{}", base))
 }

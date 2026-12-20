@@ -1,0 +1,28 @@
+# wisp config — copy to ~/.config/wisp/config (or $XDG_CONFIG_HOME/wisp/config)
+# Format: key = value, # starts a comment, quotes optional. Relative / ~ paths expand.
+# Precedence: WISP_* environment variables > this file > built-in defaults.
+
+# Font file (TTF). If the name contains "Regular", Bold/Italic/BoldItalic are derived.
+# Default: first found of CaskaydiaCove Nerd Font Mono, Adwaita Mono, Liberation Mono.
+# font = ~/.local/share/fonts/MyMono-Regular.ttf
+
+# ab_glyph pixel height (6..96). Default 18.
+# font_size = 18
+
+# Background opacity 0.1..1.0 (applies to the default background only). Default 0.92.
+# alpha = 0.92
+
+# Inner grid padding in logical pixels (0..64). Default 8.
+# padding = 8
+
+# dark | light  (Ctrl+Shift+L toggles at runtime). Default dark.
+# theme = dark
+
+# Output scale: a number 0.5..4.0, or auto to follow the compositor. Default auto.
+# scale = auto
+
+# Scrollback byte cap in KB. Default 1024 (1 MB).
+# scrollback_kb = 1024
+
+# Shell override. Precedence: WISP_SHELL > shell here > $SHELL > /bin/sh.
+# shell = /bin/bash

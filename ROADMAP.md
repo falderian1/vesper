@@ -16,11 +16,13 @@ Drawn overview of possible / QoL / nice-to-have work. Effort tags: `S` < 1 day,
   NEXT ── quality of life                                            (weeks)
   ┌───────────────────────────────┐   ┌───────────────────────────────┐
   │ A. Trust & tooling            │   │ B. Daily workflow             │
-  │  fuzz VT parser + reflow  (M) │   │  config file + CLI     (M)    │
-  │  golden-frame render tests(M) │   │  OSC 7 cwd, new tab    (S)    │
-  │  SIGTERM/SIGHUP cleanup   (S) │   │  tab drag reorder /    (M)    │
-  │  watcher for PTY errors   (S) │   │  detach to window             │
-  └───────────────────────────────┘   └───────────────────────────────┘
+  │  fuzz VT parser + reflow  (M) │   │  CLI flags (--help, --config) │
+  │  golden-frame render tests(M) │   │  + --command / --cwd      (S) │
+  │  SIGTERM/SIGHUP cleanup   (S) │   │  OSC 7 cwd, new tab    (S)    │
+  │  watcher for PTY errors   (S) │   │  tab drag reorder /    (M)    │
+  └───────────────────────────────┘   │  detach to window             │
+                                      └───────────────────────────────┘
+   (config file shipped — see README.md / config.example)
   ┌───────────────────────────────┐   ┌───────────────────────────────┐
   │ C. Scrollback & search        │   │ D. Input polish               │
   │  Ctrl+Shift+F search      (M) │   │  xkb compose/dead keys (S)    │
@@ -73,7 +75,8 @@ Drawn overview of possible / QoL / nice-to-have work. Effort tags: `S` < 1 day,
    state.
 2. **F. Footprint** — own `sincosf`/`tanf` drops libm RSS (~0.4 MiB) and alone nearly
    closes the 1080p 12 MiB gap; cache hard caps keep memory predictable with long sessions.
-3. **B. Daily workflow** — config file, CLI flags, OSC 7 cwd for new tabs, tab reorder.
+3. **B. Daily workflow** — config file is done; add CLI flags, OSC 7 cwd for new tabs,
+   tab reorder.
 4. **C. Scrollback & search** — search + copy mode removes the biggest remaining gap
    versus foot/alacritty; scrollbar dot is trivial.
 5. **D. Input polish** — compose/dead keys, DECSCUSR shapes, OSC 10/11 reply, then
@@ -86,7 +89,7 @@ shell integration, damage-rect rendering.
 
 - Quick wins (`S`, mostly half-days): scrollbar indicator, OSC 7 cwd, compose table,
   OSC 10/11 queries, `.desktop`/man/help/version, signal cleanup, cache caps.
-- Medium (`M`, days): fuzzing + golden tests, config file, search/copy mode, tab drag/
-  detach, configurable keys, libm removal, damage-rect rendering.
+- Medium (`M`, days): fuzzing + golden tests, CLI flags + `--command`/`--cwd`, search/copy
+  mode, tab drag/detach, configurable keys, libm removal, damage-rect rendering.
 - Large (`L`): IME, font fallback chain, server/daemon mode, kitty exclusives,
   built-in multiplexer, GPU backend.

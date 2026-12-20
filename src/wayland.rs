@@ -1,5 +1,6 @@
 //! Wayland client layer: window, buffers, input, tabs/splits, clipboard, event loop.
 
+use crate::config::Config;
 use crate::input::{self, KeyEvent, KeyModes, Keyboard};
 use crate::pty::{self, Pty};
 use crate::render::{self, Rect, Renderer, Selection, View};
@@ -37,56 +38,6 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use xkbcommon::xkb::keysyms::*;
-
-pub struct Config {
-    pub font_px: f32,
-    pub alpha: u8,
-    pub scrollback_cap: usize,
-    pub init_w: i32,
-    pub init_h: i32,
-    pub padding: i32,
-    pub light: bool,
-    pub force_scale: Option<f32>,
-}
-
-impl Config {
-    fn from_env() -> Config {
-        let font_px = std::env::var("WISP_FONT_SIZE")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(18.0)
-            .clamp(6.0, 96.0);
-        let alpha_f = std::env::var("WISP_ALPHA")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.92)
-            .clamp(0.1, 1.0);
-        let scrollback_kb = std::env::var("WISP_SCROLLBACK_KB")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1024);
-        let padding = std::env::var("WISP_PADDING")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(8)
-            .clamp(0, 64);
-        let light = std::env::var("WISP_THEME").map(|s| s.eq_ignore_ascii_case("light")).unwrap_or(false);
-        let force_scale = std::env::var("WISP_SCALE")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .map(|v| v.clamp(0.5, 4.0));
-        Config {
-            font_px,
-            alpha: (alpha_f * 255.0).round() as u8,
-            scrollback_cap: scrollback_kb.saturating_mul(1024),
-            init_w: 1200,
-            init_h: 720,
-            padding,
-            light,
-            force_scale,
-        }
-    }
-}
 
 fn content_rect(rect: Rect, pad: i32) -> Rect {
     let p = pad.min(rect.w / 2).min(rect.h / 2).max(0);
@@ -132,7 +83,7 @@ struct Pane {
 
 impl Pane {
     fn new(cols: usize, rows: usize, cell_w: u16, cell_h: u16, cfg: &Config) -> io::Result<Pane> {
-        let pty = Pty::spawn(cols as u16, rows as u16, cell_w, cell_h)?;
+        let pty = Pty::spawn(cols as u16, rows as u16, cell_w, cell_h, cfg.shell.as_deref())?;
         let term = Terminal::new(cols, rows, cfg.scrollback_cap);
         Ok(Pane {
             pty,
@@ -1727,8 +1678,8 @@ fn disarm_timer(fd: RawFd) {
 }
 
 pub fn run() -> io::Result<()> {
-    let cfg = Config::from_env();
-    let mut renderer = Renderer::new(cfg.font_px, cfg.alpha, !cfg.light)
+    let cfg = Config::load();
+    let mut renderer = Renderer::new(cfg.font_px, cfg.alpha, !cfg.light, cfg.font.as_deref())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no usable monospace font found"))?;
     let init_scale = cfg.force_scale.unwrap_or(1.0);
     if (init_scale - 1.0).abs() > 0.001 {

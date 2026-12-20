@@ -207,8 +207,8 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(px: f32, alpha: u8, dark: bool) -> Option<Renderer> {
-        let fonts = FontSet::new(px, 1.0)?;
+    pub fn new(px: f32, alpha: u8, dark: bool, font: Option<&str>) -> Option<Renderer> {
+        let fonts = FontSet::new(px, 1.0, font)?;
         Some(Renderer { fonts, theme: Theme::new(alpha, dark), shapes: HashMap::new() })
     }
 
