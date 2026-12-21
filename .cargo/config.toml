@@ -1,0 +1,7 @@
+[build]
+# Small release binaries: frame pointers shrink the unwind table layout and
+# ICF folds duplicate monomorphized glue (rust-lld is the default linker).
+rustflags = [
+    "-C", "force-frame-pointers=yes",
+    "-C", "link-arg=-Wl,--icf=all",
+]

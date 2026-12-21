@@ -21,10 +21,20 @@ struct WinSize {
 }
 
 impl Pty {
-    pub fn spawn(cols: u16, rows: u16, cell_w: u16, cell_h: u16, shell_override: Option<&str>) -> io::Result<Pty> {
+    pub fn spawn(cols: u16, rows: u16, cell_w: u16, cell_h: u16, shell_override: Option<&str>, cwd: Option<&str>, command: Option<&str>) -> io::Result<Pty> {
         let (shell, argv0) = shell_command(shell_override);
+        let base = shell.rsplit('/').next().unwrap_or("sh").to_string();
         let shell_c = CString::new(shell.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell path"))?;
         let argv0_c = CString::new(argv0.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "argv0"))?;
+        let base_c = CString::new(base).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "argv0"))?;
+        let cwd_c = match cwd {
+            Some(c) => Some(CString::new(c).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cwd"))?),
+            None => None,
+        };
+        let cmd_c = match command {
+            Some(c) => Some(CString::new(c).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command"))?),
+            None => None,
+        };
 
         let mut ws = WinSize {
             ws_row: rows.max(1),
@@ -59,13 +69,27 @@ impl Pty {
                 let tpv = CString::new("wisp").unwrap();
                 libc::setenv(tp.as_ptr(), tpv.as_ptr(), 1);
 
-                if let Ok(home) = std::env::var("HOME") {
+                if let Some(c) = &cwd_c {
+                    if libc::chdir(c.as_ptr()) == 0 {
+                        // chdir ok
+                    } else if let Ok(home) = std::env::var("HOME") {
+                        if let Ok(h) = CString::new(home) {
+                            libc::chdir(h.as_ptr());
+                        }
+                    }
+                } else if let Ok(home) = std::env::var("HOME") {
                     if let Ok(h) = CString::new(home) {
                         libc::chdir(h.as_ptr());
                     }
                 }
-                let args = [argv0_c.as_ptr(), ptr::null()];
-                libc::execvp(shell_c.as_ptr(), args.as_ptr());
+                if let Some(cmd) = &cmd_c {
+                    let flag = CString::new("-c").unwrap();
+                    let args = [base_c.as_ptr(), flag.as_ptr(), cmd.as_ptr(), ptr::null()];
+                    libc::execvp(shell_c.as_ptr(), args.as_ptr());
+                } else {
+                    let args = [argv0_c.as_ptr(), ptr::null()];
+                    libc::execvp(shell_c.as_ptr(), args.as_ptr());
+                }
                 // exec failed
                 libc::write(2, b"wisp: exec shell failed\n".as_ptr() as *const _, 25);
                 libc::_exit(127);
@@ -101,6 +125,9 @@ impl Pty {
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = unsafe { libc::read(self.master, buf.as_mut_ptr() as *mut _, buf.len()) };
         if n >= 0 {
+            if n == 0 {
+                self.dead = true;
+            }
             Ok(n as usize)
         } else {
             let e = io::Error::last_os_error();
@@ -110,7 +137,10 @@ impl Pty {
                     self.dead = true;
                     Ok(0)
                 }
-                _ => Err(e),
+                _ => {
+                    self.dead = true;
+                    Err(e)
+                }
             }
         }
     }
@@ -131,7 +161,10 @@ impl Pty {
                     self.dead = true;
                     Ok(0)
                 }
-                _ => Err(e),
+                _ => {
+                    self.dead = true;
+                    Err(e)
+                }
             }
         }
     }
@@ -184,8 +217,84 @@ pub fn install_sigchld() {
         libc::sigemptyset(&mut sa.sa_mask);
         sa.sa_flags = 0; // no SA_RESTART: interrupt poll() on child exit
         libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
+        let mut ea: libc::sigaction = std::mem::zeroed();
+        ea.sa_sigaction = exit_handler as *const () as usize;
+        libc::sigemptyset(&mut ea.sa_mask);
+        ea.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &ea, ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &ea, ptr::null_mut());
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 }
 
+static EXIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn exit_requested() -> bool {
+    EXIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub fn clear_exit_requested() {
+    EXIT_REQUESTED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 extern "C" fn sigchld_handler(_sig: libc::c_int) {}
+extern "C" fn exit_handler(_sig: libc::c_int) {
+    EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Pty {
+    /// Hang up the shell/process group and close the master on app shutdown.
+    pub fn terminate(&mut self) {
+        if self.pid > 0 {
+            unsafe {
+                libc::kill(-self.pid, libc::SIGHUP);
+                libc::kill(self.pid, libc::SIGHUP);
+            }
+        }
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pty_spawn_command_and_eof() {
+        let mut p = Pty::spawn(20, 5, 8, 16, Some("/bin/sh"), None, Some("printf hello")).unwrap();
+        let pid = p.pid;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 128];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match p.read(&mut buf) {
+                Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
+                Ok(_) => {
+                    if p.dead { break; }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(String::from_utf8_lossy(&out).contains("hello"));
+        p.close();
+        let mut status = 0;
+        unsafe {
+            libc::waitpid(pid, &mut status, 0);
+        }
+    }
+
+    #[test]
+    fn signal_install_sets_exit_flag() {
+        clear_exit_requested();
+        install_sigchld();
+        assert!(!exit_requested());
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        assert!(exit_requested());
+        clear_exit_requested();
+    }
+}

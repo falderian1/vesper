@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=wisp
+Comment=Lightweight Wayland-native terminal emulator
+Exec=wisp
+TryExec=wisp
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;terminal;wayland;
+StartupNotify=true

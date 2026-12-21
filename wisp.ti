@@ -1,0 +1,2 @@
+wisp|wisp Wayland terminal,
+	use=xterm-256color,

@@ -73,6 +73,8 @@ pub struct FontSet {
     pub baseline: i32,
     paths: [Option<String>; 4],
     faces: [Option<Face>; 4],
+    fallback_paths: Vec<String>,
+    fallback_faces: Vec<Option<Face>>,
     cache: HashMap<(u8, u16), RasterGlyph>,
 }
 
@@ -82,6 +84,8 @@ impl FontSet {
         if paths[0].is_none() {
             return None;
         }
+        let fallback_paths = resolve_fallbacks(&paths);
+        let fallback_faces = (0..fallback_paths.len()).map(|_| None).collect();
         let mut fs = FontSet {
             px,
             dpi,
@@ -90,6 +94,8 @@ impl FontSet {
             baseline: 1,
             paths,
             faces: [None, None, None, None],
+            fallback_paths,
+            fallback_faces,
             cache: HashMap::new(),
         };
         fs.ensure_face(STYLE_REGULAR)?;
@@ -153,12 +159,47 @@ impl FontSet {
         None
     }
 
-    pub fn gid(&mut self, style: u8, ch: char) -> u16 {
-        let s = self.ensure_face(style).unwrap_or(0) as usize;
-        match self.faces[s].as_ref() {
-            Some(face) => face.font.glyph_id(ch).0,
-            None => 0,
+    fn ensure_fallback(&mut self, idx: usize) -> bool {
+        if idx >= self.fallback_paths.len() {
+            return false;
         }
+        if self.fallback_faces[idx].is_some() {
+            return true;
+        }
+        let path = self.fallback_paths[idx].clone();
+        let Some(map) = Mapping::open(&path) else { return false };
+        let bytes = map.slice();
+        let Ok(font) = FontRef::try_from_slice(bytes) else { return false };
+        self.fallback_faces[idx] = Some(Face { font, _map: map });
+        true
+    }
+
+    /// Resolve a character to (font key, glyph id). Keys 0..=3 are primary
+    /// style faces; 4+ index the outline fallback fonts. Returns glyph 0 when
+    /// nothing in the chain covers the character.
+    pub fn resolve(&mut self, style: u8, ch: char) -> (u8, u16) {
+        let s = self.ensure_face(style).unwrap_or(0);
+        if let Some(face) = self.faces[s as usize].as_ref() {
+            let gid = face.font.glyph_id(ch).0;
+            if gid != 0 {
+                return (s, gid);
+            }
+        }
+        for i in 0..self.fallback_paths.len() {
+            if self.ensure_fallback(i) {
+                if let Some(face) = self.fallback_faces[i].as_ref() {
+                    let gid = face.font.glyph_id(ch).0;
+                    if gid != 0 {
+                        return ((4 + i) as u8, gid);
+                    }
+                }
+            }
+        }
+        (s, 0)
+    }
+
+    pub fn needs_fallback(&mut self, style: u8, ch: char) -> bool {
+        self.resolve(style, ch).0 >= 4
     }
 
     /// Returns (font bytes, pixels per font unit) for shaping with rustybuzz.
@@ -172,13 +213,23 @@ impl FontSet {
         Some((face._map.slice(), self.effective_px() / height_units))
     }
 
-    pub fn glyph(&mut self, style: u8, gid: u16) -> &RasterGlyph {
-        let s = self.ensure_face(style).unwrap_or(0);
-        let key = (s, gid);
+    pub fn glyph(&mut self, font_key: u8, gid: u16) -> &RasterGlyph {
+        let fk = if font_key < 4 {
+            self.ensure_face(font_key).unwrap_or(0)
+        } else {
+            let i = (font_key - 4) as usize;
+            if self.ensure_fallback(i) { font_key } else { 0 }
+        };
+        let key = (fk, gid);
         if !self.cache.contains_key(&key) {
             let px = self.effective_px();
             let glyph = GlyphId(gid).with_scale_and_position(px, point(0.0, 0.0));
-            let rg = match self.faces[s as usize].as_ref().and_then(|f| f.font.outline_glyph(glyph)) {
+            let face = if fk < 4 {
+                self.faces[fk as usize].as_ref()
+            } else {
+                self.fallback_faces.get((fk - 4) as usize).and_then(|f| f.as_ref())
+            };
+            let rg = match face.and_then(|f| f.font.outline_glyph(glyph)) {
                 Some(outlined) => {
                     let b = outlined.px_bounds();
                     let w = b.width() as usize;
@@ -200,6 +251,9 @@ impl FontSet {
                 }
                 None => RasterGlyph::empty(),
             };
+            if self.cache.len() >= 4096 {
+                self.cache.clear();
+            }
             self.cache.insert(key, rg);
         }
         &self.cache[&key]
@@ -207,11 +261,86 @@ impl FontSet {
 
     /// Drop file-backed font pages from this process's RSS; they refault on demand.
     pub fn drop_pages(&self) {
-        for face in self.faces.iter().flatten() {
+        for face in self.faces.iter().flatten().chain(self.fallback_faces.iter().flatten()) {
             unsafe {
                 libc::madvise(face._map.ptr, face._map.len, libc::MADV_DONTNEED);
             }
         }
+    }
+}
+
+fn resolve_fallbacks(primary: &[Option<String>; 4]) -> Vec<String> {
+    let prim = primary[0].as_deref().unwrap_or("");
+    let mut candidates: Vec<String> = [
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/TTF/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-Regular.ttf",
+    ].iter().map(|s| s.to_string()).collect();
+    // Common CJK / broad-coverage fallback locations (outline fonts only;
+    // bitmap-only color emoji are skipped because ab_glyph can't rasterize them).
+    let dirs = [
+        "/usr/share/fonts/noto-cjk",
+        "/usr/share/fonts/opentype/noto",
+        "/usr/share/fonts/noto",
+        "/usr/share/fonts/truetype/noto",
+        "/usr/share/fonts/TTF",
+        "/usr/share/fonts/truetype",
+    ];
+    let needles = [
+        "NotoSansCJK", "NotoSansMonoCJK", "NotoSansSC", "NotoSansTC", "NotoSansJP",
+        "NotoSansKR", "DroidSansFallback", "wqy-zenhei", "wqy-microhei", "unifont",
+        "NotoSans-", "DejaVuSansMono", "LiberationMono",
+    ];
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !(name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc")) {
+                continue;
+            }
+            if !needles.iter().any(|n| name.starts_with(n)) {
+                continue;
+            }
+            let s = path.to_string_lossy().to_string();
+            if s != prim && !candidates.iter().any(|c| c == &s) {
+                candidates.push(s);
+            }
+            if candidates.len() >= 12 {
+                break;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for c in candidates {
+        if c != prim && std::path::Path::new(&c).exists() && !out.iter().any(|p| p == &c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_fallback_if_installed() {
+        let Some(mut fs) = FontSet::new(15.5, 1.0, None) else { return };
+        let has_symbols2 = fs.fallback_paths.iter().any(|p| p.contains("NotoSansSymbols2"));
+        if !has_symbols2 {
+            return;
+        }
+        let (fk, gid) = fs.resolve(STYLE_REGULAR, '\u{1F4E6}');
+        assert!(fk >= 4, "package emoji should use fallback");
+        assert!(gid != 0);
+        let g = fs.glyph(fk, gid);
+        assert!(g.w > 0 && g.h > 0);
+        // Nerd Font PUA icons stay on the primary face.
+        let (pk, pg) = fs.resolve(STYLE_REGULAR, '\u{e0a0}');
+        assert!(pk < 4 && pg != 0);
     }
 }
 
@@ -254,4 +383,39 @@ fn resolve_paths(custom: Option<&str>) -> [Option<String>; 4] {
         }
     }
     [None, None, None, None]
+}
+
+#[cfg(test)]
+impl FontSet {
+    /// Deterministic faux font for golden-frame tests (no system font dependency).
+    pub fn test_fixture(cell_w: usize, cell_h: usize, baseline: i32) -> FontSet {
+        let (w, h) = (7usize, 9usize);
+        let mut cov = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let c = if x == 0 || y == 0 || x + 1 == w || y + 1 == h || x == y {
+                    190
+                } else if (x * 3 + y) % 5 == 0 {
+                    70
+                } else {
+                    0
+                };
+                cov[y * w + x] = c;
+            }
+        }
+        let mut cache = HashMap::new();
+        cache.insert((0u8, 0u16), RasterGlyph { w, h, left: 0, top: -(h as i32) + 1, cov });
+        FontSet {
+            px: 16.0,
+            dpi: 1.0,
+            cell_w,
+            cell_h,
+            baseline,
+            paths: [None, None, None, None],
+            faces: [None, None, None, None],
+            fallback_paths: Vec::new(),
+            fallback_faces: Vec::new(),
+            cache,
+        }
+    }
 }

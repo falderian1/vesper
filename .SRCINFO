@@ -1,0 +1,19 @@
+pkgbase = wisp
+	pkgdesc = Lightweight Wayland-native terminal emulator in Rust
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://codeberg.org/falderian/wisp
+	arch = x86_64
+	arch = aarch64
+	license = custom
+	makedepends = rust
+	makedepends = ncurses
+	depends = libxkbcommon
+	depends = wayland
+	depends = glibc
+	depends = gcc-libs
+	depends = ncurses
+	options = !lto
+	options = !debug
+
+pkgname = wisp

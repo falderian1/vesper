@@ -2,6 +2,32 @@
 
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemePref {
+    Auto,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scheme {
+    Default,
+    Flexoki,
+    Vscode,
+    Kanso,
+}
+
+pub fn parse_scheme(v: &str) -> Option<Scheme> {
+    match v.to_ascii_lowercase().as_str() {
+        "default" => Some(Scheme::Default),
+        "flexoki" => Some(Scheme::Flexoki),
+        "vscode" => Some(Scheme::Vscode),
+        "kanso" | "kanagawa" => Some(Scheme::Kanso),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
 pub struct Config {
     pub font: Option<String>,
     pub font_px: f32,
@@ -10,10 +36,14 @@ pub struct Config {
     pub init_w: i32,
     pub init_h: i32,
     pub padding: i32,
-    pub light: bool,
+    pub theme: ThemePref,
+    pub scheme: Scheme,
     pub force_scale: Option<f32>,
     /// Extra shell override (WISP_SHELL / config `shell`); falls back to $SHELL in pty.rs.
     pub shell: Option<String>,
+    pub cwd: Option<String>,
+    pub command: Option<String>,
+    pub key_bindings: Vec<(String, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -22,17 +52,19 @@ struct Settings {
     font_size: Option<f32>,
     alpha: Option<f32>,
     padding: Option<i32>,
-    theme: Option<bool>,
+    theme: Option<ThemePref>,
+    scheme: Option<Scheme>,
     /// Some(None) = auto (compositor decides); Some(Some(v)) = forced scale.
     scale: Option<Option<f32>>,
     scrollback_kb: Option<usize>,
     shell: Option<String>,
+    key_bindings: Vec<(String, String)>,
 }
 
 impl Config {
-    pub fn load() -> Config {
+    pub fn load_with(config_override: Option<&str>, cwd: Option<&str>, command: Option<&str>) -> Config {
         let mut s = Settings::default();
-        if let Some(path) = config_path() {
+        if let Some(path) = config_path(config_override) {
             match std::fs::read_to_string(&path) {
                 Ok(text) => apply_text(&mut s, &text, &path),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -40,11 +72,21 @@ impl Config {
             }
         }
         apply_env(&mut s);
-        s.into_config()
+        let mut cfg = s.into_config();
+        if let Some(c) = cwd {
+            cfg.cwd = Some(expand_tilde(c));
+        }
+        if let Some(c) = command {
+            cfg.command = Some(c.to_string());
+        }
+        cfg
     }
 }
 
-fn config_path() -> Option<PathBuf> {
+fn config_path(cli_override: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = cli_override {
+        return if p.is_empty() { None } else { Some(PathBuf::from(p)) };
+    }
     if let Some(v) = std::env::var_os("WISP_CONFIG") {
         // An empty WISP_CONFIG disables config file loading.
         return if v.is_empty() { None } else { Some(PathBuf::from(v)) };
@@ -120,15 +162,19 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 .map(|v| s.scrollback_kb = Some(v))
                 .map_err(|_| format!("invalid integer `{}`", value)),
             "theme" => match value.to_ascii_lowercase().as_str() {
+                "auto" => {
+                    s.theme = Some(ThemePref::Auto);
+                    Ok(())
+                }
                 "dark" => {
-                    s.theme = Some(false);
+                    s.theme = Some(ThemePref::Dark);
                     Ok(())
                 }
                 "light" => {
-                    s.theme = Some(true);
+                    s.theme = Some(ThemePref::Light);
                     Ok(())
                 }
-                _ => Err(format!("invalid theme `{}` (want dark or light)", value)),
+                _ => Err(format!("invalid theme `{}` (want auto, dark or light)", value)),
             },
             "scale" => {
                 if value.eq_ignore_ascii_case("auto") {
@@ -140,6 +186,17 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
             }
             "shell" => {
                 s.shell = if value.is_empty() { None } else { Some(value.to_string()) };
+                Ok(())
+            }
+            "scheme" | "preset" => match parse_scheme(value) {
+                Some(v) => {
+                    s.scheme = Some(v);
+                    Ok(())
+                }
+                None => Err(format!("invalid scheme `{}` (want default, flexoki, vscode or kanso)", value)),
+            },
+            _ if key.starts_with("key_") => {
+                s.key_bindings.push((key[4..].to_string(), value.to_string()));
                 Ok(())
             }
             _ => Err(format!("unknown key `{}`", key)),
@@ -192,8 +249,9 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
             Err(_) => return false,
         },
         "WISP_THEME" => match value.to_ascii_lowercase().as_str() {
-            "dark" => s.theme = Some(false),
-            "light" => s.theme = Some(true),
+            "auto" => s.theme = Some(ThemePref::Auto),
+            "dark" => s.theme = Some(ThemePref::Dark),
+            "light" => s.theme = Some(ThemePref::Light),
             _ => return false,
         },
         "WISP_SCALE" => {
@@ -207,6 +265,10 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
             }
         }
         "WISP_SHELL" => s.shell = Some(value.to_string()),
+        "WISP_SCHEME" => match parse_scheme(value) {
+            Some(v) => s.scheme = Some(v),
+            None => return false,
+        },
         _ => return false,
     }
     true
@@ -240,9 +302,13 @@ impl Settings {
             init_w: 1200,
             init_h: 720,
             padding: self.padding.unwrap_or(8).clamp(0, 64),
-            light: self.theme.unwrap_or(false),
+            theme: self.theme.unwrap_or(ThemePref::Auto),
+            scheme: self.scheme.unwrap_or(Scheme::Default),
             force_scale,
             shell: self.shell.filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)),
+            cwd: None,
+            command: None,
+            key_bindings: self.key_bindings.clone(),
         }
     }
 }
@@ -264,7 +330,8 @@ mod tests {
         assert_eq!(c.alpha, 235);
         assert_eq!(c.padding, 8);
         assert_eq!(c.scrollback_cap, 1024 * 1024);
-        assert!(!c.light);
+        assert_eq!(c.theme, ThemePref::Auto);
+        assert_eq!(c.scheme, Scheme::Default);
         assert!(c.force_scale.is_none());
         assert!(c.font.is_none());
         assert!(c.shell.is_none());
@@ -291,7 +358,7 @@ mod tests {
         assert_eq!(c.font_px, 20.0);
         assert!((c.alpha as f32 - 127.5).abs() <= 1.0);
         assert_eq!(c.padding, 12);
-        assert!(c.light);
+        assert_eq!(c.theme, ThemePref::Light);
         assert_eq!(c.force_scale, Some(1.5));
         assert_eq!(c.scrollback_cap, 2048 * 1024);
         assert_eq!(c.shell.as_deref(), Some("/bin/zsh"));
@@ -318,9 +385,21 @@ mod tests {
         assert!(!apply_env_var(&mut s, "WISP_PADDING", "oops"));
         let c = s.into_config();
         assert_eq!(c.font_px, 22.0);
-        assert!(!c.light);
+        assert_eq!(c.theme, ThemePref::Dark);
         assert!(c.force_scale.is_none());
         assert_eq!(c.padding, 2);
+    }
+
+    #[test]
+    fn theme_auto_and_env() {
+        let mut s = parse("theme = auto\n");
+        assert_eq!(s.clone().into_config().theme, ThemePref::Auto);
+        assert!(apply_env_var(&mut s, "WISP_THEME", "light"));
+        assert_eq!(s.into_config().theme, ThemePref::Light);
+        let mut s = Settings::default();
+        assert!(apply_env_var(&mut s, "WISP_THEME", "auto"));
+        assert!(!apply_env_var(&mut s, "WISP_THEME", "blue"));
+        assert_eq!(s.into_config().theme, ThemePref::Auto);
     }
 
     #[test]
@@ -330,5 +409,26 @@ mod tests {
         assert_eq!(unquote("\"x y\""), "x y");
         assert_eq!(unquote("'x'"), "x");
         assert_eq!(unquote("x"), "x");
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn scheme_and_keybindings_parse() {
+        let mut s = Settings::default();
+        apply_text(&mut s, "scheme = flexoki\nkey_new_tab = alt+n\nkey_bogus_x = ctrl+x\n", Path::new("t"));
+        let c = s.into_config();
+        assert_eq!(c.scheme, Scheme::Flexoki);
+        assert!(c.key_bindings.iter().any(|(k, v)| k == "new_tab" && v == "alt+n"));
+        assert!(c.key_bindings.iter().any(|(k, _)| k == "bogus_x"));
+        assert_eq!(parse_scheme("vscode"), Some(Scheme::Vscode));
+        assert_eq!(parse_scheme("kanagawa"), Some(Scheme::Kanso));
+        assert_eq!(parse_scheme("nope"), None);
+        let mut s = Settings::default();
+        assert!(apply_env_var(&mut s, "WISP_SCHEME", "kanso"));
+        assert_eq!(s.into_config().scheme, Scheme::Kanso);
     }
 }

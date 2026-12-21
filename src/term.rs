@@ -144,6 +144,17 @@ pub struct Terminal {
     pub bg: u32,
     pub attrs: u32,
     pub cursor_visible: bool,
+    /// DECSCUSR style value 0..=6.
+    pub cursor_style: u8,
+    pub kitty_flags: u32,
+    pub kitty_stack: Vec<u32>,
+    pub mouse_utf8: bool,
+    pub mouse_urxvt: bool,
+    pub mouse_pixels: bool,
+    pub sync_output: bool,
+    pub cwd: Option<String>,
+    pub query_fg: u32,
+    pub query_bg: u32,
     pub bracketed_paste: bool,
     pub app_cursor: bool,
     pub app_keypad: bool,
@@ -175,6 +186,16 @@ impl Terminal {
             bg: C_DEFAULT,
             attrs: 0,
             cursor_visible: true,
+            cursor_style: 0,
+            kitty_flags: 0,
+            kitty_stack: Vec::new(),
+            mouse_utf8: false,
+            mouse_urxvt: false,
+            mouse_pixels: false,
+            sync_output: false,
+            cwd: None,
+            query_fg: 0xd7dae0,
+            query_bg: 0x1b1e24,
             bracketed_paste: false,
             app_cursor: false,
             app_keypad: false,
@@ -218,6 +239,18 @@ impl Terminal {
     pub fn cursor(&self) -> (usize, usize) {
         let s = self.screen();
         (s.cx, s.cy)
+    }
+
+    pub fn cursor_blink(&self) -> bool {
+        matches!(self.cursor_style, 0 | 1 | 3 | 5)
+    }
+
+    pub fn cursor_shape(&self) -> u8 {
+        match self.cursor_style {
+            3 | 4 => 1,
+            5 | 6 => 2,
+            _ => 0,
+        }
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -481,10 +514,23 @@ impl Terminal {
         }
     }
 
+    fn attach_mark(&mut self, mark: char) {
+        let s = self.screen_mut();
+        if s.wrap_pending { return; }
+        let (cx, cy) = (s.cx.min(s.cols - 1), s.cy.min(s.rows - 1));
+        if cx == 0 { return; }
+        let idx = s.idx(cx - 1, cy);
+        let base = s.cells[idx].ch();
+        if let Some(ch) = compose_mark(base, mark) {
+            s.cells[idx].ch_attrs = (s.cells[idx].ch_attrs & !CH_MASK) | (ch as u32);
+            self.dirty = true;
+        }
+    }
+
     fn puts(&mut self, c: char) {
         let w = c.width().unwrap_or(1);
         if w == 0 {
-            // Combining mark: attach to previous cell as its own char (best effort: ignore).
+            self.attach_mark(c);
             return;
         }
         let w = if w > 2 { 2 } else { w };
@@ -652,6 +698,9 @@ impl Terminal {
     }
 
     fn leave_alt(&mut self, restore_cursor: bool) {
+        if !self.alt_active {
+            return;
+        }
         self.alt_active = false;
         if restore_cursor {
             self.restore_cursor();
@@ -777,6 +826,10 @@ impl Terminal {
                     }
                 }
                 2004 => self.bracketed_paste = enable,
+                2026 => self.sync_output = enable,
+                1005 => self.mouse_utf8 = enable,
+                1015 => self.mouse_urxvt = enable,
+                1016 => self.mouse_pixels = enable,
                 9 | 1000 => set_flag(&mut self.mouse_mode, 1, enable),
                 1002 => set_flag(&mut self.mouse_mode, 2, enable),
                 1003 => set_flag(&mut self.mouse_mode, 4, enable),
@@ -811,6 +864,45 @@ impl Terminal {
         };
         let rows = self.rows();
         let cols = self.cols();
+        if action == 'q' && intermediates == b" " {
+            let style = n(0, 0) as u8;
+            self.cursor_style = if style <= 6 { style } else { 0 };
+            self.dirty = true;
+            return;
+        }
+        if action == 'u' {
+            let first = slices.first().and_then(|s| s.first()).copied().unwrap_or(0) as u32;
+            match intermediates.first() {
+                Some(b'>') => {
+                    self.kitty_stack.push(self.kitty_flags);
+                    self.kitty_flags = first;
+                    self.dirty = true;
+                    return;
+                }
+                Some(b'<') => {
+                    let num = if first == 0 { 1 } else { first };
+                    for _ in 0..num {
+                        if let Some(f) = self.kitty_stack.pop() {
+                            self.kitty_flags = f;
+                        }
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Some(b'=') => {
+                    let mode = n(1, 1);
+                    match mode {
+                        1 => self.kitty_flags = first,
+                        2 => self.kitty_flags |= first,
+                        3 => self.kitty_flags &= !first,
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
         match action {
             'A' => {
                 let s = self.screen_mut();
@@ -1102,6 +1194,32 @@ impl Terminal {
                     }
                 }
             }
+            b"7" => {
+                if params.len() > 1 {
+                    let s = String::from_utf8_lossy(params[1]);
+                    if let Some(rest) = s.strip_prefix("file://") {
+                        if let Some(i) = rest.find('/') {
+                            self.cwd = Some(percent_decode(&rest[i..]));
+                        }
+                    }
+                }
+            }
+            b"10" | b"11" => {
+                if params.len() > 1 {
+                    let arg = String::from_utf8_lossy(params[1]);
+                    let is_fg = cmd == b"10";
+                    if arg == "?" {
+                        let rgb = if is_fg { self.query_fg } else { self.query_bg };
+                        let r = (rgb >> 16) & 0xff;
+                        let g = (rgb >> 8) & 0xff;
+                        let b = rgb & 0xff;
+                        let reply = format!("\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\", String::from_utf8_lossy(cmd), r, r, g, g, b, b);
+                        self.replies.extend_from_slice(reply.as_bytes());
+                    } else if let Some(rgb) = parse_osc_rgb(&arg) {
+                        if is_fg { self.query_fg = rgb; } else { self.query_bg = rgb; }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1277,6 +1395,26 @@ impl Terminal {
         }
     }
 
+    /// Extract a rectangular/block selection (rows start..=end, columns min..=max).
+    pub fn selection_text_block(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        let c0 = start.1.min(end.1);
+        let c1 = start.1.max(end.1);
+        let mut out = String::new();
+        let (l0, l1) = if start.0 <= end.0 { (start.0, end.0) } else { (end.0, start.0) };
+        for line in l0..=l1 {
+            let Some(cells) = self.line_cells(line) else { break };
+            if c0 >= cells.len() { continue; }
+            let b = (c1 + 1).min(cells.len());
+            let mut tmp = String::new();
+            push_cells(&mut tmp, &cells[c0..b]);
+            out.push_str(tmp.trim_end_matches(' '));
+            if line < l1 {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     /// Extract text between two linear cell positions (history coordinates).
     /// start <= end, both inclusive. Line breaks are inserted at row ends unless wrapped.
     pub fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
@@ -1320,6 +1458,62 @@ fn push_cells_trimmed(out: &mut String, cells: &[Cell]) {
     push_cells(&mut tmp, cells);
     let trimmed = tmp.trim_end_matches(' ');
     out.push_str(trimmed);
+}
+
+fn compose_mark(base: char, mark: char) -> Option<char> {
+    let lower = base.to_ascii_lowercase();
+    let pairs: &[(char, char)] = match mark {
+        '\u{0300}' => &[('a', 'à'), ('e', 'è'), ('i', 'ì'), ('o', 'ò'), ('u', 'ù')],
+        '\u{0301}' => &[('a', 'á'), ('c', 'ć'), ('e', 'é'), ('i', 'í'), ('n', 'ń'), ('o', 'ó'), ('s', 'ś'), ('u', 'ú'), ('y', 'ý'), ('z', 'ź')],
+        '\u{0302}' => &[('a', 'â'), ('c', 'ĉ'), ('e', 'ê'), ('g', 'ĝ'), ('h', 'ĥ'), ('i', 'î'), ('j', 'ĵ'), ('o', 'ô'), ('s', 'ŝ'), ('u', 'û'), ('w', 'ŵ'), ('y', 'ŷ')],
+        '\u{0303}' => &[('a', 'ã'), ('n', 'ñ'), ('o', 'õ')],
+        '\u{0308}' => &[('a', 'ä'), ('e', 'ë'), ('i', 'ï'), ('o', 'ö'), ('u', 'ü'), ('y', 'ÿ')],
+        '\u{0327}' => &[('c', 'ç'), ('s', 'ş'), ('t', 'ţ')],
+        '\u{030C}' => &[('c', 'č'), ('d', 'ď'), ('e', 'ě'), ('n', 'ň'), ('r', 'ř'), ('s', 'š'), ('t', 'ť'), ('z', 'ž')],
+        '\u{030A}' => &[('a', 'å'), ('u', 'ů')],
+        '\u{0304}' => &[('a', 'ā'), ('e', 'ē'), ('i', 'ī'), ('o', 'ō'), ('u', 'ū')],
+        '\u{0306}' => &[('a', 'ă'), ('e', 'ĕ'), ('g', 'ğ'), ('i', 'ĭ'), ('o', 'ŏ'), ('u', 'ŭ')],
+        _ => &[],
+    };
+    let ch = pairs.iter().find(|(b, _)| *b == lower).map(|(_, c)| *c)?;
+    if base.is_uppercase() { ch.to_uppercase().next() } else { Some(ch) }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hv = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(h), Some(l)) = (hv(b[i + 1]), hv(b[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_osc_rgb(s: &str) -> Option<u32> {
+    let rest = s.strip_prefix("rgb:")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 3 { return None; }
+    let comp = |p: &str| -> Option<u32> {
+        if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let v = u32::from_str_radix(p, 16).ok()?;
+        let max = (1u32 << (4 * p.len() as u32)) - 1;
+        Some((v * 255 + max / 2) / max)
+    };
+    Some((comp(parts[0])? << 16) | (comp(parts[1])? << 8) | comp(parts[2])?)
 }
 
 // ---- base64 ----
@@ -1469,27 +1663,21 @@ mod tests {
     }
 
     #[test]
+    fn selection_block_extracts_columns() {
+        let (mut t, mut p) = term(6, 3);
+        run(&mut t, &mut p, "abcde\r\nfghij\r\nklmno");
+        let txt = t.selection_text_block((0, 1), (2, 3));
+        assert_eq!(txt, "bcd\nghi\nlmn");
+        assert_eq!(t.selection_text_block((2, 3), (0, 1)), "bcd\nghi\nlmn");
+    }
+
+    #[test]
     fn osc_title_and_clipboard() {
         let (mut t, mut p) = term(10, 2);
         run(&mut t, &mut p, "\x1b]2;hello\x07\x1b]52;c;aGk=\x07");
         assert_eq!(t.title, "hello");
         assert_eq!(t.clipboard_set.as_deref(), Some(b"hi".as_slice()));
         assert_eq!(base64_encode(b"hi"), "aGk=");
-    }
-
-    fn logical_text(t: &Terminal) -> String {
-        let mut out = String::new();
-        let sb = t.scrollback.len();
-        for line in 0..sb + t.rows() {
-            let cells = t.line_cells(line).unwrap();
-            for c in cells {
-                if !c.is_widecont() {
-                    out.push(c.ch());
-                }
-            }
-            out.push(if cells.last().map(|c| c.is_wrapped()).unwrap_or(false) { '|' } else { '\n' });
-        }
-        out
     }
 
     #[test]
@@ -1544,5 +1732,119 @@ mod tests {
         run(&mut t, &mut p, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
         assert!(!t.mouse_tracking());
         assert!(!t.mouse_sgr);
+    }
+
+    #[test]
+    fn fuzz_parser_and_reflow_invariants() {
+        let mut seed: u64 = 0x9e3779b97f4a7c15;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet: &[u8] = b"\x1b[]()#;?0123456789hlmABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz \r\n\t\x08\x07\x0c\x00\x7f\x9b\x9d\xc2\xa0\xe2\x80\x80\xf0\x9f\x93\xa6\xff";
+        let mut t = Terminal::new(40, 12, 64 * 1024);
+        let mut p = vte::Parser::new();
+        for step in 0..2500u32 {
+            let n = (rnd() % 72 + 1) as usize;
+            let mut chunk = Vec::with_capacity(n);
+            for _ in 0..n {
+                chunk.push(alphabet[(rnd() as usize) % alphabet.len()]);
+            }
+            t.feed(&mut p, &chunk);
+            assert!(t.cols() >= 1 && t.rows() >= 1);
+            let (cx, cy) = t.cursor();
+            assert!(cx < t.cols() && cy < t.rows());
+            assert_eq!(t.screen().cells.len(), t.cols() * t.rows());
+            let sb = t.scrollback.len();
+            assert!(t.line_cells(sb + t.rows() - 1).is_some());
+            if step % 29 == 0 {
+                let cols = (rnd() % 90 + 1) as usize;
+                let rows = (rnd() % 32 + 1) as usize;
+                t.resize(cols, rows);
+                assert_eq!((t.cols(), t.rows()), (cols, rows));
+                let (cx, cy) = t.cursor();
+                assert!(cx < cols && cy < rows);
+                let sb = t.scrollback.len();
+                assert!(t.line_cells(sb + rows - 1).is_some());
+            }
+        }
+        let flood = "\x1b[".repeat(500);
+        t.feed(&mut p, flood.as_bytes());
+        let (cx, cy) = t.cursor();
+        assert!(cx < t.cols() && cy < t.rows());
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use vte::Parser;
+
+    #[test]
+    fn osc7_cwd_and_color_queries() {
+        let mut t = Terminal::new(20, 3, 4096);
+        let mut p = Parser::new();
+        t.query_fg = 0x112233;
+        t.query_bg = 0x445566;
+        t.feed(&mut p, b"\x1b]7;file://host/tmp/a%20b\x07");
+        assert_eq!(t.cwd.as_deref(), Some("/tmp/a b"));
+        t.feed(&mut p, b"\x1b]10;?\x07\x1b]11;?\x07");
+        let replies = String::from_utf8_lossy(&t.replies);
+        assert!(replies.contains("]10;rgb:1111/2222/3333"), "{}", replies);
+        assert!(replies.contains("]11;rgb:4444/5555/6666"), "{}", replies);
+        t.feed(&mut p, b"\x1b]11;rgb:ff/00/80\x07");
+        assert_eq!(t.query_bg, 0xff0080);
+    }
+
+    #[test]
+    fn decscusr_cursor_styles() {
+        let mut t = Terminal::new(10, 2, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"\x1b[4 q");
+        assert_eq!((t.cursor_style, t.cursor_shape(), t.cursor_blink()), (4, 1, false));
+        t.feed(&mut p, b"\x1b[6 q");
+        assert_eq!((t.cursor_style, t.cursor_shape(), t.cursor_blink()), (6, 2, false));
+        t.feed(&mut p, b"\x1b[1 q");
+        assert_eq!((t.cursor_style, t.cursor_shape(), t.cursor_blink()), (1, 0, true));
+        t.feed(&mut p, b"\x1b[0 q");
+        assert_eq!(t.cursor_style, 0);
+    }
+
+    #[test]
+    fn modern_modes_and_grapheme_marks() {
+        let mut t = Terminal::new(10, 2, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"\x1b[?2026h");
+        assert!(t.sync_output);
+        t.feed(&mut p, b"\x1b[?2026l");
+        assert!(!t.sync_output);
+        t.feed(&mut p, b"\x1b[>5u");
+        assert_eq!((t.kitty_flags, t.kitty_stack.len()), (5, 1));
+        t.feed(&mut p, b"\x1b[=3;2u");
+        assert_eq!(t.kitty_flags, 7);
+        t.feed(&mut p, b"\x1b[<u");
+        assert_eq!((t.kitty_flags, t.kitty_stack.len()), (0, 0));
+        t.feed(&mut p, b"\x1b[?1000h\x1b[?1005h\x1b[?1015h\x1b[?1016h");
+        assert!(t.mouse_utf8 && t.mouse_urxvt && t.mouse_pixels);
+        t.feed(&mut p, "e\u{301}".as_bytes());
+        assert_eq!(t.screen().row(0)[0].ch(), 'é');
+        assert_eq!(t.cursor(), (1, 0));
+    }
+
+    #[test]
+    fn duplicate_alt_leave_keeps_cursor() {
+        let mut t = Terminal::new(10, 4, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"one\r\ntwo\r\n\x1b[?1049h\x1b[HALT\x1b[?1049l");
+        let saved = t.cursor();
+        assert_eq!(saved, (0, 2));
+        t.feed(&mut p, b"three\r\n");
+        let moved = t.cursor();
+        assert_ne!(moved, saved);
+        // Helix (crossterm) emits a second 1049l on exit; it must be a no-op.
+        t.feed(&mut p, b"\x1b[?1049l");
+        assert_eq!(t.cursor(), moved);
     }
 }

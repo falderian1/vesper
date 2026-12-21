@@ -15,11 +15,21 @@
 # Inner grid padding in logical pixels (0..64). Default 8.
 # padding = 8
 
-# dark | light  (Ctrl+Shift+L toggles at runtime). Default dark.
-# theme = dark
+# auto | dark | light. Default auto: follows the desktop portal color-scheme
+# (org.freedesktop.appearance/color-scheme) and falls back to dark if unavailable.
+# Ctrl+Shift+L toggles manual dark/light and stops following the system;
+# Ctrl+Shift+A returns to auto mode (follows the desktop portal).
+# theme = auto
 
 # Output scale: a number 0.5..4.0, or auto to follow the compositor. Default auto.
 # scale = auto
+
+# Color scheme preset (each has dark/light variants): default | flexoki | vscode | kanso.
+# scheme = default
+
+# Configurable keybindings: key_<command-id> = chord (value none disables).
+# Example: key_new_tab = alt+n ; key_search = ctrl+shift+f ; key_palette = ctrl+shift+p
+# key_close_pane = ctrl+shift+w
 
 # Scrollback byte cap in KB. Default 1024 (1 MB).
 # scrollback_kb = 1024

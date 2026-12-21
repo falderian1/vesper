@@ -1,5 +1,6 @@
 //! Software renderer: terminal grid -> premultiplied ARGB8888 pixels.
 
+use crate::config::Scheme;
 use crate::font::{self, FontSet};
 use crate::term::{A_BOLD, A_DIM, A_HIDDEN, A_ITALIC, A_REVERSE, A_STRIKE, A_UNDERLINE, C_DEFAULT, C_INDEXED, C_KIND_MASK, C_RGB, Terminal};
 use std::collections::HashMap;
@@ -33,19 +34,36 @@ impl Rect {
 pub struct Selection {
     pub start: (usize, usize),
     pub end: (usize, usize),
+    pub block: bool,
 }
 
 impl Selection {
     pub fn ordered(a: (usize, usize), b: (usize, usize)) -> Selection {
         if a <= b {
-            Selection { start: a, end: b }
+            Selection { start: a, end: b, block: false }
         } else {
-            Selection { start: b, end: a }
+            Selection { start: b, end: a, block: false }
+        }
+    }
+    pub fn block(a: (usize, usize), b: (usize, usize)) -> Selection {
+        if a.0 <= b.0 {
+            Selection { start: a, end: b, block: true }
+        } else {
+            Selection { start: b, end: a, block: true }
         }
     }
     pub fn contains(&self, line: usize, col: usize) -> bool {
-        let p = (line, col);
-        p >= self.start && p <= self.end
+        if self.block {
+            if line < self.start.0 || line > self.end.0 {
+                return false;
+            }
+            let c0 = self.start.1.min(self.end.1);
+            let c1 = self.start.1.max(self.end.1);
+            col >= c0 && col <= c1
+        } else {
+            let p = (line, col);
+            p >= self.start && p <= self.end
+        }
     }
 }
 
@@ -54,6 +72,7 @@ pub struct View {
     pub cursor_on: bool,
     pub scroll_offset: usize,
     pub selection: Option<Selection>,
+    pub cursor_style: u8,
 }
 
 pub struct Theme {
@@ -74,16 +93,43 @@ pub struct Theme {
 
 impl Theme {
     pub fn new(alpha: u8, dark: bool) -> Theme {
-        let base16: [u32; 16] = if dark {
-            [
+        Theme::new_with_scheme(alpha, dark, Scheme::Default)
+    }
+
+    pub fn new_with_scheme(alpha: u8, dark: bool, scheme: Scheme) -> Theme {
+        let base16: [u32; 16] = match (scheme, dark) {
+            (Scheme::Default, true) => [
                 0x1e2127, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
                 0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
-            ]
-        } else {
-            [
+            ],
+            (Scheme::Default, false) => [
                 0x383a42, 0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0184bc, 0x62656f,
                 0xa0a1a7, 0xca4a42, 0x3f8f3e, 0xa87300, 0x2f6ae0, 0x8f1f8d, 0x08709f, 0x1e2127,
-            ]
+            ],
+            (Scheme::Flexoki, true) => [
+                0x100f0f, 0xd14d41, 0x879a39, 0xd0a215, 0x4385be, 0x8b7ec8, 0x3aa99f, 0xcecdc3,
+                0x6f6e69, 0xe8705f, 0xa0af54, 0xe8b84a, 0x5c9ce6, 0xa78bfa, 0x4fc1b7, 0xfffcf0,
+            ],
+            (Scheme::Flexoki, false) => [
+                0x100f0f, 0xaf3029, 0x66800b, 0xad8301, 0x205ea6, 0xa02f6f, 0x24837b, 0x6f6e69,
+                0xb7b5ac, 0xd14d41, 0x879a39, 0xd0a215, 0x4385be, 0xce5d97, 0x3aa99f, 0x100f0f,
+            ],
+            (Scheme::Vscode, true) => [
+                0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
+                0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+            ],
+            (Scheme::Vscode, false) => [
+                0x000000, 0xcd3131, 0x00bc00, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555,
+                0x666666, 0xcd3131, 0x14ce14, 0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
+            ],
+            (Scheme::Kanso, true) => [
+                0x16161d, 0xc34043, 0x76946a, 0xc0a36e, 0x7e9cd8, 0x957fb8, 0x6a9589, 0xc8c093,
+                0x727169, 0xe82424, 0x98bb6c, 0xe6c384, 0x7fb4ca, 0x938aa9, 0x7aa89f, 0xdcd7ba,
+            ],
+            (Scheme::Kanso, false) => [
+                0x1f1f28, 0xc84053, 0x6f894e, 0x77713f, 0x4d699b, 0xb35b79, 0x597b75, 0x545464,
+                0x8a8980, 0xd7474b, 0x6e915f, 0x836f4a, 0x6693bf, 0x624c83, 0x5e857a, 0x43436c,
+            ],
         };
         let mut palette = [0u32; 256];
         palette[..16].copy_from_slice(&base16);
@@ -99,10 +145,15 @@ impl Theme {
             let v = (8 + (i - 232) * 10) as u32;
             palette[i] = (v << 16) | (v << 8) | v;
         }
-        let (fg, bg, cursor, selection, ui_bg, ui_fg, ui_active_bg, ui_active_fg, border, split) = if dark {
-            (0xd7dae0, 0x1b1e24, 0x61afef, 0x3e4b5e, 0x15171c, 0x8b93a1, 0x252a33, 0xe6e9ef, 0x61afef, 0x2c313c)
-        } else {
-            (0x383a42, 0xfafafa, 0x4078f2, 0xc9d9fb, 0xe9eaef, 0x6b6f7b, 0xffffff, 0x1e2127, 0x4078f2, 0xd4d6dc)
+        let (fg, bg, cursor, selection, ui_bg, ui_fg, ui_active_bg, ui_active_fg, border, split) = match (scheme, dark) {
+            (Scheme::Flexoki, true) => (0xcecdc3, 0x100f0f, 0x3aa99f, 0x403e3b, 0x1c1b1a, 0x878580, 0x282726, 0xfffcf0, 0x4385be, 0x282726),
+            (Scheme::Flexoki, false) => (0x100f0f, 0xfffcf0, 0x205ea6, 0xe6e4d9, 0xf2f0e5, 0x6f6e69, 0xe6e4d9, 0x100f0f, 0x205ea6, 0xdad8ce),
+            (Scheme::Vscode, true) => (0xd4d4d4, 0x1e1e1e, 0xaeafad, 0x264f78, 0x181818, 0x9da0a4, 0x2d2d2d, 0xffffff, 0x007acc, 0x333333),
+            (Scheme::Vscode, false) => (0x000000, 0xffffff, 0x000000, 0xadd6ff, 0xf3f3f3, 0x6f6f6f, 0xe8e8e8, 0x000000, 0x007acc, 0xd4d4d4),
+            (Scheme::Kanso, true) => (0xdcd7ba, 0x1f1f28, 0xc8c093, 0x2d4f67, 0x16161d, 0x727169, 0x2a2a37, 0xdcd7ba, 0x7e9cd8, 0x363646),
+            (Scheme::Kanso, false) => (0x545464, 0xf2ecbc, 0x545464, 0xc9d5e0, 0xe5deae, 0x77713f, 0xdcd5ac, 0x1f1f28, 0x4d699b, 0xd5cea3),
+            (_, true) => (0xd7dae0, 0x1b1e24, 0x61afef, 0x3e4b5e, 0x15171c, 0x8b93a1, 0x252a33, 0xe6e9ef, 0x61afef, 0x2c313c),
+            (_, false) => (0x383a42, 0xfafafa, 0x4078f2, 0xc9d9fb, 0xe9eaef, 0x6b6f7b, 0xffffff, 0x1e2127, 0x4078f2, 0xd4d6dc),
         };
         Theme {
             dark,
@@ -179,6 +230,23 @@ pub fn fill_rect_opaque(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, r: Re
     fill_rect(buf, bw, bh, clip, r, rgb, 255);
 }
 
+/// Alpha-composite a translucent overlay over existing pixels (keeps underlying
+/// content and container alpha instead of replacing pixels).
+pub fn blend_rect(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, r: Rect, rgb: u32, alpha: u8) {
+    let c = clip.intersect(&r).intersect(&Rect::new(0, 0, bw as i32, bh as i32));
+    if c.w <= 0 || c.h <= 0 {
+        return;
+    }
+    let cov = alpha as u32;
+    for y in c.y..c.y + c.h {
+        let row = y as usize * bw;
+        for x in c.x..c.x + c.w {
+            let i = row + x as usize;
+            buf[i] = blend_px(buf[i], rgb, cov);
+        }
+    }
+}
+
 pub fn draw_border(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, r: Rect, rgb: u32, thickness: i32) {
     let t = thickness.max(1);
     fill_rect_opaque(buf, bw, bh, clip, Rect::new(r.x, r.y, r.w, t), rgb);
@@ -190,8 +258,9 @@ pub fn draw_border(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, r: Rect, r
 #[derive(Clone)]
 struct ShapedGlyph {
     gid: u16,
-    x: f32, // px offset from run origin
-    y: f32, // px offset above baseline (hb y-up)
+    cell: u16,   // cell offset from run start (keeps mono grid exact)
+    x_off: f32,  // px offset within the cluster/cell
+    y: f32,      // px offset above baseline (hb y-up)
 }
 
 struct Shaped {
@@ -203,19 +272,44 @@ type ShapeKey = (u8, String);
 pub struct Renderer {
     pub fonts: FontSet,
     pub theme: Theme,
+    pub scheme: Scheme,
     shapes: HashMap<ShapeKey, Rc<Shaped>>,
+}
+
+#[cfg(test)]
+impl Renderer {
+    pub fn with_test_font(cell_w: usize, cell_h: usize, baseline: i32, alpha: u8, dark: bool) -> Renderer {
+        Renderer {
+            fonts: font::FontSet::test_fixture(cell_w, cell_h, baseline),
+            theme: Theme::new(alpha, dark),
+            scheme: Scheme::Default,
+            shapes: HashMap::new(),
+        }
+    }
 }
 
 impl Renderer {
     pub fn new(px: f32, alpha: u8, dark: bool, font: Option<&str>) -> Option<Renderer> {
         let fonts = FontSet::new(px, 1.0, font)?;
-        Some(Renderer { fonts, theme: Theme::new(alpha, dark), shapes: HashMap::new() })
+        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, shapes: HashMap::new() })
     }
 
     pub fn toggle_theme(&mut self) {
-        let alpha = self.theme.alpha;
-        let dark = self.theme.dark;
-        self.theme = Theme::new(alpha, !dark);
+        let dark = !self.theme.dark;
+        self.set_dark(dark);
+    }
+
+    pub fn set_dark(&mut self, dark: bool) {
+        if self.theme.dark != dark {
+            let alpha = self.theme.alpha;
+            self.theme = Theme::new_with_scheme(alpha, dark, self.scheme);
+        }
+    }
+
+    pub fn set_scheme(&mut self, scheme: Scheme) {
+        self.scheme = scheme;
+        let (alpha, dark) = (self.theme.alpha, self.theme.dark);
+        self.theme = Theme::new_with_scheme(alpha, dark, scheme);
     }
 
     pub fn cell_w(&self) -> usize {
@@ -260,12 +354,27 @@ impl Renderer {
                 let output = rustybuzz::shape(&face, &[], buffer);
                 let infos = output.glyph_infos();
                 let positions = output.glyph_positions();
-                let mut pen_x = 0.0f32;
+                let mut last_cluster = u32::MAX;
+                let mut cluster_pen = 0.0f32;
                 for (info, pos) in infos.iter().zip(positions.iter()) {
-                    let gx = pen_x + pos.x_offset as f32 * scale;
+                    if info.cluster != last_cluster {
+                        last_cluster = info.cluster;
+                        cluster_pen = 0.0;
+                    }
+                    let cluster = (info.cluster as usize).min(text.len());
+                    let cell = text
+                        .char_indices()
+                        .take_while(|(i, _)| *i < cluster)
+                        .count() as u16;
+                    let x_off = cluster_pen + pos.x_offset as f32 * scale;
+                    cluster_pen += pos.x_advance as f32 * scale;
                     let gy = pos.y_offset as f32 * scale;
-                    glyphs.push(ShapedGlyph { gid: info.glyph_id as u16, x: gx, y: gy });
-                    pen_x += pos.x_advance as f32 * scale;
+                    glyphs.push(ShapedGlyph {
+                        gid: info.glyph_id as u16,
+                        cell,
+                        x_off,
+                        y: gy,
+                    });
                 }
             }
         }
@@ -295,6 +404,8 @@ impl Renderer {
         let sb = term.scrollback.len();
         let cursor = term.cursor();
         let cursor_visible = view.cursor_on && view.scroll_offset == 0 && term.cursor_visible;
+        let cursor_shape = view.cursor_style;
+        let block_cursor = cursor_visible && cursor_shape == 0;
         let base_bg_alpha = self.theme.alpha;
         let fg_default = self.theme.fg;
         let bg_default = self.theme.bg;
@@ -312,7 +423,7 @@ impl Renderer {
             // --- Backgrounds ---
             for x in 0..cols.min(line.len()) {
                 let cell = line[x];
-                let is_cursor = cursor_visible && cursor.1 == y && cursor.0 == x;
+                let is_cursor = block_cursor && cursor.1 == y && cursor.0 == x;
                 let selected = view.selection.map(|s| s.contains(line_idx, x)).unwrap_or(false);
                 let reverse = cell.attrs() & A_REVERSE != 0;
                 let (bg_rgb, bg_a) = if is_cursor {
@@ -348,7 +459,7 @@ impl Renderer {
                     x += 1;
                     continue;
                 }
-                let is_cursor = cursor_visible && cursor.1 == y && cursor.0 == x;
+                let is_cursor = block_cursor && cursor.1 == y && cursor.0 == x;
                 let ch = cell.ch();
                 let attrs = cell.attrs();
                 let hidden = attrs & A_HIDDEN != 0;
@@ -367,9 +478,9 @@ impl Renderer {
                 let cell_x = pane.x + x as i32 * cw;
 
                 if cell.is_wide() {
-                    if !hidden && ch != ' ' && !is_cursor {
-                        let gid = self.fonts.gid(Self::style_of(attrs), ch);
-                        let g = self.fonts.glyph(Self::style_of(attrs), gid);
+                    if !hidden && !ch.is_whitespace() {
+                        let (fk, gid) = self.fonts.resolve(Self::style_of(attrs), ch);
+                        let g = self.fonts.glyph(fk, gid);
                         blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
@@ -390,9 +501,9 @@ impl Renderer {
                     continue;
                 }
                 if is_cursor || reverse {
-                    if ch != ' ' {
-                        let gid = self.fonts.gid(style, ch);
-                        let g = self.fonts.glyph(style, gid);
+                    if !ch.is_whitespace() {
+                        let (fk, gid) = self.fonts.resolve(style, ch);
+                        let g = self.fonts.glyph(fk, gid);
                         blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
@@ -415,7 +526,7 @@ impl Renderer {
                         if c.is_widecont() || c.is_wide() {
                             break;
                         }
-                        if cursor_visible && cursor.1 == y && cursor.0 == rx {
+                        if block_cursor && cursor.1 == y && cursor.0 == rx {
                             break;
                         }
                         let ca = c.attrs();
@@ -430,7 +541,14 @@ impl Renderer {
                             break;
                         }
                     }
-                    run_text.push(c.ch());
+                    let rch = c.ch();
+                    if !rch.is_ascii() && self.fonts.needs_fallback(style, rch) {
+                        if rx == run_start {
+                            rx += 1;
+                        }
+                        break;
+                    }
+                    run_text.push(if rch.is_whitespace() { ' ' } else { rch });
                     rx += 1;
                     if run_text.len() >= 128 {
                         break;
@@ -439,19 +557,19 @@ impl Renderer {
 
                 if rx - run_start >= 2 {
                     let shaped = self.shape(style, &run_text);
-                    let run_x = cell_x as f32;
+                    let cw_i = cw as i32;
                     for sg in &shaped.glyphs {
                         let g = self.fonts.glyph(style, sg.gid);
                         if g.w == 0 || g.h == 0 {
                             continue;
                         }
-                        let pen_x = (run_x + sg.x).round() as i32;
+                        let pen_x = cell_x + sg.cell as i32 * cw_i + sg.x_off.round() as i32;
                         let pen_y = (baseline_y as f32 - sg.y).round() as i32;
                         blend_glyph(buf, bw, bh, clip, pen_x + g.left, pen_y + g.top, g, fg_rgb);
                     }
-                } else if ch != ' ' {
-                    let gid = self.fonts.gid(style, ch);
-                    let g = self.fonts.glyph(style, gid);
+                } else if !ch.is_whitespace() {
+                    let (fk, gid) = self.fonts.resolve(style, ch);
+                    let g = self.fonts.glyph(fk, gid);
                     blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
                 }
 
@@ -465,6 +583,17 @@ impl Renderer {
                     fill_rect(buf, bw, bh, clip, Rect::new(cell_x, sy, end_x - cell_x, 1), fg_rgb, 255);
                 }
                 x = rx.max(x + 1);
+            }
+            if cursor_visible && cursor_shape != 0 && cursor.1 == y && cursor.0 < ncols {
+                let cx = pane.x + cursor.0 as i32 * cw;
+                let wide = line.get(cursor.0).map(|c| c.is_wide()).unwrap_or(false);
+                if cursor_shape == 1 {
+                    let w = if wide { cw * 2 } else { cw };
+                    fill_rect(buf, bw, bh, clip, Rect::new(cx, row_y + chh - 2, w, 2), self.theme.cursor, 255);
+                } else {
+                    let barw = (cw / 6).max(1);
+                    fill_rect(buf, bw, bh, clip, Rect::new(cx, row_y, barw, chh), self.theme.cursor, 255);
+                }
             }
         }
     }
@@ -485,9 +614,9 @@ impl Renderer {
         let cw = self.fonts.cell_w as i32;
         let mut pen = x;
         for c in text.chars() {
-            if c != ' ' {
-                let gid = self.fonts.gid(style, c);
-                let g = self.fonts.glyph(style, gid);
+            if !c.is_whitespace() {
+                let (fk, gid) = self.fonts.resolve(style, c);
+                let g = self.fonts.glyph(fk, gid);
                 blend_glyph(buf, bw, bh, clip, pen + g.left, baseline_y + g.top, g, rgb);
             }
             pen += cw;
@@ -554,8 +683,7 @@ mod tests {
 
     #[test]
     fn theme_palette() {
-        let t = Theme::new(255, true);
-        assert_eq!(t.resolve(crate::term::color_indexed(1), 0), 0xe06c75);
+        let t = Theme::new(255, true);        assert_eq!(t.resolve(crate::term::color_indexed(1), 0), 0xe06c75);
         assert_eq!(t.resolve(crate::term::color_rgb(1, 2, 3), 0), 0x010203);
         assert_eq!(t.resolve(0, 0x123456), 0x123456);
         // cube color 16 = black, 196 = pure red
@@ -563,5 +691,75 @@ mod tests {
         let l = Theme::new(255, false);
         assert_eq!(l.bg, 0xfafafa);
         assert_eq!(l.resolve(crate::term::color_indexed(4), 0), 0x4078f2);
+    }
+
+    #[test]
+    fn blend_rect_preserves_underlying_alpha() {
+        let mut buf = vec![0xff204060u32; 4];
+        blend_rect(&mut buf, 2, 2, Rect::new(0, 0, 2, 2), Rect::new(0, 0, 1, 1), 0xffffff, 90);
+        assert_eq!((buf[0] >> 24) & 0xff, 255);
+        assert_ne!(buf[0], 0xff204060);
+        assert_eq!(buf[1], 0xff204060);
+    }
+
+    #[test]
+    fn golden_frame_render_snapshot() {
+        let (cw, ch) = (8usize, 16usize);
+        let (cols, rows) = (24usize, 6usize);
+        let (bw, bh) = (cw * cols, ch * rows);
+        let mut r = Renderer::with_test_font(cw, ch, 12, 235, true);
+        let mut term = Terminal::new(cols, rows, 4096);
+        let mut p = vte::Parser::new();
+        let data = concat!(
+            "hello \x1b[1mbold\x1b[0m \x1b[31mred\x1b[0m\r\n",
+            "\x1b[4munderline\x1b[0m \x1b[7mrev\x1b[0m \x1b[44mbg\x1b[0m\r\n",
+            "wide 中文 end\r\n",
+            "tab\tsep\r\n",
+            "cursor line\x1b[2;5H",
+        );
+        term.feed(&mut p, data.as_bytes());
+        let mut buf = vec![0u32; bw * bh];
+        let view = View {
+            cursor_on: true,
+            scroll_offset: 0,
+            selection: Some(Selection::ordered((0, 1), (1, 4))),
+            cursor_style: 0,
+        };
+        let pane = Rect::new(0, 0, bw as i32, bh as i32);
+        r.render_pane(&mut buf, bw, bh, pane, &term, &view);
+        draw_border(&mut buf, bw, bh, pane, Rect::new(0, 0, bw as i32, bh as i32), 0x61afef, 2);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &px in &buf {
+            hash ^= px as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        assert_eq!(hash, 16055529433019686800);
+    }
+
+    #[test]
+    fn shaped_glyph_cells_follow_grid() {
+        let Some(mut r) = Renderer::new(15.5, 255, true, None) else { return };
+        let s = r.shape(0, "abc");
+        assert!(s.glyphs.len() >= 3);
+        let cells: Vec<u16> = s.glyphs.iter().take(3).map(|g| g.cell).collect();
+        assert_eq!(cells, vec![0, 1, 2]);
+    }
+}
+
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn theme_scheme_presets() {
+        let f = Theme::new_with_scheme(255, true, Scheme::Flexoki);
+        assert_eq!(f.bg, 0x100f0f);
+        assert_eq!(f.resolve(crate::term::color_indexed(1), 0), 0xd14d41);
+        assert_eq!(Theme::new_with_scheme(255, false, Scheme::Flexoki).bg, 0xfffcf0);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::Vscode).bg, 0x1e1e1e);
+        assert_eq!(Theme::new_with_scheme(255, false, Scheme::Vscode).bg, 0xffffff);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::Kanso).bg, 0x1f1f28);
+        assert_eq!(Theme::new_with_scheme(255, false, Scheme::Kanso).bg, 0xf2ecbc);
     }
 }

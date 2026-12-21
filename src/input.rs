@@ -1,6 +1,7 @@
 //! Keyboard translation: xkbcommon keymap -> key events -> PTY byte sequences.
 
 use std::os::fd::OwnedFd;
+use xkbcommon::xkb::compose::{State as ComposeState, Status as ComposeStatus, Table as ComposeTable, COMPILE_NO_FLAGS, STATE_NO_FLAGS};
 use xkbcommon::xkb::keysyms::*;
 use xkbcommon::xkb::{
     self, Context, KeyDirection, Keymap, STATE_MODS_EFFECTIVE, State,
@@ -10,6 +11,12 @@ use std::os::fd::AsRawFd;
 pub struct Keyboard {
     ctx: Context,
     state: Option<State>,
+    pending_keymap: Option<(OwnedFd, u32)>,
+    pending_mods: Option<(u32, u32, u32, u32)>,
+    raw_mods: u32,
+    dead: Option<u32>,
+    locale: String,
+    compose: Option<ComposeState>,
     pub rate: i32,
     pub delay: i32,
 }
@@ -27,20 +34,58 @@ pub struct KeyEvent {
 pub struct KeyModes {
     pub app_cursor: bool,
     pub newline_mode: bool,
+    pub kitty_flags: u32,
 }
 
 impl Keyboard {
     pub fn new() -> Keyboard {
+        let ctx = Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES);
+        let locale = std::env::var("LC_ALL").ok().filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("LC_CTYPE").ok().filter(|s| !s.is_empty()))
+            .or_else(|| std::env::var("LANG").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "C.UTF-8".to_string());
         Keyboard {
-            ctx: Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES),
+            ctx,
             state: None,
+            pending_keymap: None,
+            pending_mods: None,
+            raw_mods: 0,
+            dead: None,
+            locale,
+            compose: None,
             rate: 25,
             delay: 600,
         }
     }
 
+    /// Load the XKB compose table on first use (Multi_key); saves ~hundreds of KB at idle.
+    fn ensure_compose(&mut self) -> Option<&mut ComposeState> {
+        if self.compose.is_none() {
+            let table = ComposeTable::new_from_locale(
+                &self.ctx,
+                std::ffi::OsStr::new(&self.locale),
+                COMPILE_NO_FLAGS,
+            )
+            .or_else(|_| {
+                ComposeTable::new_from_locale(&self.ctx, std::ffi::OsStr::new("C"), COMPILE_NO_FLAGS)
+            })
+            .ok()?;
+            self.compose = Some(ComposeState::new(&table, STATE_NO_FLAGS));
+        }
+        self.compose.as_mut()
+    }
+
+    /// Defer keymap parsing until the first key or modifier query; keeps idle heap lower.
     pub fn set_keymap(&mut self, fd: OwnedFd, format: u32) {
-        // 1 = XKB_V1
+        self.state = None;
+        self.pending_keymap = Some((fd, format));
+    }
+
+    fn ensure_keymap(&mut self) {
+        if self.state.is_some() {
+            return;
+        }
+        let Some((fd, format)) = self.pending_keymap.take() else { return };
         if format != 1 {
             return;
         }
@@ -58,39 +103,137 @@ impl Keyboard {
             Keymap::new_from_fd(&self.ctx, fd, size, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS)
         };
         if let Ok(Some(km)) = keymap {
-            self.state = Some(State::new(&km));
+            let mut st = State::new(&km);
+            if let Some((d, l, lo, g)) = self.pending_mods.take() {
+                st.update_mask(d, l, lo, 0, 0, g);
+            }
+            self.state = Some(st);
         }
     }
 
     pub fn update_mods(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
+        self.raw_mods = depressed | latched | locked;
+        self.pending_mods = Some((depressed, latched, locked, group));
         if let Some(st) = self.state.as_mut() {
             st.update_mask(depressed, latched, locked, 0, 0, group);
         }
     }
 
     pub fn mod_active(&self, name: &str) -> bool {
-        self.state
-            .as_ref()
-            .map(|s| s.mod_name_is_active(name, STATE_MODS_EFFECTIVE))
-            .unwrap_or(false)
+        if let Some(st) = self.state.as_ref() {
+            return st.mod_name_is_active(name, STATE_MODS_EFFECTIVE);
+        }
+        let mask = match name {
+            "Shift" => 1,
+            "Lock" => 2,
+            "Control" | "Ctrl" => 4,
+            "Alt" | "Mod1" => 8,
+            "Mod2" => 16,
+            "Mod3" => 32,
+            "Mod4" => 64,
+            "Mod5" => 128,
+            _ => return false,
+        };
+        self.raw_mods & mask != 0
     }
 
     /// Handle an evdev keycode (already +8 adjusted here). Returns the key event and press state.
     pub fn key_event(&mut self, evdev_key: u32, pressed: bool) -> KeyEvent {
+        self.ensure_keymap();
         let keycode = xkb::Keycode::new(evdev_key + 8);
         let Some(state) = self.state.as_mut() else { return KeyEvent::default() };
-        let ks = state.key_get_one_sym(keycode);
-        let utf8 = if pressed { state.key_get_utf8(keycode) } else { String::new() };
+        let ks = state.key_get_one_sym(keycode).raw();
+        let raw_utf8 = if pressed { state.key_get_utf8(keycode) } else { String::new() };
         let active = |n: &str| state.mod_name_is_active(n, STATE_MODS_EFFECTIVE);
-        let ev = KeyEvent {
-            keysym: ks.raw(),
-            utf8,
+        let mut ev = KeyEvent {
+            keysym: ks,
+            utf8: raw_utf8.clone(),
             ctrl: active("Control") || active("Ctrl"),
             alt: active("Alt") || active("Mod1"),
             shift: active("Shift") || active("Lock"),
         };
         let _ = state.update_key(keycode, if pressed { KeyDirection::Down } else { KeyDirection::Up });
+        if pressed {
+            if is_dead_key(ks) {
+                self.dead = Some(ks);
+                ev.keysym = 0;
+                ev.utf8.clear();
+                return ev;
+            }
+            if let Some(d) = self.dead.take() {
+                if let Some(base) = raw_utf8.chars().next() {
+                    if let Some(ch) = compose_dead(d, base) {
+                        ev.keysym = ch as u32;
+                        ev.utf8 = ch.to_string();
+                    }
+                }
+            }
+            if self.compose.is_some() || ks == KEY_Multi_key {
+                if let Some(cs) = self.ensure_compose() {
+                    let _ = cs.feed(xkb::Keysym::new(ks));
+                    match cs.status() {
+                        ComposeStatus::Composing => {
+                            ev.keysym = 0;
+                            ev.utf8.clear();
+                            return ev;
+                        }
+                        ComposeStatus::Composed => {
+                            if let Some(s) = cs.utf8() {
+                                ev.utf8 = s;
+                            }
+                            if let Some(k) = cs.keysym() {
+                                ev.keysym = k.raw();
+                            }
+                            cs.reset();
+                            return ev;
+                        }
+                        ComposeStatus::Cancelled => cs.reset(),
+                        ComposeStatus::Nothing => {}
+                    }
+                }
+            }
+        }
         ev
+    }
+}
+
+fn is_dead_key(ks: u32) -> bool {
+    (0xfe50..=0xfe93).contains(&ks)
+}
+
+fn compose_dead(dead: u32, base: char) -> Option<char> {
+    let lower = base.to_ascii_lowercase();
+    let table: &[(char, char)] = match dead {
+        x if x == KEY_dead_grave => &[('a', 'à'), ('e', 'è'), ('i', 'ì'), ('o', 'ò'), ('u', 'ù')],
+        x if x == KEY_dead_acute => &[('a', 'á'), ('c', 'ć'), ('e', 'é'), ('i', 'í'), ('n', 'ń'), ('o', 'ó'), ('s', 'ś'), ('u', 'ú'), ('y', 'ý'), ('z', 'ź')],
+        x if x == KEY_dead_circumflex => &[('a', 'â'), ('c', 'ĉ'), ('e', 'ê'), ('g', 'ĝ'), ('h', 'ĥ'), ('i', 'î'), ('j', 'ĵ'), ('o', 'ô'), ('s', 'ŝ'), ('u', 'û'), ('w', 'ŵ'), ('y', 'ŷ')],
+        x if x == KEY_dead_tilde => &[('a', 'ã'), ('n', 'ñ'), ('o', 'õ')],
+        x if x == KEY_dead_diaeresis => &[('a', 'ä'), ('e', 'ë'), ('i', 'ï'), ('o', 'ö'), ('u', 'ü'), ('y', 'ÿ')],
+        x if x == KEY_dead_cedilla => &[('c', 'ç'), ('s', 'ş'), ('t', 'ţ')],
+        x if x == KEY_dead_caron => &[('c', 'č'), ('d', 'ď'), ('e', 'ě'), ('n', 'ň'), ('r', 'ř'), ('s', 'š'), ('t', 'ť'), ('z', 'ž')],
+        x if x == KEY_dead_abovering => &[('a', 'å'), ('u', 'ů')],
+        x if x == KEY_dead_macron => &[('a', 'ā'), ('e', 'ē'), ('i', 'ī'), ('o', 'ō'), ('u', 'ū')],
+        x if x == KEY_dead_breve => &[('a', 'ă'), ('e', 'ĕ'), ('g', 'ğ'), ('i', 'ĭ'), ('o', 'ŏ'), ('u', 'ŭ')],
+        _ => &[],
+    };
+    if base == ' ' {
+        return match dead {
+            x if x == KEY_dead_grave => Some('`'),
+            x if x == KEY_dead_acute => Some('´'),
+            x if x == KEY_dead_circumflex => Some('^'),
+            x if x == KEY_dead_tilde => Some('~'),
+            x if x == KEY_dead_diaeresis => Some('¨'),
+            x if x == KEY_dead_cedilla => Some('¸'),
+            x if x == KEY_dead_caron => Some('ˇ'),
+            x if x == KEY_dead_abovering => Some('°'),
+            _ => None,
+        };
+    }
+    let ch = table.iter().find(|(b, _)| *b == lower).map(|(_, c)| *c)?;
+    if base.is_uppercase() {
+        ch.to_uppercase().next()
+    } else {
+        Some(ch)
     }
 }
 
@@ -98,11 +241,104 @@ fn is(ks: u32, target: u32) -> bool {
     ks == target
 }
 
+fn shifted_base(c: char) -> char {
+    match c {
+        '!' => '1', '@' => '2', '#' => '3', '$' => '4', '%' => '5', '^' => '6', '&' => '7',
+        '*' => '8', '(' => '9', ')' => '0', '_' => '-', '+' => '=', '{' => '[', '}' => ']',
+        '|' => '\\', ':' => ';', '"' => '\'', '<' => ',', '>' => '.', '?' => '/', '~' => '`',
+        _ => c,
+    }
+}
+
+fn kitty_codepoint(ev: &KeyEvent) -> Option<u32> {
+    let k = ev.keysym;
+    if k == KEY_space as u32 { return Some(32); }
+    if (0x21..=0x7e).contains(&k) {
+        let c = k as u8 as char;
+        if ev.shift {
+            return Some(if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { shifted_base(c) } as u32);
+        }
+        return Some(k);
+    }
+    ev.utf8.chars().next().map(|c| {
+        let c = if ev.shift && c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c };
+        c as u32
+    })
+}
+
+fn kitty_seq(code: u32, mods: u32, ev: &KeyEvent, flags: u32) -> Vec<u8> {
+    let mut s = format!("\x1b[{}", code);
+    let text = if flags & 16 != 0 {
+        ev.utf8.chars().next().map(|c| c as u32)
+    } else {
+        None
+    };
+    if let Some(t) = text {
+        s.push_str(&format!(";{};{}", mods, t));
+    } else if mods != 1 {
+        s.push_str(&format!(";{}", mods));
+    }
+    s.push('u');
+    s.into_bytes()
+}
+
+fn encode_kitty(ev: &KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
+    let f = modes.kitty_flags;
+    if f == 0 { return None; }
+    let mods = 1 + (ev.shift as u32) + ((ev.alt as u32) << 1) + ((ev.ctrl as u32) << 2);
+    let all = f & 8 != 0;
+    let disambig = f & 1 != 0;
+    let ks = ev.keysym;
+    let special = match ks {
+        KEY_Escape => Some(27u32),
+        KEY_Return | KEY_KP_Enter => Some(13),
+        KEY_Tab => Some(9),
+        KEY_BackSpace => Some(127),
+        _ => None,
+    };
+    if let Some(code) = special {
+        if all || disambig || mods > 1 {
+            return Some(kitty_seq(code, mods, ev, f));
+        }
+    }
+    let arrow = match ks {
+        KEY_Up => Some('A'), KEY_Down => Some('B'), KEY_Right => Some('C'), KEY_Left => Some('D'),
+        KEY_Home => Some('H'), KEY_End => Some('F'),
+        _ => None,
+    };
+    if let Some(ch) = arrow {
+        if mods > 1 || all {
+            return Some(format!("\x1b[1;{}{}", mods, ch).into_bytes());
+        }
+    }
+    let tilde = match ks {
+        KEY_Insert => Some(2u32), KEY_Delete => Some(3), KEY_Page_Up => Some(5), KEY_Page_Down => Some(6),
+        KEY_F5 => Some(15), KEY_F6 => Some(17), KEY_F7 => Some(18), KEY_F8 => Some(19),
+        KEY_F9 => Some(20), KEY_F10 => Some(21), KEY_F11 => Some(23), KEY_F12 => Some(24),
+        _ => None,
+    };
+    if let Some(code) = tilde {
+        if mods > 1 || all {
+            return Some(format!("\x1b[{};{}~", code, mods).into_bytes());
+        }
+    }
+    if let Some(code) = kitty_codepoint(ev) {
+        let plain_text_key = !ev.ctrl && !ev.alt && !ev.shift;
+        if all || ((!plain_text_key) && (disambig || ev.ctrl || ev.alt || ev.shift)) {
+            return Some(kitty_seq(code, mods, ev, f));
+        }
+    }
+    None
+}
+
 /// Encode a key press into bytes for the PTY.
 pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
     let ks = ev.keysym;
     if ks == 0 {
         return Vec::new();
+    }
+    if let Some(seq) = encode_kitty(ev, modes) {
+        return seq;
     }
     let cursor = |normal: &[u8], app: &[u8]| -> Vec<u8> {
         if modes.app_cursor { app.to_vec() } else { normal.to_vec() }
@@ -248,6 +484,22 @@ pub fn encode_mouse_legacy(code: u32, col: usize, row: usize, release: bool) -> 
     Some(vec![0x1b, b'[', b'M', (b + 32) as u8, (col + 32) as u8, (row + 32) as u8])
 }
 
+pub fn encode_mouse_utf8(code: u32, col: usize, row: usize, release: bool) -> Option<Vec<u8>> {
+    let b = if release { 3 } else { code & 0x7f };
+    let mut out = vec![0x1b, b'[', b'M'];
+    for cp in [b + 32, col as u32 + 32, row as u32 + 32] {
+        let c = char::from_u32(cp)?;
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    }
+    Some(out)
+}
+
+pub fn encode_mouse_urxvt(code: u32, col: usize, row: usize, release: bool) -> Vec<u8> {
+    let b = if release { 3 } else { code & 0x7f };
+    format!("\x1b[{};{};{}M", b + 32, col, row).into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,10 +508,21 @@ mod tests {
     fn us_keyboard() -> Keyboard {
         let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
         let km = Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).expect("us keymap");
-        Keyboard { ctx, state: Some(State::new(&km)), rate: 25, delay: 600 }
+        Keyboard {
+            ctx,
+            state: Some(State::new(&km)),
+            pending_keymap: None,
+            pending_mods: None,
+            raw_mods: 0,
+            dead: None,
+            locale: "C.UTF-8".into(),
+            compose: None,
+            rate: 25,
+            delay: 600,
+        }
     }
 
-    const MODES: KeyModes = KeyModes { app_cursor: false, newline_mode: false };
+    const MODES: KeyModes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0 };
 
     #[test]
     fn typing_and_modifiers() {
@@ -300,6 +563,68 @@ mod tests {
         assert_eq!(encode_mouse_legacy(0, 2, 3, false).unwrap(), vec![0x1b, b'[', b'M', 32, 34, 35]);
         assert_eq!(encode_mouse_legacy(2, 2, 3, true).unwrap(), vec![0x1b, b'[', b'M', 35, 34, 35]);
         assert!(encode_mouse_legacy(0, 224, 1, false).is_none());
+        assert_eq!(encode_mouse_utf8(0, 2, 3, false).unwrap(), b"\x1b[M \"#");
+        assert_eq!(encode_mouse_utf8(0, 200, 3, false).unwrap(), b"\x1b[M \xc3\xa8#");
+        assert_eq!(encode_mouse_urxvt(0, 2, 3, false), b"\x1b[32;2;3M");
+    }
+
+
+    #[test]
+    fn kitty_keyboard_encoding() {
+        let mut kb = us_keyboard();
+        let kitty = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 1 };
+        kb.update_mods(5, 0, 0, 0);
+        let c = kb.key_event(46, true);
+        assert_eq!(encode_key(&c, kitty), b"\x1b[99;6u");
+        kb.update_mods(0, 0, 0, 0);
+        kb.key_event(46, false);
+        let enter = KeyEvent { keysym: KEY_Return, ctrl: false, ..Default::default() };
+        assert_eq!(encode_key(&enter, kitty), b"\x1b[13u");
+        let all = KeyModes { kitty_flags: 8, ..kitty };
+        let a = KeyEvent { keysym: 'a' as u32, utf8: "a".into(), ..Default::default() };
+        assert_eq!(encode_key(&a, all), b"\x1b[97u");
+        let up = KeyEvent { keysym: KEY_Up, ctrl: true, ..Default::default() };
+        assert_eq!(encode_key(&up, kitty), b"\x1b[1;5A");
+    }
+
+    #[test]
+    fn dead_keys_compose() {
+        assert_eq!(compose_dead(KEY_dead_acute, 'e'), Some('é'));
+        assert_eq!(compose_dead(KEY_dead_acute, 'E'), Some('É'));
+        assert_eq!(compose_dead(KEY_dead_grave, 'a'), Some('à'));
+        assert_eq!(compose_dead(KEY_dead_circumflex, 'o'), Some('ô'));
+        assert_eq!(compose_dead(KEY_dead_tilde, 'n'), Some('ñ'));
+        assert_eq!(compose_dead(KEY_dead_diaeresis, 'u'), Some('ü'));
+        assert_eq!(compose_dead(KEY_dead_cedilla, 'c'), Some('ç'));
+        assert_eq!(compose_dead(KEY_dead_acute, ' '), Some('´'));
+        assert_eq!(compose_dead(KEY_dead_acute, 'x'), None);
+        assert!(is_dead_key(KEY_dead_grave));
+        assert!(!is_dead_key(0x41));
+    }
+
+    #[test]
+    fn compose_table_loads_lazily() {
+        let mut kb = us_keyboard();
+        assert!(kb.compose.is_none());
+        let Some(cs) = kb.ensure_compose() else { return };
+        let _ = cs.feed(xkb::Keysym::new(KEY_Multi_key));
+        assert!(matches!(cs.status(), ComposeStatus::Composing));
+        let _ = cs.feed(xkb::Keysym::new(KEY_apostrophe));
+        let _ = cs.feed(xkb::Keysym::new('e' as u32));
+        assert!(matches!(cs.status(), ComposeStatus::Composed));
+        assert_eq!(cs.utf8().as_deref(), Some("é"));
+    }
+
+    #[test]
+    fn raw_modifiers_without_keymap() {
+        let mut kb = us_keyboard();
+        kb.state = None;
+        kb.update_mods(5, 0, 0, 0);
+        assert!(kb.mod_active("Shift"));
+        assert!(kb.mod_active("Control"));
+        assert!(!kb.mod_active("Alt"));
+        kb.update_mods(0, 0, 0, 0);
+        assert!(!kb.mod_active("Shift"));
     }
 
     #[test]
