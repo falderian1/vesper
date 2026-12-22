@@ -303,6 +303,10 @@ enum Cmd {
     Minimize,
     ConfigErrors,
     ReloadConfig,
+    MergeTab,
+    PaneToNextTab,
+    PaneToPrevTab,
+    DetachTab,
     Quit,
 }
 
@@ -349,6 +353,10 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "minimize", label: "Minimize window", key: "", cmd: Cmd::Minimize },
     CmdInfo { id: "config-errors", label: "Show config diagnostics", key: "", cmd: Cmd::ConfigErrors },
     CmdInfo { id: "reload-config", label: "Reload configuration", key: "", cmd: Cmd::ReloadConfig },
+    CmdInfo { id: "merge-tab", label: "Merge tab into current", key: "", cmd: Cmd::MergeTab },
+    CmdInfo { id: "pane-next-tab", label: "Move pane to next tab", key: "", cmd: Cmd::PaneToNextTab },
+    CmdInfo { id: "pane-prev-tab", label: "Move pane to previous tab", key: "", cmd: Cmd::PaneToPrevTab },
+    CmdInfo { id: "detach-tab", label: "Detach tab", key: "", cmd: Cmd::DetachTab },
     CmdInfo { id: "quit", label: "Quit wisp", key: "ctrl+shift+q", cmd: Cmd::Quit },
 ];
 
@@ -702,6 +710,30 @@ impl ActionMenu {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TabAction {
+    Merge,
+    Detach,
+    Close,
+}
+
+struct TabMenu {
+    tab: usize,
+    x: f64,
+    y: f64,
+    items: Vec<TabAction>,
+}
+
+impl TabMenu {
+    fn label(&self, a: TabAction) -> &'static str {
+        match a {
+            TabAction::Merge => "Merge into current tab",
+            TabAction::Detach => "Detach tab",
+            TabAction::Close => "Close tab",
+        }
+    }
+}
+
 pub struct App {
     conn: Connection,
     qh: QueueHandle<App>,
@@ -780,6 +812,7 @@ pub struct App {
     url_mode: bool,
     url_targets: Vec<UrlTarget>,
     action_menu: Option<ActionMenu>,
+    tab_menu: Option<TabMenu>,
     kbd_sel_level: u8,
     split_drag: Option<SplitDrag>,
     pane_drag: Option<PaneDrag>,
@@ -1022,6 +1055,7 @@ impl App {
             || self.copy_mode
             || self.url_mode
             || self.action_menu.is_some()
+            || self.tab_menu.is_some()
             || self.pending_confirm.is_some();
         self.palette = None;
         self.search_mode = false;
@@ -1033,6 +1067,7 @@ impl App {
         self.url_mode = false;
         self.url_targets.clear();
         self.action_menu = None;
+        self.tab_menu = None;
         self.pending_confirm = None;
         if had {
             self.needs_render = true;
@@ -1786,6 +1821,213 @@ impl App {
         self.relayout();
     }
 
+    fn merge_tab_into_current(&mut self, idx: usize) {
+        let len = self.tabs.len();
+        if len < 2 || idx >= len || idx == self.active_tab {
+            return;
+        }
+        let src_tab = self.tabs.remove(idx);
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len().saturating_sub(1);
+        }
+        let src_root = src_tab.root;
+        let target = &mut self.tabs[self.active_tab];
+        let old_root = std::mem::replace(&mut target.root, Node::Leaf(0));
+        target.root = Node::Split {
+            axis: Axis::LeftRight,
+            ratio: 0.5,
+            a: Box::new(old_root),
+            b: Box::new(src_root),
+        };
+        target.zoomed = false;
+        self.reset_modal();
+        self.relayout();
+    }
+
+    fn move_pane_to_tab(&mut self, delta: i32) {
+        let len = self.tabs.len();
+        if len < 2 {
+            return;
+        }
+        let id = self.focus_id();
+        if id == 0 || !self.panes.contains_key(&id) {
+            return;
+        }
+        let src = self.active_tab;
+        let mut target = (src as i32 + delta).rem_euclid(len as i32) as usize;
+        if target == src {
+            return;
+        }
+        let root = std::mem::replace(&mut self.tabs[src].root, Node::Leaf(0));
+        match remove_leaf(root, id) {
+            None => {
+                self.tabs.remove(src);
+                if src < self.active_tab {
+                    self.active_tab -= 1;
+                }
+                if self.active_tab >= self.tabs.len() {
+                    self.active_tab = self.tabs.len().saturating_sub(1);
+                }
+                if src < target {
+                    target -= 1;
+                }
+            }
+            Some(r) => {
+                self.tabs[src].root = r;
+                if self.tabs[src].focus == id || !self.panes.contains_key(&self.tabs[src].focus) {
+                    let mut leaves = Vec::new();
+                    leaves_of(&self.tabs[src].root, &mut leaves);
+                    self.tabs[src].focus = leaves.first().copied().unwrap_or(0);
+                }
+            }
+        }
+        if target >= self.tabs.len() {
+            target = self.tabs.len().saturating_sub(1);
+        }
+        let tt = &mut self.tabs[target];
+        let old_root = std::mem::replace(&mut tt.root, Node::Leaf(0));
+        tt.root = Node::Split {
+            axis: Axis::LeftRight,
+            ratio: 0.5,
+            a: Box::new(old_root),
+            b: Box::new(Node::Leaf(id)),
+        };
+        tt.zoomed = false;
+        tt.focus = id;
+        self.active_tab = target;
+        self.reset_modal();
+        self.relayout();
+    }
+
+    fn open_tab_menu(&mut self, idx: usize, px: f64, py: f64) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.action_menu = None;
+        let mut items = Vec::new();
+        if self.tabs.len() > 1 {
+            if idx != self.active_tab {
+                items.push(TabAction::Merge);
+            }
+            items.push(TabAction::Detach);
+        }
+        items.push(TabAction::Close);
+        self.tab_menu = Some(TabMenu { tab: idx, x: px, y: py, items });
+        self.needs_render = true;
+    }
+
+    fn close_tab_menu(&mut self) {
+        if self.tab_menu.take().is_some() {
+            self.needs_render = true;
+        }
+    }
+
+    fn tab_menu_layout(&self, bw: i32, bh: i32) -> Option<(Rect, Vec<(Rect, TabAction, String)>)> {
+        let m = self.tab_menu.as_ref()?;
+        let cw = self.renderer.cell_w().max(1) as i32;
+        let ch = self.renderer.cell_h().max(1) as i32;
+        let pad_x = self.px(8).max(4);
+        let pad_y = self.px(4).max(2);
+        let labels: Vec<String> = m
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("{}. {}", i + 1, m.label(*a)))
+            .collect();
+        let max_chars = labels.iter().map(|s| display_width(s) as i32).max().unwrap_or(8);
+        let w = (max_chars * cw + pad_x * 2).max(self.px(110));
+        let row_h = ch + pad_y * 2;
+        let h = row_h * m.items.len() as i32 + pad_y * 2;
+        let mut x = m.x.round() as i32;
+        let mut y = m.y.round() as i32;
+        if x + w > bw {
+            x = (bw - w).max(0);
+        }
+        if x < 0 {
+            x = 0;
+        }
+        if y + h > bh {
+            y = (bh - h).max(0);
+        }
+        if y < 0 {
+            y = 0;
+        }
+        let menu = Rect::new(x, y, w, h);
+        let mut rows = Vec::new();
+        for (i, (a, label)) in m.items.iter().zip(labels).enumerate() {
+            let ry = menu.y + pad_y + i as i32 * row_h;
+            rows.push((Rect::new(menu.x + pad_x, ry, (menu.w - 2 * pad_x).max(1), row_h), *a, label));
+        }
+        Some((menu, rows))
+    }
+
+    fn tab_menu_hit(&self, px: f64, py: f64) -> Option<(usize, TabAction)> {
+        let m = self.tab_menu.as_ref()?;
+        let (bw, bh) = self.buf_size();
+        let (_menu, rows) = self.tab_menu_layout(bw, bh)?;
+        for (r, a, _label) in rows {
+            if r.contains(px, py) {
+                return Some((m.tab, a));
+            }
+        }
+        None
+    }
+
+    fn draw_tab_menu(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
+        let Some((menu, rows)) = self.tab_menu_layout(bw as i32, bh as i32) else { return };
+        let full = Rect::new(0, 0, bw as i32, bh as i32);
+        let bg = self.renderer.theme.ui_active_bg;
+        let fg = self.renderer.theme.ui_active_fg;
+        let border = self.renderer.theme.border;
+        let sh = self.px(2).max(1);
+        render::blend_rect(pixels, bw, bh, full, Rect::new(menu.x + sh, menu.y + sh, menu.w, menu.h), 0x000000, 120);
+        render::fill_rect_opaque(pixels, bw, bh, full, menu, bg);
+        render::draw_border(pixels, bw, bh, full, menu, border, self.px(1).max(1));
+        let ch = self.renderer.fonts.cell_h as i32;
+        let baseline_off = self.renderer.fonts.baseline;
+        for (r, _a, label) in rows {
+            let base = r.y + (r.h - ch) / 2 + baseline_off;
+            self.renderer.draw_ui_text(pixels, bw, bh, r, r.x, base, &label, 0, fg);
+        }
+    }
+
+    fn handle_tab_menu_key(&mut self, ev: &KeyEvent) {
+        if ev.keysym == KEY_Escape {
+            self.close_tab_menu();
+            return;
+        }
+        let choose = if ev.keysym == KEY_Return || ev.keysym == KEY_KP_Enter {
+            Some(0usize)
+        } else {
+            ev.utf8.chars().next().and_then(|c| c.to_digit(10)).and_then(|d| if d >= 1 { Some(d as usize - 1) } else { None })
+        };
+        if let Some(i) = choose {
+            if let Some(menu) = self.tab_menu.take() {
+                if let Some(a) = menu.items.get(i).copied() {
+                    self.run_tab_menu_action(menu.tab, a);
+                } else {
+                    self.tab_menu = Some(menu);
+                }
+            }
+            self.needs_render = true;
+        } else {
+            self.close_tab_menu();
+        }
+    }
+
+    fn run_tab_menu_action(&mut self, tab: usize, action: TabAction) {
+        match action {
+            TabAction::Merge => self.merge_tab_into_current(tab),
+            TabAction::Detach => self.detach_tab(tab),
+            TabAction::Close => self.close_tab(tab),
+        }
+        self.tab_menu = None;
+        self.needs_render = true;
+    }
+
     fn cycle_focus(&mut self, delta: i32) {
         let Some(tab) = self.tabs.get(self.active_tab) else { return };
         let mut leaves = Vec::new();
@@ -2318,6 +2560,9 @@ impl App {
             }
             if self.action_menu.is_some() {
                 self.draw_action_menu(pixels, bw, bh);
+            }
+            if self.tab_menu.is_some() {
+                self.draw_tab_menu(pixels, bw, bh);
             }
             if let Some(d) = &self.pane_drag {
                 if let Some(drop) = d.target {
@@ -2900,6 +3145,12 @@ impl App {
             self.needs_render = true;
             return;
         }
+        if self.tab_menu.is_some() {
+            self.handle_tab_menu_key(&ev);
+            let _ = self.kb.key_event(evdev, false);
+            self.needs_render = true;
+            return;
+        }
         if self.action_menu.is_some() {
             self.handle_action_key(&ev);
             let _ = self.kb.key_event(evdev, false);
@@ -3109,6 +3360,16 @@ impl App {
                 }
             }
             Cmd::ReloadConfig => self.reload_config(),
+            Cmd::MergeTab => {
+                let len = self.tabs.len();
+                if len > 1 {
+                    let src = (self.active_tab + 1) % len;
+                    self.merge_tab_into_current(src);
+                }
+            }
+            Cmd::PaneToNextTab => self.move_pane_to_tab(1),
+            Cmd::PaneToPrevTab => self.move_pane_to_tab(-1),
+            Cmd::DetachTab => self.detach_tab(self.active_tab),
             Cmd::Quit => {
                 if self.cfg.confirm_close {
                     self.pending_confirm = Some(PendingConfirm::CloseWindow);
@@ -4247,6 +4508,18 @@ impl App {
             self.exit_url_mode();
         }
         if pressed {
+            if self.tab_menu.is_some() {
+                if button == 272 {
+                    if let Some((tab, action)) = self.tab_menu_hit(px, py) {
+                        self.run_tab_menu_action(tab, action);
+                    } else {
+                        self.close_tab_menu();
+                    }
+                } else {
+                    self.close_tab_menu();
+                }
+                return;
+            }
             if self.action_menu.is_some() {
                 if button == 272 {
                     if let Some((act, token, kind, pane)) = self.menu_hit(px, py) {
@@ -4264,6 +4537,15 @@ impl App {
                 }
             }
             if button == 273 {
+                if (py as i32) < self.tab_bar_h {
+                    let (hits, _plus) = self.tab_layout();
+                    if let Some(h) = hits.iter().find(|h| h.tab.contains(px, py)) {
+                        self.open_tab_menu(h.idx, px, py);
+                    } else {
+                        self.close_tab_menu();
+                    }
+                    return;
+                }
                 if let Some(id) = self.pane_at(px, py) {
                     if (py as i32) >= self.tab_bar_h {
                         self.open_action_menu(id, px, py);
@@ -5038,6 +5320,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         url_mode: false,
         url_targets: Vec::new(),
         action_menu: None,
+        tab_menu: None,
         kbd_sel_level: 0,
         split_drag: None,
         pane_drag: None,
