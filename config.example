@@ -1,16 +1,25 @@
 # wisp config — copy to ~/.config/wisp/config (or $XDG_CONFIG_HOME/wisp/config)
-# Format: key = value, # starts a comment, quotes optional. Relative / ~ paths expand.
+# Format: key = value, # starts a comment, quotes optional.
+# Paths accept ~; relative paths for font/shell resolve relative to this file's
+# directory (not the current working directory).
 # Precedence: WISP_* environment variables > this file > built-in defaults.
 
-# Font file (TTF). If the name contains "Regular", Bold/Italic/BoldItalic are derived.
-# Default: first found of CaskaydiaCove Nerd Font Mono, Adwaita Mono, Liberation Mono.
+# Font file(s) (TTF/OTF). If font has "Regular" in its name, Bold/Italic/BoldItalic
+# are derived automatically; explicit style files override that search.
+# Default: first found of CaskaydiaCove Nerd Font Mono, Adwaita Mono, Liberation Mono,
+# DejaVu Sans Mono, Noto Sans Mono, scanning ~/.local/share/fonts, ~/.fonts,
+# $XDG_DATA_HOME/fonts, /usr/local/share/fonts, /usr/share/fonts and /run/host/fonts.
 # font = ~/.local/share/fonts/MyMono-Regular.ttf
+# font_bold = ~/.local/share/fonts/MyMono-Bold.ttf
+# font_italic = ~/.local/share/fonts/MyMono-Italic.ttf
+# font_bold_italic = ~/.local/share/fonts/MyMono-BoldItalic.ttf
 
 # ab_glyph pixel height (6..96). Default 18.
 # font_size = 18
 
 # Background opacity 0.1..1.0 (applies to the default background only). Default 0.92.
-# alpha = 0.92
+# 1.0 enables the opaque-region hint for the compositor.
+# alpha = 1.0
 
 # Inner grid padding in logical pixels (0..64). Default 8.
 # padding = 8
@@ -22,16 +31,59 @@
 # theme = auto
 
 # Output scale: a number 0.5..4.0, or auto to follow the compositor. Default auto.
+# Fractional scales require wp_viewporter; otherwise wisp falls back to an integer scale.
 # scale = auto
 
 # Color scheme preset (each has dark/light variants): default | flexoki | vscode | kanso.
 # scheme = default
 
+# Per-color overrides (hex #rrggbb, rrggbb, 0xrrggbb, or rgb:rr/gg/bb).
+# color_fg = #d7dae0
+# color_bg = #1b1e24
+# color_cursor = #56b6c2
+# color_selection = #3e4451
+# ANSI palette overrides 0..15 (color0 .. color15):
+# color0 = #1e2127
+# color1 = #e06c75
+# color2 = #98c379
+
+# Cursor blink, audible/visual bell, scrollbar gutter, window close confirmation.
+# Defaults: cursor_blink=true, bell=true, scrollbar=true, confirm_close=false.
+# cursor_blink = true
+# bell = true
+# scrollbar = true
+# confirm_close = false
+
+
+# Search scope: pane (focused pane, default) or all (all panes and tabs).
+# search_scope = pane
+
+# Initial window geometry (logical pixels), WxH min 200x100; defaults 1200x720.
+# window_width = 1200
+# window_height = 720
+# geometry = 1200x720
+# fullscreen = false
+# title = wisp
+# app_id = wisp
+
+# Key repeat overrides (compositor RepeatInfo wins when these are unset).
+# key_repeat_rate = 30
+# key_repeat_delay = 400
+
 # Configurable keybindings: key_<command-id> = chord (value none disables).
+# Command ids: new-tab, close-pane, split-lr, split-tb, split-auto, next-pane,
+# prev-pane, pane-zoom, next-tab, prev-tab, toggle-theme, theme-dark, theme-light,
+# theme-auto, url-hints, smart-select, action-menu, search, copy-mode, copy, paste,
+# zoom-in, zoom-out, zoom-reset, palette, scheme-default, scheme-flexoki,
+# scheme-vscode, scheme-kanso, fullscreen, maximize, minimize, config-errors,
+# reload-config, quit.
 # Example: key_new_tab = alt+n ; key_search = ctrl+shift+f ; key_palette = ctrl+shift+p
 # key_close_pane = ctrl+shift+w
+# Token names: enter, esc, tab, space, backspace, insert, delete, home, end,
+# page_up, page_down, arrows, f1..f12, print, pause, menu, kp_0..kp_9, kp_enter,
+# kp_add, kp_subtract, kp_multiply, kp_divide, kp_decimal, punctuation names or single chars.
 
-# Scrollback byte cap in KB. Default 1024 (1 MB).
+# Scrollback byte cap in KB (max 65536). Default 1024 (1 MB).
 # scrollback_kb = 1024
 
 # Shell override. Precedence: WISP_SHELL > shell here > $SHELL > /bin/sh.

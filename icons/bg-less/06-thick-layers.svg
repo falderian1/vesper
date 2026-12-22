@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="halo" cx="0.5" cy="0.6" r="0.5">
+      <stop offset="0" stop-color="#3aa99f" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#3aa99f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="outer" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#9af0e2"/>
+      <stop offset="0.5" stop-color="#3aa99f"/>
+      <stop offset="1" stop-color="#4385be"/>
+    </linearGradient>
+    <linearGradient id="mid" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#e6fffb"/>
+      <stop offset="0.5" stop-color="#8ce9dc"/>
+      <stop offset="1" stop-color="#56cdc0"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#fffdf5"/>
+      <stop offset="1" stop-color="#c9f9f2"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+  </defs>
+  <circle cx="128" cy="150" r="104" fill="url(#halo)"/>
+  <path d="M136 20 C 130 60 70 96 62 160 C 56 206 92 236 128 236 C 166 236 200 206 198 166 C 196 130 178 110 166 96 C 160 110 150 118 142 116 C 150 90 146 52 136 20 Z"
+        fill="#071f26" opacity="0.5" filter="url(#shadow)" transform="translate(0 6)"/>
+  <path d="M136 20 C 130 60 70 96 62 160 C 56 206 92 236 128 236 C 166 236 200 206 198 166 C 196 130 178 110 166 96 C 160 110 150 118 142 116 C 150 90 146 52 136 20 Z"
+        fill="#3aa99f" opacity="0.55" filter="url(#glow)"/>
+  <path d="M136 20 C 130 60 70 96 62 160 C 56 206 92 236 128 236 C 166 236 200 206 198 166 C 196 130 178 110 166 96 C 160 110 150 118 142 116 C 150 90 146 52 136 20 Z"
+        fill="url(#outer)" stroke="#0b2a33" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M136 20 C 130 60 70 96 62 160 C 56 206 92 236 128 236 C 166 236 200 206 198 166 C 196 130 178 110 166 96 C 160 110 150 118 142 116 C 150 90 146 52 136 20 Z"
+        fill="url(#mid)" transform="translate(128 220) scale(0.68) translate(-128 -236)"/>
+  <path d="M136 20 C 130 60 70 96 62 160 C 56 206 92 236 128 236 C 166 236 200 206 198 166 C 196 130 178 110 166 96 C 160 110 150 118 142 116 C 150 90 146 52 136 20 Z"
+        fill="url(#core)" transform="translate(128 204) scale(0.40) translate(-128 -236)"/>
+</svg>

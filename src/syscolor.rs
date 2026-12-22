@@ -387,7 +387,8 @@ fn build_call(serial: u32, dest: &str, path: &str, iface: &str, member: &str, si
     v[0] = b'l';
     v[1] = MSG_METHOD_CALL;
     v[2] = 0;
-    v[3] = 1;
+    // Flags must be 0: callers await replies for Hello/AddMatch/Read.
+    v[3] = 0;
     put_field(&mut v, 1, "o", path);
     put_field(&mut v, 2, "s", iface);
     put_field(&mut v, 3, "s", member);
@@ -691,5 +692,13 @@ mod tests {
         let (msg, _) = parse_message(&raw).unwrap().unwrap();
         assert_eq!(msg.reply_serial, Some(1));
         assert_eq!(msg.signature, "s");
+    }
+
+    #[test]
+    fn method_calls_expect_replies() {
+        for (member, sig) in [("Hello", ""), ("AddMatch", "s"), ("Read", "ss")] {
+            let m = build_call(7, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member, sig, &[]);
+            assert_eq!(&m[..4], b"l\x01\x00\x00", "{} flags must be 0", member);
+        }
     }
 }

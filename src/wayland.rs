@@ -10,7 +10,7 @@ use crate::term::Terminal;
 use crate::url::UrlSpan;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
 use std::ptr;
 use std::process::{Command, Stdio};
@@ -21,8 +21,8 @@ use wayland_client::{
     globals::{registry_queue_init, GlobalListContents},
     protocol::{
         wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
@@ -65,6 +65,10 @@ impl ShmBuffer {
     fn pixels(&mut self) -> &mut [u32] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len / 4) }
     }
+
+    fn pixels_ref(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len / 4) }
+    }
 }
 
 impl Drop for ShmBuffer {
@@ -88,6 +92,11 @@ struct Pane {
     sel_anchor: (usize, usize),
     cwd: Option<String>,
     title: String,
+    exited: bool,
+    exit_status: Option<i32>,
+    sync_since: Option<u64>,
+    evicted_since: usize,
+    urgency: bool,
 }
 
 impl Pane {
@@ -105,14 +114,58 @@ impl Pane {
             selecting: false,
             select_block: false,
             sel_anchor: (0, 0),
-            cwd: cwd.map(|s| s.to_string()),
-            title: "wisp".into(),
+            cwd: cwd.map(|s| s.to_string()).or_else(|| std::env::var("HOME").ok()),
+            title: String::new(),
+            exited: false,
+            exit_status: None,
+            sync_since: None,
+            evicted_since: 0,
+            urgency: false,
         })
     }
 
     fn feed(&mut self, bytes: &[u8]) {
+        let old_sb = self.term.scrollback.len();
+        let old_evicted = self.term.scrollback_evicted;
         self.term.feed(&mut self.parser, bytes);
         self.dirty = true;
+        let evicted = self.term.scrollback_evicted.saturating_sub(old_evicted);
+        let new_sb = self.term.scrollback.len();
+        // While the user is reading scrollback, keep the view anchored to the same
+        // content as new lines arrive (offset counts lines back from the bottom).
+        if self.scroll_offset > 0 {
+            let pushed = new_sb as isize - old_sb as isize + evicted as isize;
+            if pushed > 0 {
+                self.scroll_offset = (self.scroll_offset + pushed as usize).min(new_sb);
+            }
+        }
+        if evicted > 0 {
+            self.evicted_since = self.evicted_since.saturating_add(evicted);
+            let shift = |p: &mut (usize, usize)| -> bool {
+                if p.0 < evicted {
+                    return false;
+                }
+                p.0 -= evicted;
+                true
+            };
+            if let Some(sel) = self.selection.as_mut() {
+                let ok_end = shift(&mut sel.end);
+                let ok_start = shift(&mut sel.start);
+                if !ok_end || !ok_start {
+                    self.selection = None;
+                } else {
+                    if sel.start > sel.end {
+                        std::mem::swap(&mut sel.start, &mut sel.end);
+                    }
+                    if sel.start == sel.end {
+                        self.selection = None;
+                    }
+                }
+            }
+            if !shift(&mut self.sel_anchor) {
+                self.sel_anchor = (0, 0);
+            }
+        }
         if self.scroll_offset > self.term.scrollback.len() {
             self.scroll_offset = self.term.scrollback.len();
         }
@@ -245,6 +298,11 @@ enum Cmd {
     SchemeFlexoki,
     SchemeVscode,
     SchemeKanso,
+    Fullscreen,
+    Maximize,
+    Minimize,
+    ConfigErrors,
+    ReloadConfig,
     Quit,
 }
 
@@ -286,6 +344,11 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "zoom-out", label: "Font size -", key: "ctrl+shift+-", cmd: Cmd::ZoomOut },
     CmdInfo { id: "zoom-reset", label: "Font size reset", key: "ctrl+shift+0", cmd: Cmd::ZoomReset },
     CmdInfo { id: "palette", label: "Command palette", key: "ctrl+shift+p", cmd: Cmd::Palette },
+    CmdInfo { id: "fullscreen", label: "Toggle fullscreen", key: "f11", cmd: Cmd::Fullscreen },
+    CmdInfo { id: "maximize", label: "Toggle maximize", key: "", cmd: Cmd::Maximize },
+    CmdInfo { id: "minimize", label: "Minimize window", key: "", cmd: Cmd::Minimize },
+    CmdInfo { id: "config-errors", label: "Show config diagnostics", key: "", cmd: Cmd::ConfigErrors },
+    CmdInfo { id: "reload-config", label: "Reload configuration", key: "", cmd: Cmd::ReloadConfig },
     CmdInfo { id: "quit", label: "Quit wisp", key: "ctrl+shift+q", cmd: Cmd::Quit },
 ];
 
@@ -314,6 +377,7 @@ struct Tab {
     root: Node,
     focus: u64,
     cwd: Option<String>,
+    zoomed: bool,
 }
 
 fn node_contains(node: &Node, id: u64) -> bool {
@@ -692,12 +756,15 @@ pub struct App {
     use_viewport_scale: bool,
     viewport: Option<wp_viewport::WpViewport>,
     _output: Option<wl_output::WlOutput>,
+    outputs: Vec<wl_output::WlOutput>,
+    output_names: HashMap<u32, ObjectId>,
     output_scale: i32,
+    output_scales: HashMap<ObjectId, i32>,
     entered_outputs: Vec<ObjectId>,
     // Cursor shape
     cursor_mgr: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     cursor_dev: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
-    pointer_enter_serial: u32,
+    pointer_focus_serial: Option<u32>,
     current_cursor_shape: Option<wp_cursor_shape_device_v1::Shape>,
     // Mouse reporting
     mouse_pressed_code: Option<u32>,
@@ -717,16 +784,23 @@ pub struct App {
     split_drag: Option<SplitDrag>,
     pane_drag: Option<PaneDrag>,
     auto_split_horizontal: bool,
-    zoomed: bool,
     tab_drag: Option<TabDrag>,
     bindings: Vec<Binding>,
     palette: Option<PaletteState>,
     search_mode: bool,
     search_query: String,
     search_pos: Option<(usize, usize)>,
+    search_matches: usize,
+    search_index: usize,
     copy_mode: bool,
     copy_pos: (usize, usize),
     copy_anchor: (usize, usize),
+    pending_confirm: Option<PendingConfirm>,
+    status_msg: Option<(String, u64)>,
+    bell_flash_at: u64,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    pending_close: Vec<u64>,
     // App
     renderer: Renderer,
     panes: HashMap<u64, Pane>,
@@ -734,6 +808,7 @@ pub struct App {
     active_tab: usize,
     next_pane_id: u64,
     pane_rects: HashMap<u64, Rect>,
+    last_frame: Vec<u32>,
     tab_bar_h: i32,
     base_tab_h: i32,
     last_title: String,
@@ -746,14 +821,153 @@ pub struct App {
     pending_activation: Option<String>,
     activation_requested: bool,
     buffer_trim_at: u64,
+    idle_trim_at: u64,
     scroll_accum: f64,
+    hwheel_accum: f64,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     ime_preedit: String,
     ime_rect: Option<(i32, i32, i32, i32)>,
 }
 
+#[derive(Clone)]
+enum PendingConfirm {
+    CloseWindow,
+}
+
 fn now_ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
+}
+
+fn display_width(s: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+}
+
+/// Truncate `s` to at most `max_cells` terminal cells (wide chars count 2),
+/// appending an ellipsis when truncated.
+fn fit_text(s: &str, max_cells: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if max_cells == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cells {
+        return s.to_string();
+    }
+    let budget = max_cells.saturating_sub(1);
+    let mut out = String::new();
+    let mut w = 0usize;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > budget {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+/// Split a command line like a POSIX shell would for simple quoted arguments.
+fn split_command_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in s.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:+@%=".contains(c)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Read a Wayland data-offer pipe without blocking the event loop forever.
+/// Returns Ok(bytes) on EOF (capped at 1 MiB), Err on timeout.
+fn read_offer_timeout(rfile: &File, timeout_ms: u64) -> io::Result<Vec<u8>> {
+    let fd = rfile.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::read(fd, tmp.as_mut_ptr() as *mut _, tmp.len()) };
+        if n > 0 {
+            buf.extend_from_slice(&tmp[..n as usize]);
+            if buf.len() > 1024 * 1024 {
+                buf.truncate(1024 * 1024);
+                return Ok(buf);
+            }
+            continue;
+        }
+        if n == 0 {
+            return Ok(buf);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "clipboard read timeout"));
+                }
+                let wait = (deadline - now).min(Duration::from_millis(50));
+                let ms = wait.as_millis().max(1) as i32;
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if r < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::EINTR) {
+                        return Err(e);
+                    }
+                } else if r == 0 {
+                    continue;
+                }
+            }
+            _ => return Err(err),
+        }
+    }
 }
 
 impl App {
@@ -802,18 +1016,65 @@ impl App {
         }
     }
 
+    fn reset_modal(&mut self) {
+        let had = self.palette.is_some()
+            || self.search_mode
+            || self.copy_mode
+            || self.url_mode
+            || self.action_menu.is_some()
+            || self.pending_confirm.is_some();
+        self.palette = None;
+        self.search_mode = false;
+        self.search_query.clear();
+        self.search_pos = None;
+        self.search_matches = 0;
+        self.search_index = 0;
+        self.copy_mode = false;
+        self.url_mode = false;
+        self.url_targets.clear();
+        self.action_menu = None;
+        self.pending_confirm = None;
+        if had {
+            self.needs_render = true;
+            self.relayout();
+        }
+    }
+
+    fn clear_urgency(&mut self, id: u64) {
+        if let Some(p) = self.panes.get_mut(&id) {
+            if p.urgency {
+                p.urgency = false;
+                self.needs_render = true;
+            }
+        }
+    }
+
     fn cycle_tab(&mut self, delta: i32) {
         if self.tabs.len() < 2 {
             return;
         }
         let n = self.tabs.len() as i32;
         self.active_tab = ((self.active_tab as i32 + delta).rem_euclid(n)) as usize;
+        self.reset_modal();
+        let fid = self.focus_id();
+        self.clear_urgency(fid);
+        let fp = self.focus_id();
+        if let Some(p) = self.panes.get_mut(&fp) {
+            p.term.sync_output = false;
+        }
         self.relayout();
     }
 
     fn select_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() && idx != self.active_tab {
             self.active_tab = idx;
+            self.reset_modal();
+            let fid = self.focus_id();
+            self.clear_urgency(fid);
+            let fp = self.focus_id();
+            if let Some(p) = self.panes.get_mut(&fp) {
+                p.term.sync_output = false;
+            }
             self.relayout();
         }
     }
@@ -827,20 +1088,23 @@ impl App {
             .map(|(id, r)| (*id, (r.y, r.x)))
             .collect();
         panes.sort_by_key(|(_, pos)| *pos);
-        let mut next = 0usize;
-        'outer: for (id, _) in panes {
+        let mut spans: Vec<(u64, UrlSpan)> = Vec::new();
+        for (id, _) in panes {
             let Some(p) = self.panes.get(&id) else { continue };
-            let spans = crate::url::find_urls(&p.term, p.scroll_offset, p.term.rows());
-            for span in spans {
-                if next >= HINTS.len() {
-                    break 'outer;
-                }
-                let hint = HINTS[next] as char;
-                next += 1;
-                self.url_targets.push(UrlTarget { pane: id, hint, span });
+            for span in crate::url::find_urls(&p.term, p.scroll_offset, p.term.rows()) {
+                spans.push((id, span));
             }
         }
+        let total = spans.len();
+        for (next, (id, span)) in spans.into_iter().take(HINTS.len()).enumerate() {
+            let hint = HINTS[next] as char;
+            self.url_targets.push(UrlTarget { pane: id, hint, span });
+        }
         self.url_mode = !self.url_targets.is_empty();
+        if total > HINTS.len() {
+            let msg = format!("URL hints: showing {} of {} (scroll to reveal more)", HINTS.len(), total);
+            self.set_status(msg, 3500);
+        }
         self.needs_render = true;
     }
 
@@ -852,13 +1116,40 @@ impl App {
         }
     }
 
-    fn open_url(&mut self, url: &str) {
-        let _ = Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    fn pane_cwd(&self, id: u64) -> Option<String> {
+        self.panes
+            .get(&id)
+            .and_then(|p| p.cwd.clone())
+            .or_else(|| self.tabs.iter().find(|t| node_contains(&t.root, id)).and_then(|t| t.cwd.clone()))
+            .or_else(|| self.cfg.cwd.clone())
+    }
+
+    fn set_status(&mut self, msg: String, ttl_ms: u64) {
+        self.status_msg = Some((msg, now_ms(self.start) + ttl_ms));
+        self.needs_render = true;
+        self.relayout();
+    }
+
+    fn open_url(&mut self, url: &str, cwd: Option<&str>) {
+        let target = if url.to_ascii_lowercase().starts_with("www.") {
+            format!("https://{}", url)
+        } else {
+            url.to_string()
+        };
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(c) = cwd {
+            if std::path::Path::new(c).is_dir() {
+                cmd.current_dir(c);
+            }
+        }
+        match cmd.spawn() {
+            Ok(_) => {}
+            Err(e) => {
+                let msg = format!("cannot open {}: {}", target, e);
+                self.set_status(msg, 3000);
+            }
+        }
     }
 
     fn handle_url_key(&mut self, ev: &KeyEvent) {
@@ -870,8 +1161,10 @@ impl App {
         let low = ch.to_ascii_lowercase();
         if let Some(t) = self.url_targets.iter().find(|t| t.hint == low) {
             let url = t.span.url.clone();
+            let pane = t.pane;
+            let cwd = self.pane_cwd(pane);
             self.exit_url_mode();
-            self.open_url(&url);
+            self.open_url(&url, cwd.as_deref());
         }
     }
 
@@ -1007,7 +1300,14 @@ impl App {
     }
 
     fn make_buffer(&self, w: i32, h: i32) -> io::Result<ShmBuffer> {
-        let size = (w as usize) * (h as usize) * 4;
+        if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid buffer dimensions"));
+        }
+        let size = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|v| v.checked_mul(4))
+            .filter(|v| *v <= i32::MAX as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm buffer size overflow"))?;
         let name = b"wisp\0";
         let fd = unsafe { libc::memfd_create(name.as_ptr() as *const _, libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
         if fd < 0 {
@@ -1039,8 +1339,25 @@ impl App {
         ((self.width as f32 * self.scale).round() as i32, (self.height as f32 * self.scale).round() as i32)
     }
 
+    fn scrollbar_gutter(&self) -> i32 {
+        if self.cfg.scrollbar { self.px(5).max(3) } else { 0 }
+    }
+
     fn inner_rect(&self, rect: Rect) -> Rect {
-        content_rect(rect, self.pad_px())
+        let c = content_rect(rect, self.pad_px());
+        let g = self.scrollbar_gutter();
+        Rect::new(c.x, c.y, (c.w - g).max(0), c.h)
+    }
+
+    fn update_opaque_region(&self, bw: i32, bh: i32) {
+        if self.renderer.theme.alpha == 255 && bw > 0 && bh > 0 {
+            let region = self._compositor.create_region(&self.qh, ());
+            region.add(0, 0, bw, bh);
+            self.surface.set_opaque_region(Some(&region));
+            region.destroy();
+        } else {
+            self.surface.set_opaque_region(None);
+        }
     }
 
     fn rebuild_buffer(&mut self) {
@@ -1078,6 +1395,7 @@ impl App {
         } else {
             self.surface.set_buffer_scale(self.scale.round().max(1.0) as i32);
         }
+        self.update_opaque_region(bw, bh);
         self.needs_render = true;
     }
 
@@ -1096,81 +1414,138 @@ impl App {
         self.tab_bar_h = if self.should_show_tab_bar() { self.base_tab_h } else { 0 };
     }
 
+    fn status_bar_text(&self) -> Option<String> {
+        if let Some(c) = &self.pending_confirm {
+            return Some(match c {
+                PendingConfirm::CloseWindow => "Close window? [y]es / [n]o".into(),
+            });
+        }
+        if self.search_mode {
+            if self.search_query.is_empty() {
+                return Some("/".into());
+            }
+            let count = if self.search_matches == 0 {
+                "no matches".to_string()
+            } else {
+                format!("{}/{}", self.search_index + 1, self.search_matches)
+            };
+            return Some(format!("/ {}  [{}]", self.search_query, count));
+        }
+        if self.copy_mode {
+            let p = self.copy_pos;
+            return Some(format!("copy mode  {}:{}  [v] block  [y] copy  [q] quit", p.0, p.1));
+        }
+        if !self.ime_preedit.is_empty() {
+            return Some(format!("IME: {}", self.ime_preedit));
+        }
+        if let Some(dead) = self.kb.dead_pending() {
+            return Some(format!("dead key: {}", dead));
+        }
+        if let Some((msg, until)) = &self.status_msg {
+            if now_ms(self.start) <= *until {
+                return Some(msg.clone());
+            }
+        }
+        None
+    }
+
+    fn status_bar_height(&self) -> i32 {
+        if self.status_bar_text().is_some() {
+            self.renderer.cell_h() as i32 + self.px(8)
+        } else {
+            0
+        }
+    }
+
     fn relayout(&mut self) {
         self.update_chrome();
         let (bw, bh) = self.buf_size();
-        let area = Rect::new(0, self.tab_bar_h, bw.max(0), (bh - self.tab_bar_h).max(0));
-        let mut map = HashMap::new();
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            if self.zoomed {
+        let status_h = self.status_bar_height();
+        let area = Rect::new(0, self.tab_bar_h, bw.max(0), (bh - self.tab_bar_h - status_h).max(0));
+        let cw = self.renderer.cell_w() as usize;
+        let ch = self.renderer.cell_h() as usize;
+        let mut updates: Vec<(u64, usize, usize)> = Vec::new();
+        let mut active_map: HashMap<u64, Rect> = HashMap::new();
+        for (ti, tab) in self.tabs.iter().enumerate() {
+            let mut map = HashMap::new();
+            if tab.zoomed {
                 map.insert(tab.focus, area);
             } else {
                 layout_node(&tab.root, area, &mut map);
             }
+            if ti == self.active_tab {
+                active_map = map.clone();
+            }
+            if cw > 0 && ch > 0 {
+                for (id, r) in map {
+                    let inner = self.inner_rect(r);
+                    let cols = ((inner.w.max(0) as usize) / cw).max(1);
+                    let rows = ((inner.h.max(0) as usize) / ch).max(1);
+                    if let Some(p) = self.panes.get(&id) {
+                        if p.term.cols() != cols || p.term.rows() != rows {
+                            updates.push((id, cols, rows));
+                        }
+                    }
+                }
+            }
         }
-        self.pane_rects = map;
-        self.sync_pane_sizes();
+        self.pane_rects = active_map;
+        if cw > 0 && ch > 0 {
+            for (id, cols, rows) in updates {
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.term.resize(cols, rows);
+                    p.pty.resize(cols as u16, rows as u16, cw as u16, ch as u16);
+                    p.dirty = true;
+                    p.selection = None;
+                    p.selecting = false;
+                    if p.scroll_offset > p.term.scrollback.len() {
+                        p.scroll_offset = p.term.scrollback.len();
+                    }
+                }
+            }
+        }
         self.needs_render = true;
     }
 
-    fn sync_pane_sizes(&mut self) {
-        let (cw, ch) = (self.renderer.cell_w() as usize, self.renderer.cell_h() as usize);
-        if cw == 0 || ch == 0 {
-            return;
-        }
-        let mut updates: Vec<(u64, usize, usize)> = Vec::new();
-        let pad = self.pad_px();
-        for (id, r) in self.pane_rects.iter() {
-            let c = content_rect(*r, pad);
-            let cols = ((c.w.max(0) as usize) / cw).max(1);
-            let rows = ((c.h.max(0) as usize) / ch).max(1);
-            if let Some(p) = self.panes.get(id) {
-                if p.term.cols() != cols || p.term.rows() != rows {
-                    updates.push((*id, cols, rows));
-                }
-            }
-        }
-        for (id, cols, rows) in updates {
-            if let Some(p) = self.panes.get_mut(&id) {
-                p.term.resize(cols, rows);
-                p.pty.resize(cols as u16, rows as u16, cw as u16, ch as u16);
-                p.dirty = true;
-                p.selection = None;
-                p.selecting = false;
-                if p.scroll_offset > p.term.scrollback.len() {
-                    p.scroll_offset = p.term.scrollback.len();
-                }
-            }
-        }
-    }
-
     fn on_configure(&mut self) {
-        let (w, h) = match self.pending_size {
-            Some((w, h)) if w > 0 && h > 0 => (w, h),
+        // Configure width/height of 0 means "client chooses"; keep current size.
+        let (w, h) = match self.pending_size.take() {
+            Some((w, h)) if w > 0 && h > 0 => (w.clamp(200, 16384), h.clamp(100, 16384)),
             _ => (self.width, self.height),
         };
         let first = !self.configured;
         self.configured = true;
         if first || w != self.width || h != self.height {
-            self.width = w.max(200);
-            self.height = h.max(100);
+            self.width = w.clamp(200, 16384);
+            self.height = h.clamp(100, 16384);
             self.relayout();
         }
         self.rebuild_buffer();
         self.needs_render = true;
     }
 
-    fn spawn_pane(&mut self) -> Option<u64> {
-        let (cw, ch) = (self.renderer.cell_w() as usize, self.renderer.cell_h() as usize);
+    fn pane_grid_size(&self) -> (usize, usize) {
+        let cw = self.renderer.cell_w() as usize;
+        let ch = self.renderer.cell_h() as usize;
         let (bw, bh) = self.buf_size();
-        let pad = self.pad_px() as usize;
-        let cols = ((bw.max(1) as usize).saturating_sub(2 * pad) / cw.max(1)).max(1);
-        let rows = ((bh - self.tab_bar_h).max(1) as usize).saturating_sub(2 * pad) / ch.max(1);
-        let rows = rows.max(1);
+        let area = Rect::new(0, self.tab_bar_h, bw, (bh - self.tab_bar_h - self.status_bar_height()).max(0));
+        let c = self.inner_rect(area);
+        let cols = ((c.w.max(0) as usize) / cw.max(1)).max(1);
+        let rows = ((c.h.max(0) as usize) / ch.max(1)).max(1);
+        (cols, rows)
+    }
+
+    fn spawn_pane(&mut self) -> Option<u64> {
         let cwd = self.focus_pane().and_then(|p| p.cwd.clone())
             .or_else(|| self.tabs.get(self.active_tab).and_then(|t| t.cwd.clone()))
             .or_else(|| self.cfg.cwd.clone());
-        match Pane::new(cols, rows, cw as u16, ch as u16, &self.cfg, cwd.as_deref(), None) {
+        self.spawn_pane_with(cwd.as_deref(), None)
+    }
+
+    fn spawn_pane_with(&mut self, cwd: Option<&str>, command: Option<&str>) -> Option<u64> {
+        let (cw, ch) = (self.renderer.cell_w() as usize, self.renderer.cell_h() as usize);
+        let (cols, rows) = self.pane_grid_size();
+        match Pane::new(cols, rows, cw as u16, ch as u16, &self.cfg, cwd, command) {
             Ok(p) => {
                 let id = self.next_pane_id;
                 self.next_pane_id += 1;
@@ -1187,8 +1562,9 @@ impl App {
     fn new_tab(&mut self) {
         let Some(id) = self.spawn_pane() else { return };
         let cwd = self.panes.get(&id).and_then(|p| p.cwd.clone());
-        self.tabs.push(Tab { root: Node::Leaf(id), focus: id, cwd });
+        self.tabs.push(Tab { root: Node::Leaf(id), focus: id, cwd, zoomed: false });
         self.active_tab = self.tabs.len() - 1;
+        self.reset_modal();
         self.relayout();
     }
 
@@ -1202,9 +1578,21 @@ impl App {
             return;
         }
         let Some(new_id) = self.spawn_pane() else { return };
-        let tab = &mut self.tabs[self.active_tab];
+        self.split_existing_with(fid, new_id, axis);
+    }
+
+    fn split_existing_with(&mut self, fid: u64, new_id: u64, axis: Axis) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| node_contains(&t.root, fid)) else {
+            if let Some(p) = self.panes.remove(&new_id) {
+                drop(p);
+            }
+            return;
+        };
+        let tab = &mut self.tabs[tab_idx];
         if split_leaf(&mut tab.root, fid, axis, new_id) {
             tab.focus = new_id;
+            tab.zoomed = false;
+            self.active_tab = tab_idx;
             self.relayout();
         } else if let Some(p) = self.panes.remove(&new_id) {
             drop(p);
@@ -1275,6 +1663,7 @@ impl App {
                 if self.active_tab >= self.tabs.len() {
                     self.active_tab = self.tabs.len() - 1;
                 }
+                self.reset_modal();
             }
             Some(r) => {
                 self.tabs[tab_idx].root = r;
@@ -1283,10 +1672,13 @@ impl App {
                     leaves_of(&self.tabs[tab_idx].root, &mut leaves);
                     self.tabs[tab_idx].focus = leaves.first().copied().unwrap_or(0);
                 }
+                if self.action_menu.is_some() {
+                    self.action_menu = None;
+                    self.needs_render = true;
+                }
             }
         }
         self.held = None;
-        self.action_menu = None;
         self.click_count = 0;
         self.relayout();
     }
@@ -1335,6 +1727,7 @@ impl App {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        self.reset_modal();
         self.relayout();
         self.needs_render = true;
         let _ = self.conn.flush();
@@ -1389,6 +1782,7 @@ impl App {
             self.active_tab -= 1;
         }
         self.click_count = 0;
+        self.reset_modal();
         self.relayout();
     }
 
@@ -1402,10 +1796,69 @@ impl App {
         let cur = leaves.iter().position(|&x| x == tab.focus).unwrap_or(0) as i32;
         let next = (cur + delta).rem_euclid(leaves.len() as i32) as usize;
         let id = leaves[next];
+        self.reset_modal();
         self.tabs[self.active_tab].focus = id;
+        self.clear_urgency(id);
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.term.sync_output = false;
+            p.sync_since = None;
+            p.dirty = true;
+        }
         self.cursor_on = true;
         self.blink_at = now_ms(self.start) + 530;
+        // Recompute layout so a zoomed tab shows the newly focused pane.
+        self.relayout();
         self.needs_render = true;
+    }
+
+    fn focus_direction(&mut self, dir: u32) {
+        let cur = self.focus_id();
+        let Some(tab) = self.tabs.get(self.active_tab) else { return };
+        if tab.zoomed || self.pane_rects.len() < 2 {
+            let d = if dir == KEY_Left || dir == KEY_Up { -1 } else { 1 };
+            self.cycle_focus(d);
+            return;
+        }
+        let Some(cr) = self.pane_rects.get(&cur).copied() else {
+            self.cycle_focus(1);
+            return;
+        };
+        let (cx, cy) = (cr.x + cr.w / 2, cr.y + cr.h / 2);
+        let mut best: Option<(i64, u64)> = None;
+        for (&id, r) in &self.pane_rects {
+            if id == cur {
+                continue;
+            }
+            let (ox, oy) = (r.x + r.w / 2, r.y + r.h / 2);
+            let (dx, dy) = (ox - cx, oy - cy);
+            let (primary, cross) = match dir {
+                KEY_Left if dx < 0 => (-dx, dy.abs()),
+                KEY_Right if dx > 0 => (dx, dy.abs()),
+                KEY_Up if dy < 0 => (-dy, dx.abs()),
+                KEY_Down if dy > 0 => (dy, dx.abs()),
+                _ => continue,
+            };
+            let score = primary as i64 * 4 + cross as i64;
+            if best.map(|(s, _)| score < s).unwrap_or(true) {
+                best = Some((score, id));
+            }
+        }
+        if let Some((_, id)) = best {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.focus = id;
+            }
+            self.reset_modal();
+            self.clear_urgency(id);
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.term.sync_output = false;
+                p.sync_since = None;
+                p.dirty = true;
+            }
+            self.cursor_on = true;
+            self.blink_at = now_ms(self.start) + 530;
+            self.relayout();
+            self.needs_render = true;
+        }
     }
 
     fn resize_split(&mut self, axis: Axis, delta: f32) {
@@ -1418,7 +1871,12 @@ impl App {
     }
 
     fn zoom_font(&mut self, delta: f32, reset: bool) {
-        let px = if reset { self.cfg.font_px } else { (self.renderer.fonts.px + delta).clamp(8.0, 48.0) };
+        let px = if reset {
+            self.cfg.font_px
+        } else {
+            self.renderer.fonts.px + delta
+        };
+        let px = px.clamp(crate::font::MIN_FONT_PX, crate::font::MAX_FONT_PX);
         self.renderer.set_px(px, self.scale);
         self.relayout();
         self.needs_render = true;
@@ -1429,7 +1887,11 @@ impl App {
         if self.force_scale.is_some() {
             return;
         }
-        let new_scale = new_scale.clamp(1.0, 4.0);
+        let new_scale = if self.use_viewport_scale {
+            new_scale.clamp(1.0, 4.0)
+        } else {
+            new_scale.round().clamp(1.0, 4.0)
+        };
         if (new_scale - self.scale).abs() < 0.001 {
             return;
         }
@@ -1447,7 +1909,16 @@ impl App {
         if self.use_viewport_scale {
             return;
         }
-        self.set_scale(self.output_scale.max(1) as f32);
+        let scale = if self.entered_outputs.is_empty() {
+            self.output_scale
+        } else {
+            self.entered_outputs
+                .iter()
+                .filter_map(|id| self.output_scales.get(id).copied())
+                .max()
+                .unwrap_or(self.output_scale)
+        };
+        self.set_scale(scale.max(1) as f32);
     }
 
     fn zoom_pane_scroll(&mut self, id: u64, delta: i32) {
@@ -1467,7 +1938,44 @@ impl App {
     fn tab_title(&self, idx: usize) -> String {
         let Some(tab) = self.tabs.get(idx) else { return String::new() };
         let id = tab.focus;
-        self.panes.get(&id).map(|p| p.title.clone()).unwrap_or_else(|| "wisp".into())
+        let Some(p) = self.panes.get(&id) else { return "wisp".into() };
+        let base = if !p.title.is_empty() {
+            p.title.clone()
+        } else if let Some(cwd) = &p.cwd {
+            std::path::Path::new(cwd)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cwd.clone())
+        } else {
+            "wisp".into()
+        };
+        if p.urgency {
+            format!("• {}", base)
+        } else {
+            base
+        }
+    }
+
+    fn window_buttons(&self) -> Option<[Rect; 3]> {
+        if self.tab_bar_h <= 0 {
+            return None;
+        }
+        if self.decor_configured && self.decor_server_side {
+            return None;
+        }
+        let (bw, _) = self.buf_size();
+        let bw = bw.max(1);
+        let b = self.px(34).clamp(18, 60).min(bw / 4);
+        if b <= 0 {
+            return None;
+        }
+        let h = self.tab_bar_h;
+        Some([
+            Rect::new(bw - 3 * b, 0, b, h),
+            Rect::new(bw - 2 * b, 0, b, h),
+            Rect::new(bw - b, 0, b, h),
+        ])
     }
 
     fn tab_layout(&self) -> (Vec<TabHit>, Rect) {
@@ -1475,20 +1983,28 @@ impl App {
         let h = self.tab_bar_h;
         let m = self.px(3);
         let gap = self.px(2).max(1);
-        let mut x = self.px(4);
+        let start_x = self.px(4);
+        let (bw, _) = self.buf_size();
+        let right_limit = self.window_buttons().map(|b| b[0].x).unwrap_or(bw);
+        let plus_w = cw + self.px(14);
+        let n = self.tabs.len().max(1) as i32;
+        let avail = (right_limit - start_x - plus_w - gap).max(cw * 2);
+        let slot = ((avail - gap * (n - 1).max(0)) / n).max(1);
+        let mut x = start_x;
         let mut hits = Vec::new();
-        let min_w = self.px(84);
-        let max_w = self.px(210);
+        let min_w = self.px(84).min(slot);
+        let max_w = self.px(210).min(slot);
         for (i, _) in self.tabs.iter().enumerate() {
             let title = self.tab_title(i);
-            let n = title.chars().count().min(20) as i32;
-            let w = (n * cw + cw * 3 + self.px(14)).clamp(min_w, max_w);
+            let ncols = display_width(&title).min(20) as i32;
+            let natural = (ncols * cw + cw * 3 + self.px(14)).clamp(min_w, max_w.max(min_w));
+            let w = natural.clamp(min_w.max(1), slot.max(1));
             let tab = Rect::new(x, m, w, (h - m).max(1));
             let close = Rect::new(x + w - cw - self.px(8), m, cw + self.px(8), (h - m).max(1));
             hits.push(TabHit { idx: i, tab, close });
             x += w + gap;
         }
-        let plus = Rect::new(x, m, cw + self.px(14), (h - m).max(1));
+        let plus = Rect::new(x.min(right_limit - plus_w).max(0), m, plus_w, (h - m).max(1));
         (hits, plus)
     }
 
@@ -1529,7 +2045,7 @@ impl App {
             let text = if key.is_empty() { info.label.to_string() } else { format!("{}   [{}]", info.label, key) };
             let base = ry + (row_h - ch) / 2 + baseline_off;
             let maxc = ((r.w / cw).max(1)) as usize;
-            let short: String = text.chars().take(maxc).collect();
+            let short = fit_text(&text, maxc);
             self.renderer.draw_ui_text(pixels, bw, bh, r, r.x, base, &short, 0, fg);
         }
     }
@@ -1544,13 +2060,22 @@ impl App {
             KEY_Return => "enter".to_string(),
             KEY_Escape => "esc".to_string(),
             KEY_Tab => "tab".to_string(),
-            KEY_space => "space".to_string(),
+            KEY_BackSpace => "backspace".to_string(),
+            KEY_Insert => "insert".to_string(),
+            KEY_Delete => "delete".to_string(),
+            KEY_Home => "home".to_string(),
+            KEY_End => "end".to_string(),
             KEY_Page_Up => "page_up".to_string(),
             KEY_Page_Down => "page_down".to_string(),
             KEY_Left => "left".to_string(),
             KEY_Right => "right".to_string(),
             KEY_Up => "up".to_string(),
             KEY_Down => "down".to_string(),
+            KEY_F1 => "f1".to_string(), KEY_F2 => "f2".to_string(), KEY_F3 => "f3".to_string(),
+            KEY_F4 => "f4".to_string(), KEY_F5 => "f5".to_string(), KEY_F6 => "f6".to_string(),
+            KEY_F7 => "f7".to_string(), KEY_F8 => "f8".to_string(), KEY_F9 => "f9".to_string(),
+            KEY_F10 => "f10".to_string(), KEY_F11 => "f11".to_string(), KEY_F12 => "f12".to_string(),
+            KEY_space => "space".to_string(),
             k if k >= 0x20 && k < 0x7f => (k as u8 as char).to_string(),
             k => format!("0x{:x}", k),
         };
@@ -1583,15 +2108,7 @@ impl App {
     }
 
     fn draw_status_bar(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
-        let text = if self.copy_mode {
-            "COPY  h/j/k/l move  v/space anchor  y/Enter copy  g/G top/bottom  Esc quit".to_string()
-        } else if self.search_mode {
-            format!("/{}", self.search_query)
-        } else if !self.ime_preedit.is_empty() {
-            format!("IME: {}", self.ime_preedit)
-        } else {
-            return;
-        };
+        let Some(text) = self.status_bar_text() else { return };
         let cw = self.renderer.cell_w().max(1) as i32;
         let ch = self.renderer.cell_h().max(1) as i32;
         let h = ch + self.px(8);
@@ -1602,7 +2119,7 @@ impl App {
         render::fill_rect_opaque(pixels, bw, bh, full, r, bg);
         let base = r.y + (h - ch) / 2 + self.renderer.fonts.baseline;
         let maxc = ((r.w - self.px(8)) / cw).max(1) as usize;
-        let short: String = text.chars().take(maxc).collect();
+        let short = fit_text(&text, maxc);
         self.renderer.draw_ui_text(pixels, bw, bh, r, self.px(4), base, &short, 0, fg);
     }
 
@@ -1634,7 +2151,11 @@ impl App {
                 }
             }
         };
-        let title = self.tab_title(self.active_tab);
+        let title = if let Some(t) = &self.cfg.title {
+            t.clone()
+        } else {
+            self.tab_title(self.active_tab)
+        };
         if title != self.last_title {
             self.last_title = title.clone();
             self.toplevel.set_title(title);
@@ -1646,15 +2167,45 @@ impl App {
         let focus = self.focus_id();
         let (qfg, qbg) = (self.renderer.theme.fg, self.renderer.theme.bg);
         for p in self.panes.values_mut() {
-            p.term.query_fg = qfg;
-            p.term.query_bg = qbg;
+            // Applications that set their own OSC 10/11 colors keep them; others
+            // follow the configured theme.
+            if !p.term.fg_explicit {
+                p.term.query_fg = qfg;
+            }
+            if !p.term.bg_explicit {
+                p.term.query_bg = qbg;
+            }
         }
         let theme_alpha = self.renderer.theme.alpha;
         let theme_bg = self.renderer.theme.bg;
         let base_bg = render::premult(theme_bg, theme_alpha);
+        let rects: Vec<(u64, Rect)> = self.pane_rects.iter().map(|(k, v)| (*k, *v)).collect();
         {
             let pixels = buf.pixels();
             pixels.fill(base_bg);
+            // Preserve the last rendered pixels of panes holding DEC 2026 sync so
+            // updates to other panes don't blank them during the sync window.
+            if self.last_frame.len() == pixels.len() {
+                let synced: Vec<Rect> = rects
+                    .iter()
+                    .filter_map(|(id, r)| {
+                        self.panes.get(id).filter(|p| p.term.sync_output).map(|_| *r)
+                    })
+                    .collect();
+                let bw_i = bw as i32;
+                let bh_i = bh as i32;
+                for r in synced {
+                    let c = r.intersect(&Rect::new(0, 0, bw_i, bh_i));
+                    if c.w <= 0 || c.h <= 0 {
+                        continue;
+                    }
+                    for y in c.y..c.y + c.h {
+                        let a = y as usize * bw + c.x as usize;
+                        let b = a + c.w as usize;
+                        pixels[a..b].copy_from_slice(&self.last_frame[a..b]);
+                    }
+                }
+            }
             // Tab bar / CSD title strip.
             if tab_h > 0 {
                 let ui_bg = self.renderer.theme.ui_bg;
@@ -1683,7 +2234,7 @@ impl App {
                     }
                     let title = self.tab_title(hit.idx);
                     let max_cols = ((hit.close.x - hit.tab.x - pad_title - pad_close).max(cw) / cw).max(1) as usize;
-                    let short: String = title.chars().take(max_cols).collect();
+                    let short = fit_text(&title, max_cols);
                     self.renderer.draw_ui_text(pixels, bw, bh, hit.tab, hit.tab.x + pad_title, baseline, &short, 0, fg);
                     let cx = hit.close.x + pad_close;
                     self.renderer.draw_ui_text(pixels, bw, bh, hit.close, cx, baseline, "x", 0, fg);
@@ -1691,23 +2242,46 @@ impl App {
                 let m3 = self.px(3);
                 render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(plus.x, m3, plus.w, (tab_h - m3).max(1)), ui_bg);
                 self.renderer.draw_ui_text(pixels, bw, bh, plus, plus.x + self.px(5), baseline, "+", 0, ui_fg);
+                // Client-side window controls (minimize, maximize, close).
+                if let Some(btns) = self.window_buttons() {
+                    let glyphs = ["-", "□", "x"];
+                    for (i, b) in btns.iter().enumerate() {
+                        let bg = if i == 2 && b.contains(self.pointer_pos.0, self.pointer_pos.1) {
+                            0xb33a3a
+                        } else {
+                            ui_bg
+                        };
+                        render::fill_rect_opaque(pixels, bw, bh, full, *b, bg);
+                        let text = glyphs[i];
+                        let tw = display_width(text) as i32 * cw;
+                        let tx = b.x + (b.w - tw) / 2;
+                        self.renderer.draw_ui_text(pixels, bw, bh, *b, tx, baseline, text, 0, ui_fg);
+                    }
+                }
             }
             // Panes.
-            let rects: Vec<(u64, Rect)> = self.pane_rects.iter().map(|(k, v)| (*k, *v)).collect();
+            let bell_flash = now_ms(self.start) < self.bell_flash_at;
             for (id, rect) in rects.iter() {
                 let Some(p) = self.panes.get(id) else { continue };
+                // DEC 2026 synchronized output: skip this pane until it flushes or
+                // the timeout expires; other tabs/panes stay live.
+                if p.term.sync_output {
+                    continue;
+                }
                 let view = View {
                     cursor_on: self.cursor_on && self.focused && *id == focus,
                     scroll_offset: p.scroll_offset,
                     selection: p.selection,
                     cursor_style: p.term.cursor_shape(),
+                    blink_on: self.cursor_on,
                 };
                 let inner = self.inner_rect(*rect);
                 self.renderer.render_pane(pixels, bw, bh, inner, &p.term, &view);
                 let sb = p.term.scrollback.len();
-                if sb > 0 && inner.h > 4 && inner.w > 4 {
+                if self.cfg.scrollbar && sb > 0 && inner.h > 4 && inner.w > 4 {
                     let rows = p.term.rows();
                     if rows > 0 {
+                        let content = content_rect(*rect, self.pad_px());
                         let total = (sb + rows) as i64;
                         let track_h = inner.h;
                         let thumb_h = ((track_h as i64 * rows as i64) / total).max(4).min(track_h as i64) as i32;
@@ -1716,12 +2290,18 @@ impl App {
                         let denom = (total - rows as i64).max(1);
                         let ty = inner.y + (max_top as i64 * view_start / denom) as i32;
                         let sw = self.px(3).max(2);
-                        let sx = inner.x + inner.w - sw;
+                        let sx = (content.x + content.w - sw).max(inner.x + inner.w);
                         let track = self.renderer.theme.split;
                         let thumb = self.renderer.theme.cursor;
                         render::blend_rect(pixels, bw, bh, full, Rect::new(sx, inner.y, sw, inner.h), track, 150);
                         render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(sx, ty, sw, thumb_h), thumb);
                     }
+                }
+            }
+            if bell_flash {
+                if let Some(rect) = self.pane_rects.get(&focus).copied() {
+                    let accent = self.renderer.theme.cursor;
+                    render::draw_border(pixels, bw, bh, full, rect, accent, self.px(2).max(2));
                 }
             }
             if rects.len() > 1 {
@@ -1757,16 +2337,50 @@ impl App {
                     }
                 }
             }
-            if self.search_mode || self.copy_mode || !self.ime_preedit.is_empty() {
+            if self.status_bar_text().is_some() {
                 self.draw_status_bar(pixels, bw, bh);
             }
             if self.palette.is_some() {
                 self.draw_palette(pixels, bw, bh);
             }
         }
+        // Damage only rows that changed since the previous frame (full frame on
+        // first draw or after a buffer size change).
+        let mut spans: Vec<(i32, i32)> = Vec::new();
+        {
+            let cur = buf.pixels_ref();
+            let bw_u = buf.width as usize;
+            if self.last_frame.len() == cur.len() && cur.len() == bw_u * buf.height as usize {
+                let mut y = 0usize;
+                while y < buf.height as usize {
+                    let start = y * bw_u;
+                    if cur[start..start + bw_u] != self.last_frame[start..start + bw_u] {
+                        let y0 = y;
+                        y += 1;
+                        while y < buf.height as usize {
+                            let s = y * bw_u;
+                            if cur[s..s + bw_u] == self.last_frame[s..s + bw_u] {
+                                break;
+                            }
+                            y += 1;
+                        }
+                        spans.push((y0 as i32, (y - y0) as i32));
+                    } else {
+                        y += 1;
+                    }
+                }
+            }
+            if spans.is_empty() && cur.len() != self.last_frame.len() {
+                spans.push((0, buf.height));
+            }
+            self.last_frame.clear();
+            self.last_frame.extend_from_slice(cur);
+        }
         let surface = &self.surface;
         surface.attach(Some(&buf.buffer), 0, 0);
-        surface.damage_buffer(0, 0, buf.width, buf.height);
+        for (y0, h) in &spans {
+            surface.damage_buffer(0, *y0, buf.width, *h);
+        }
         buf.busy = true;
         self.needs_render = false;
         surface.commit();
@@ -1774,6 +2388,7 @@ impl App {
         if self.buffers.len() > 1 {
             self.buffer_trim_at = now_ms(self.start) + 250;
         }
+        self.idle_trim_at = now_ms(self.start) + 600;
         if !self.activation_requested {
             self.activation_requested = true;
             self.request_activation();
@@ -1793,6 +2408,80 @@ impl App {
             tok.commit();
             self.activation_token = Some(tok);
         }
+    }
+
+    fn handle_ime_commit(&mut self, text: &str) {
+        if self.pending_confirm.is_some() {
+            let accept = text.chars().any(|c| c.eq_ignore_ascii_case(&'y') || c == '\n' || c == '\r');
+            let cancel = text.chars().any(|c| c.eq_ignore_ascii_case(&'n'));
+            if accept || cancel {
+                if let Some(pc) = self.pending_confirm.take() {
+                    if accept {
+                        match pc {
+                            PendingConfirm::CloseWindow => self.running = false,
+                        }
+                    }
+                }
+                self.relayout();
+                self.needs_render = true;
+            }
+            return;
+        }
+        if self.palette.is_some() {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                if let Some(st) = self.palette.as_mut() {
+                    st.query.push_str(&clean);
+                    st.selected = 0;
+                }
+                self.needs_render = true;
+            }
+            return;
+        }
+        if self.search_mode {
+            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                self.search_query.push_str(&clean);
+                self.search_query_changed();
+            }
+            return;
+        }
+        if self.copy_mode {
+            return;
+        }
+        if let Some(p) = self.focus_pane_mut() {
+            p.queue_write(text.as_bytes());
+            p.scroll_offset = 0;
+            p.selection = None;
+        }
+        self.cursor_on = true;
+        self.blink_at = now_ms(self.start) + 530;
+        self.needs_render = true;
+    }
+
+    /// Handle IME DeleteSurroundingText inside modal inputs; returns true when
+    /// consumed by a modal (so the PTY must not receive backspaces).
+    fn delete_ime_surrounding(&mut self, before: u32, after: u32) -> bool {
+        if let Some(st) = self.palette.as_mut() {
+            for _ in 0..before.min(4096) {
+                st.query.pop();
+            }
+            st.selected = 0;
+            self.needs_render = true;
+            return true;
+        }
+        if self.search_mode {
+            for _ in 0..before.min(4096) {
+                self.search_query.pop();
+            }
+            let _ = after;
+            self.search_query_changed();
+            return true;
+        }
+        if self.copy_mode || self.pending_confirm.is_some() || self.url_mode {
+            return true;
+        }
+        false
     }
 
     fn handle_action_key(&mut self, ev: &KeyEvent) {
@@ -1823,33 +2512,61 @@ impl App {
         self.search_mode = true;
         self.search_query.clear();
         self.search_pos = None;
+        self.search_matches = 0;
+        self.search_index = 0;
+        self.relayout();
         self.needs_render = true;
+    }
+
+    fn exit_search(&mut self) {
+        self.search_mode = false;
+        self.search_query.clear();
+        self.search_pos = None;
+        self.search_matches = 0;
+        self.search_index = 0;
+        self.relayout();
+        self.needs_render = true;
+    }
+
+    fn search_query_changed(&mut self) {
+        self.search_pos = None;
+        if self.search_query.is_empty() {
+            self.search_matches = 0;
+            self.search_index = 0;
+            if let Some(p) = self.focus_pane_mut() {
+                p.selection = None;
+            }
+            self.needs_render = true;
+            return;
+        }
+        self.search_step(true);
     }
 
     fn handle_search_key(&mut self, ev: &KeyEvent) {
         match ev.keysym {
-            KEY_Escape => {
-                self.search_mode = false;
-                self.search_query.clear();
-                self.search_pos = None;
-                self.needs_render = true;
-            }
+            KEY_Escape => self.exit_search(),
             KEY_Return | KEY_KP_Enter => self.search_step(true),
             KEY_Down => self.search_step(true),
             KEY_Up => self.search_step(false),
             KEY_BackSpace => {
                 self.search_query.pop();
-                self.search_pos = None;
-                self.needs_render = true;
+                self.search_query_changed();
             }
             _ => {
+                if ev.ctrl && ev.utf8.eq_ignore_ascii_case("v") {
+                    let text = String::from_utf8_lossy(&self.clipboard_data).into_owned();
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.search_query.push_str(&clean);
+                        self.search_query_changed();
+                    }
+                    return;
+                }
                 if !ev.ctrl && !ev.alt {
-                    if let Some(ch) = ev.utf8.chars().next() {
-                        if !ch.is_control() {
-                            self.search_query.push(ch);
-                            self.search_pos = None;
-                            self.needs_render = true;
-                        }
+                    let clean: String = ev.utf8.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.search_query.push_str(&clean);
+                        self.search_query_changed();
                     }
                 }
             }
@@ -1857,32 +2574,86 @@ impl App {
     }
 
     fn search_step(&mut self, forward: bool) {
-        let id = self.focus_id();
         let query = self.search_query.clone();
-        let matches: Vec<(usize, usize, usize)> = {
-            let Some(p) = self.panes.get(&id) else { return };
-            smart::find_matches(&p.term, &query)
-        };
-        if matches.is_empty() { self.search_pos = None; return; }
-        let idx = match self.search_pos {
-            Some(pos) => {
-                if forward {
-                    matches.iter().position(|m| m.0 > pos.0 || (m.0 == pos.0 && m.1 > pos.1)).unwrap_or(0)
-                } else {
-                    matches.iter().rposition(|m| m.0 < pos.0 || (m.0 == pos.0 && m.1 < pos.1)).unwrap_or(matches.len() - 1)
+        let mut results: Vec<(usize, u64, usize, usize, usize, usize)> = Vec::new();
+        if self.cfg.search_all {
+            for (ti, tab) in self.tabs.iter().enumerate() {
+                let mut leaves = Vec::new();
+                leaves_of(&tab.root, &mut leaves);
+                for id in leaves {
+                    let Some(p) = self.panes.get(&id) else { continue };
+                    for m in smart::find_matches(&p.term, &query) {
+                        results.push((ti, id, m.0 .0, m.0 .1, m.1 .0, m.1 .1));
+                    }
                 }
             }
-            None => if forward { 0 } else { matches.len() - 1 },
+        } else {
+            let ti = self.active_tab;
+            let id = self.focus_id();
+            if let Some(p) = self.panes.get(&id) {
+                for m in smart::find_matches(&p.term, &query) {
+                    results.push((ti, id, m.0 .0, m.0 .1, m.1 .0, m.1 .1));
+                }
+            }
+        }
+        self.search_matches = results.len();
+        if results.is_empty() {
+            self.search_pos = None;
+            self.search_index = 0;
+            self.needs_render = true;
+            return;
+        }
+        let cur_tab = self.active_tab;
+        let cur_pane = self.focus_id();
+        let cur_pos = self.search_pos;
+        let cur = results.iter().position(|r| {
+            r.0 == cur_tab
+                && r.1 == cur_pane
+                && (r.2, r.3) == cur_pos.unwrap_or((usize::MAX, usize::MAX))
+        });
+        let n = results.len();
+        let idx = match cur {
+            Some(i) => {
+                if forward { (i + 1) % n } else { (i + n - 1) % n }
+            }
+            None => if forward { 0 } else { n - 1 },
         };
-        let m = matches[idx];
-        let sb = self.panes.get(&id).map(|p| p.term.scrollback.len()).unwrap_or(0);
-        if let Some(p) = self.panes.get_mut(&id) {
-            p.selection = Some(Selection::ordered((m.0, m.1), (m.0, m.2)));
+        let (tab_idx, pane_id, sline, scol, eline, ecol) = results[idx];
+        self.active_tab = tab_idx;
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            tab.focus = pane_id;
+        }
+        self.clear_urgency(pane_id);
+        if let Some(p) = self.panes.get_mut(&pane_id) {
+            p.term.sync_output = false;
+            p.sync_since = None;
+            p.selection = Some(Selection::ordered((sline, scol), (eline, ecol)));
             p.select_block = false;
             p.selecting = false;
-            p.scroll_offset = if m.0 < sb { sb - m.0 } else { 0 };
-            self.search_pos = Some((m.0, m.1));
-            self.needs_render = true;
+        }
+        self.relayout();
+        self.scroll_line_into_view(sline);
+        self.search_pos = Some((sline, scol));
+        self.search_index = idx;
+        self.needs_render = true;
+    }
+
+    fn scroll_line_into_view(&mut self, line: usize) {
+        let id = self.focus_id();
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let sb = p.term.scrollback.len();
+        let rows = p.term.rows().max(1);
+        let total = sb + rows;
+        let line = line.min(total.saturating_sub(1));
+        let view_start = sb.saturating_sub(p.scroll_offset.min(sb));
+        if line < view_start {
+            p.scroll_offset = sb - line;
+        } else if line >= view_start + rows {
+            let target_start = line + 1 - rows;
+            p.scroll_offset = sb.saturating_sub(target_start);
+        }
+        if p.scroll_offset > sb {
+            p.scroll_offset = sb;
         }
     }
 
@@ -1898,7 +2669,16 @@ impl App {
         p.selection = Some(Selection::ordered(pos, pos));
         p.select_block = false;
         p.selecting = false;
+        self.relayout();
         self.needs_render = true;
+    }
+
+    fn exit_copy_mode(&mut self) {
+        if self.copy_mode {
+            self.copy_mode = false;
+            self.relayout();
+            self.needs_render = true;
+        }
     }
 
     fn copy_mode_to(&mut self, line: usize, col: usize) {
@@ -1913,11 +2693,22 @@ impl App {
             None => return,
         };
         self.copy_pos = (line, col);
-        p.scroll_offset = if line < sb { sb - line } else { 0 };
         p.selection = Some(Selection::ordered(self.copy_anchor, (line, col)));
         p.select_block = false;
         p.selecting = false;
+        self.scroll_line_into_view(line);
         self.needs_render = true;
+    }
+
+    /// End of the logical (soft-wrap joined) line containing `line`:
+    /// returns the (line, col) of the last non-blank cell.
+    fn copy_logical_end_pos(&self, line: usize) -> (usize, usize) {
+        let Some(p) = self.focus_pane() else { return (line, 0) };
+        let cols = p.term.cols().saturating_sub(1);
+        match smart::logical_line_bounds(&p.term, line) {
+            Some((_, (end_line, last_col))) => (end_line, last_col.min(cols)),
+            None => (line, cols),
+        }
     }
 
     fn copy_mode_move(&mut self, dl: i32, dc: i32) {
@@ -1944,21 +2735,20 @@ impl App {
         if let Some(p) = self.panes.get_mut(&id) {
             p.selection = Some(sel);
         }
-        self.copy_mode = false;
-        self.needs_render = true;
+        self.exit_copy_mode();
     }
 
     fn handle_copy_key(&mut self, ev: &KeyEvent) {
         match ev.keysym {
-            KEY_Escape => { self.copy_mode = false; self.needs_render = true; }
+            KEY_Escape => self.exit_copy_mode(),
             KEY_Left => self.copy_mode_move(0, -1),
             KEY_Right => self.copy_mode_move(0, 1),
             KEY_Up => self.copy_mode_move(-1, 0),
             KEY_Down => self.copy_mode_move(1, 0),
             KEY_Home => self.copy_mode_to(self.copy_pos.0, 0),
             KEY_End => {
-                let cols = self.focus_pane().map(|p| p.term.cols().saturating_sub(1)).unwrap_or(0);
-                self.copy_mode_to(self.copy_pos.0, cols);
+                let (el, ec) = self.copy_logical_end_pos(self.copy_pos.0);
+                self.copy_mode_to(el, ec);
             }
             KEY_Page_Up => {
                 let rows = self.focus_pane().map(|p| p.term.rows() as i32).unwrap_or(1);
@@ -1979,8 +2769,8 @@ impl App {
                     'j' => self.copy_mode_move(1, 0),
                     '0' => self.copy_mode_to(line, 0),
                     '$' => {
-                        let cols = self.focus_pane().map(|p| p.term.cols().saturating_sub(1)).unwrap_or(0);
-                        self.copy_mode_to(line, cols);
+                        let (el, ec) = self.copy_logical_end_pos(line);
+                        self.copy_mode_to(el, ec);
                     }
                     'g' => self.copy_mode_to(0, col),
                     'G' => {
@@ -1992,7 +2782,7 @@ impl App {
                         self.copy_mode_to(line, col);
                     }
                     'y' => self.copy_mode_yank(),
-                    'q' | 'Q' => { self.copy_mode = false; self.needs_render = true; }
+                    'q' | 'Q' => self.exit_copy_mode(),
                     _ => {}
                 }
             }
@@ -2053,15 +2843,26 @@ impl App {
                 self.needs_render = true;
             }
             _ => {
-                if !ev.ctrl && !ev.alt {
-                    if let Some(ch) = ev.utf8.chars().next() {
-                        if !ch.is_control() {
-                            if let Some(st) = self.palette.as_mut() {
-                                st.query.push(ch);
-                                st.selected = 0;
-                            }
-                            self.needs_render = true;
+                if ev.ctrl && ev.utf8.eq_ignore_ascii_case("v") {
+                    let text = String::from_utf8_lossy(&self.clipboard_data).into_owned();
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        if let Some(st) = self.palette.as_mut() {
+                            st.query.push_str(&clean);
+                            st.selected = 0;
                         }
+                        self.needs_render = true;
+                    }
+                    return;
+                }
+                if !ev.ctrl && !ev.alt {
+                    let clean: String = ev.utf8.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        if let Some(st) = self.palette.as_mut() {
+                            st.query.push_str(&clean);
+                            st.selected = 0;
+                        }
+                        self.needs_render = true;
                     }
                 }
             }
@@ -2069,7 +2870,30 @@ impl App {
     }
 
     fn handle_key_pressed(&mut self, evdev: u32) {
+        // Any new key press stops key-repeat from a previously held key so a
+        // modifier press can't leave the old key repeating with stale mods.
+        self.held = None;
+        let dead_before = self.kb.dead_pending().is_some();
         let ev = self.kb.key_event(evdev, true);
+        if let Some(pc) = self.pending_confirm.take() {
+            let accept = ev.keysym == KEY_Return || ev.keysym == KEY_KP_Enter || ev.utf8.eq_ignore_ascii_case("y");
+            let cancel = ev.keysym == KEY_Escape || ev.utf8.eq_ignore_ascii_case("n");
+            if accept {
+                match pc {
+                    PendingConfirm::CloseWindow => {
+                        self.running = false;
+                    }
+                }
+                self.needs_render = true;
+            } else if cancel {
+                self.relayout();
+                self.needs_render = true;
+            } else {
+                self.pending_confirm = Some(pc);
+            }
+            let _ = self.kb.key_event(evdev, false);
+            return;
+        }
         if self.palette.is_some() {
             self.handle_palette_key(&ev);
             let _ = self.kb.key_event(evdev, false);
@@ -2112,17 +2936,25 @@ impl App {
                 app_cursor: p.term.app_cursor,
                 newline_mode: false,
                 kitty_flags: p.term.kitty_flags,
+                app_keypad: p.term.app_keypad,
             },
             None => return,
         };
         let bytes = input::encode_key(&ev, modes);
         if bytes.is_empty() {
+            if dead_before != self.kb.dead_pending().is_some() {
+                self.relayout();
+            }
+            self.needs_render = true;
             return;
         }
         if let Some(p) = self.focus_pane_mut() {
             p.queue_write(&bytes);
             p.scroll_offset = 0;
             p.selection = None;
+        }
+        if dead_before != self.kb.dead_pending().is_some() {
+            self.relayout();
         }
         self.kbd_sel_level = 0;
         self.cursor_on = true;
@@ -2158,13 +2990,21 @@ impl App {
             }
         }
         if ev.alt && ev.shift && !ev.ctrl {
-            if ks == KEY_Left || ks == KEY_Up {
-                self.resize_split(Axis::LeftRight, -0.05);
-                return true;
+            match ks {
+                KEY_Left => { self.resize_split(Axis::LeftRight, -0.05); return true; }
+                KEY_Right => { self.resize_split(Axis::LeftRight, 0.05); return true; }
+                KEY_Up => { self.resize_split(Axis::TopBottom, -0.05); return true; }
+                KEY_Down => { self.resize_split(Axis::TopBottom, 0.05); return true; }
+                _ => {}
             }
-            if ks == KEY_Right || ks == KEY_Down {
-                self.resize_split(Axis::LeftRight, 0.05);
-                return true;
+        }
+        if ev.ctrl && ev.shift {
+            match ks {
+                KEY_Left | KEY_Right | KEY_Up | KEY_Down => {
+                    self.focus_direction(ks);
+                    return true;
+                }
+                _ => {}
             }
         }
         if let Some(b) = self.bindings.iter().find(|b| binding_matches(b, ev)).copied() {
@@ -2191,7 +3031,13 @@ impl App {
             Cmd::SplitAuto => self.split_auto(),
             Cmd::NextPane => self.cycle_focus(1),
             Cmd::PrevPane => self.cycle_focus(-1),
-            Cmd::PaneZoom => { self.zoomed = !self.zoomed; self.relayout(); }
+            Cmd::PaneZoom => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.zoomed = !tab.zoomed;
+                    self.relayout();
+                    self.needs_render = true;
+                }
+            }
             Cmd::NextTab => self.cycle_tab(1),
             Cmd::PrevTab => self.cycle_tab(-1),
             Cmd::ToggleTheme => {
@@ -2225,14 +3071,128 @@ impl App {
             Cmd::ZoomOut => self.zoom_font(-1.0, false),
             Cmd::ZoomReset => self.zoom_font(0.0, true),
             Cmd::Palette => self.open_palette(),
-            Cmd::Quit => self.running = false,
+            Cmd::Fullscreen => {
+                self.is_fullscreen = !self.is_fullscreen;
+                if self.is_fullscreen {
+                    self.toplevel.set_fullscreen(None);
+                } else {
+                    self.toplevel.unset_fullscreen();
+                }
+                self.needs_render = true;
+            }
+            Cmd::Maximize => {
+                self.is_maximized = !self.is_maximized;
+                if self.is_maximized {
+                    self.toplevel.set_maximized();
+                } else {
+                    self.toplevel.unset_maximized();
+                }
+                self.needs_render = true;
+            }
+            Cmd::Minimize => {
+                self.toplevel.set_minimized();
+            }
+            Cmd::ConfigErrors => {
+                let diags = self.cfg.diagnostics.clone();
+                if diags.is_empty() {
+                    self.set_status("config: no diagnostics".into(), 2500);
+                } else {
+                    for d in &diags {
+                        eprintln!("wisp: config: {}", d);
+                    }
+                    let msg = if diags.len() == 1 {
+                        format!("config: {}", diags[0])
+                    } else {
+                        format!("config: {} (and {} more on stderr)", diags[0], diags.len() - 1)
+                    };
+                    self.set_status(msg, 6000);
+                }
+            }
+            Cmd::ReloadConfig => self.reload_config(),
+            Cmd::Quit => {
+                if self.cfg.confirm_close {
+                    self.pending_confirm = Some(PendingConfirm::CloseWindow);
+                    self.relayout();
+                    self.needs_render = true;
+                } else {
+                    self.running = false;
+                }
+            }
         }
     }
 
+    fn request_quit(&mut self) {
+        if self.cfg.confirm_close {
+            if self.pending_confirm.is_none() {
+                self.pending_confirm = Some(PendingConfirm::CloseWindow);
+                self.relayout();
+                self.needs_render = true;
+            }
+        } else {
+            self.running = false;
+        }
+    }
+
+    fn reload_config(&mut self) {
+        let mut newcfg = Config::load_with(self.cfg.config_override.as_deref(), self.cfg.cwd.as_deref(), self.cfg.command.as_deref());
+        newcfg.config_override = self.cfg.config_override.clone();
+        let diags = newcfg.diagnostics.clone();
+        let dark = self.renderer.theme.dark;
+        match Renderer::new_with_config(&newcfg, dark) {
+            Some(mut r) => {
+                if let Some(s) = self.force_scale {
+                    r.set_px(newcfg.font_px, s);
+                } else {
+                    r.set_px(newcfg.font_px, self.scale);
+                }
+                self.renderer = r;
+            }
+            None => {
+                eprintln!("wisp: reload-config: no usable font found; keeping current renderer");
+            }
+        }
+        self.bindings = build_bindings(&newcfg.key_bindings);
+        if let Some(rate) = newcfg.key_repeat_rate {
+            self.kb.rate = rate;
+        }
+        if let Some(delay) = newcfg.key_repeat_delay {
+            self.kb.delay = delay;
+        }
+        self.cfg = newcfg;
+        self.update_chrome();
+        self.rebuild_buffer();
+        self.relayout();
+        let msg = if diags.is_empty() {
+            "config reloaded".to_string()
+        } else {
+            format!("config reloaded with {} diagnostic(s)", diags.len())
+        };
+        self.set_status(msg, 3000);
+        self.needs_render = true;
+    }
+
     fn handle_key_released(&mut self, evdev: u32) {
-        let _ = self.kb.key_event(evdev, false);
         if self.held.as_ref().map(|h| h.evdev == evdev).unwrap_or(false) {
             self.held = None;
+        }
+        let ev = self.kb.key_event(evdev, false);
+        let modes = match self.focus_pane() {
+            Some(p) => KeyModes {
+                app_cursor: p.term.app_cursor,
+                newline_mode: false,
+                kitty_flags: p.term.kitty_flags,
+                app_keypad: p.term.app_keypad,
+            },
+            None => return,
+        };
+        if modes.kitty_flags & 2 != 0 {
+            let bytes = input::encode_key(&ev, modes);
+            if !bytes.is_empty() {
+                if let Some(p) = self.focus_pane_mut() {
+                    p.queue_write(&bytes);
+                }
+                self.needs_render = true;
+            }
         }
     }
 
@@ -2245,7 +3205,7 @@ impl App {
         }
         let cols = p.term.cols();
         let rows = p.term.rows();
-        let inner = content_rect(rect, self.pad_px());
+        let inner = self.inner_rect(rect);
         let col = (((px - inner.x as f64).max(0.0) as usize) / cw).min(cols.saturating_sub(1));
         let row = (((py - inner.y as f64).max(0.0) as usize) / ch).min(rows.saturating_sub(1));
         let sb = p.term.scrollback.len() as isize;
@@ -2300,7 +3260,7 @@ impl App {
             None
         } else if let Some(p) = self.panes.get(&id) {
             match level {
-                1 => smart::token_at(&p.term, line, col).map(|t| ((line, t.start_col), (line, t.end_col))),
+                1 => smart::token_at(&p.term, line, col).map(|t| ((t.start_line, t.start_col), (t.end_line, t.end_col))),
                 2 => smart::word_range(&p.term, line, col),
                 3 => smart::logical_line_bounds(&p.term, line),
                 _ => smart::paragraph_bounds(&p.term, line),
@@ -2325,7 +3285,7 @@ impl App {
         let (cx, cy) = p.term.cursor();
         let row = cy + p.scroll_offset;
         let Some(rect) = self.pane_rects.get(&id).copied() else { return };
-        let inner = content_rect(rect, self.pad_px());
+        let inner = self.inner_rect(rect);
         let cw = self.renderer.cell_w() as f64;
         let chh = self.renderer.cell_h() as f64;
         let px = inner.x as f64 + (cx as f64 + 0.5) * cw;
@@ -2389,7 +3349,7 @@ impl App {
         let pad_x = self.px(8).max(4);
         let pad_y = self.px(4).max(2);
         let labels: Vec<String> = m.items.iter().enumerate().map(|(i, a)| format!("{}. {}", i + 1, m.label(*a))).collect();
-        let max_chars = labels.iter().map(|s| s.chars().count() as i32).max().unwrap_or(8);
+        let max_chars = labels.iter().map(|s| display_width(s) as i32).max().unwrap_or(8);
         let w = (max_chars * cw + pad_x * 2).max(self.px(90));
         let row_h = ch + pad_y * 2;
         let h = row_h * m.items.len() as i32 + pad_y * 2;
@@ -2447,12 +3407,21 @@ impl App {
             }
             MenuAction::Open => {
                 let mut target = smart::open_target(token, kind);
+                let cwd = self.pane_cwd(pane);
                 if matches!(kind, TokenKind::Path | TokenKind::FilePos) {
-                    target = expand_tilde(&target);
+                    let expanded = expand_tilde(&target);
+                    let p = std::path::Path::new(&expanded);
+                    target = if p.is_absolute() {
+                        expanded
+                    } else if let Some(dir) = &cwd {
+                        std::path::Path::new(dir).join(p).to_string_lossy().into_owned()
+                    } else {
+                        expanded
+                    };
                 }
-                self.open_url(&target);
+                self.open_url(&target, cwd.as_deref());
             }
-            MenuAction::Edit => self.open_in_editor(token),
+            MenuAction::Edit => self.open_in_editor(token, pane),
             MenuAction::Insert => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.queue_write(token.as_bytes());
@@ -2468,28 +3437,114 @@ impl App {
         self.needs_render = true;
     }
 
-    fn open_in_editor(&mut self, token: &str) {
+    fn open_in_editor(&mut self, token: &str, pane: u64) {
         let editor = std::env::var("VISUAL").ok().filter(|s| !s.is_empty())
             .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()));
-        let Some(editor) = editor else { return };
-        let mut parts = editor.split_whitespace();
-        let Some(prog) = parts.next() else { return };
-        let mut cmd = Command::new(prog);
-        for a in parts {
-            cmd.arg(a);
+        let Some(editor) = editor else {
+            self.set_status("no editor configured (set $VISUAL or $EDITOR)".into(), 3500);
+            return;
+        };
+        let mut args = split_command_args(&editor);
+        if args.is_empty() {
+            self.set_status("$VISUAL/$EDITOR is empty".into(), 3500);
+            return;
         }
         let (path, line) = match smart::parse_file_pos(token) {
             Some((p, l, _)) => (p, Some(l)),
             None => (token.to_string(), None),
         };
-        if let Some(l) = line {
-            cmd.arg(format!("+{}", l));
+        let expanded = expand_tilde(&path);
+        let cwd = self.pane_cwd(pane);
+        let resolved = {
+            let p = std::path::Path::new(&expanded);
+            if p.is_absolute() {
+                expanded.clone()
+            } else if let Some(dir) = &cwd {
+                std::path::Path::new(dir).join(p).to_string_lossy().into_owned()
+            } else {
+                expanded.clone()
+            }
+        };
+        let prog = args.remove(0);
+        let base = std::path::Path::new(&prog)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&prog)
+            .to_string();
+        let terminal_editor = matches!(
+            base.as_str(),
+            "vim" | "vi" | "nvim" | "nano" | "pico" | "micro" | "helix" | "hx" | "ed" | "neovim"
+        ) || (base == "emacs" && args.iter().any(|a| a == "-nw" || a == "--no-window-system"));
+        if terminal_editor {
+            // Launch inside a new pane, preserving the pane's OSC 7 working directory.
+            let mut parts = vec![shell_quote(&prog)];
+            for a in &args {
+                parts.push(shell_quote(a));
+            }
+            let target = if let Some(l) = line {
+                if base == "helix" || base == "hx" {
+                    format!("{}:{}", resolved, l)
+                } else if base == "ed" {
+                    resolved.clone()
+                } else {
+                    parts.push(shell_quote(&format!("+{}", l)));
+                    resolved.clone()
+                }
+            } else {
+                resolved.clone()
+            };
+            parts.push(shell_quote(&target));
+            let command = parts.join(" ");
+            let fid = self.focus_id();
+            let Some(new_id) = self.spawn_pane_with(cwd.as_deref(), Some(&command)) else {
+                self.set_status("failed to spawn editor pane".into(), 3500);
+                return;
+            };
+            let axis = if self.auto_split_horizontal { Axis::LeftRight } else { Axis::TopBottom };
+            self.auto_split_horizontal = !self.auto_split_horizontal;
+            self.split_existing_with(fid, new_id, axis);
+            return;
         }
-        cmd.arg(expand_tilde(&path))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = cmd.spawn();
+        // GUI editor: inherit stdio for diagnostics rather than forcing /dev/null.
+        let mut cmd = Command::new(&prog);
+        cmd.args(&args);
+        if let Some((p, l, col)) = smart::parse_file_pos(token) {
+            let expanded = expand_tilde(&p);
+            let abs = {
+                let pth = std::path::Path::new(&expanded);
+                if pth.is_absolute() {
+                    pth.to_path_buf()
+                } else if let Some(dir) = &cwd {
+                    std::path::Path::new(dir).join(pth)
+                } else {
+                    pth.to_path_buf()
+                }
+            };
+            let abs_s = abs.to_string_lossy().into_owned();
+            let ln = base == "emacs" || base == "gedit" || base == "kate" || base == "gnome-text-editor" || base == "xed";
+            if matches!(base.as_str(), "code" | "codium" | "cursor" | "subl" | "zed") {
+                cmd.arg("--goto");
+                let _ = col;
+                cmd.arg(format!("{}:{}", abs_s, l));
+            } else if ln {
+                cmd.arg(format!("+{}", l));
+                cmd.arg(&abs_s);
+            } else {
+                cmd.arg(&abs_s);
+            }
+        } else {
+            cmd.arg(&resolved);
+        }
+        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        if let Some(dir) = &cwd {
+            if std::path::Path::new(dir).is_dir() {
+                cmd.current_dir(dir);
+            }
+        }
+        if let Err(e) = cmd.spawn() {
+            let msg = format!("cannot launch editor {}: {}", prog, e);
+            self.set_status(msg, 3500);
+        }
     }
 
     fn copy_selection(&mut self) {
@@ -2510,17 +3565,22 @@ impl App {
         mimes.iter().find(|m| m.starts_with("text/plain")).cloned().or_else(|| mimes.first().cloned())
     }
 
+    fn deliver_paste(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(p) = self.focus_pane_mut() {
+            p.write_paste(&text);
+        }
+        self.needs_render = true;
+    }
+
     fn paste_clipboard(&mut self) {
         // If we own the selection, serve it from memory: a Wayland round-trip would
         // deadlock because our own event loop would need to answer the send request.
         if self.source.is_some() {
             let text = String::from_utf8_lossy(&self.clipboard_data).replace('\0', "");
-            if !text.is_empty() {
-                if let Some(p) = self.focus_pane_mut() {
-                    p.write_paste(&text);
-                }
-                self.needs_render = true;
-            }
+            self.deliver_paste(text);
             return;
         }
         let Some(offer) = self.clipboard_offer.clone() else { return };
@@ -2534,34 +3594,30 @@ impl App {
         offer.receive(mime, wfile.as_fd());
         drop(wfile);
         let _ = self.conn.flush();
-        let mut buf = Vec::new();
-        let _ = rfile.take(1024 * 1024 + 1).read_to_end(&mut buf);
-        if buf.len() > 1024 * 1024 {
-            buf.truncate(1024 * 1024);
-        }
-        let text = String::from_utf8_lossy(&buf).replace('\0', "");
-        if !text.is_empty() {
-            if let Some(p) = self.focus_pane_mut() {
-                p.write_paste(&text);
+        let buf = match read_offer_timeout(&rfile, 500) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("clipboard paste: {}", e);
+                self.set_status(msg, 3000);
+                return;
             }
-            self.needs_render = true;
-        }
+        };
+        let text = String::from_utf8_lossy(&buf).replace('\0', "");
+        self.deliver_paste(text);
     }
 
     fn after_pane_feed(&mut self, id: u64) {
-        let mut clip_set = None;
-        let mut clip_query = false;
+        let now = now_ms(self.start);
         let mut title_changed = false;
         let mut cwd_change: Option<String> = None;
+        let mut bell = false;
+        let mut evicted = 0usize;
         if let Some(p) = self.panes.get_mut(&id) {
             p.drain_replies();
-            clip_set = p.term.clipboard_set.take();
-            if p.term.clipboard_query {
-                p.term.clipboard_query = false;
-                clip_query = true;
-            }
+            // Track title changes including transitions to an empty title so
+            // clearing a title falls back to cwd basename.
             let t = p.term.title.clone();
-            if !t.is_empty() && t != p.title {
+            if t != p.title {
                 p.title = t;
                 title_changed = true;
             }
@@ -2569,21 +3625,61 @@ impl App {
                 p.cwd = Some(c.clone());
                 cwd_change = Some(c);
             }
-        }
-        if let Some(data) = clip_set {
-            self.set_clipboard(data);
-        }
-        if clip_query {
-            let b64 = crate::term::base64_encode(&self.clipboard_data);
-            let reply = format!("\x1b]52;c;{}\x07", b64);
-            if let Some(p) = self.panes.get_mut(&id) {
-                p.queue_write(reply.as_bytes());
+            if p.term.bell {
+                p.term.bell = false;
+                bell = true;
+            }
+            evicted = p.evicted_since;
+            p.evicted_since = 0;
+            if p.term.sync_output {
+                if p.sync_since.is_none() {
+                    p.sync_since = Some(now);
+                }
+            } else {
+                p.sync_since = None;
             }
         }
         if let Some(c) = cwd_change {
             if let Some(ti) = self.tabs.iter().position(|t| node_contains(&t.root, id)) {
                 self.tabs[ti].cwd = Some(c);
             }
+            title_changed = true;
+        }
+        if bell && self.cfg.bell {
+            let is_focused = self.focused && id == self.focus_id();
+            if is_focused {
+                self.bell_flash_at = now + 130;
+            } else if let Some(p) = self.panes.get_mut(&id) {
+                p.urgency = true;
+                title_changed = true;
+            }
+            self.needs_render = true;
+        }
+        if evicted > 0 {
+            if let Some(pos) = self.search_pos {
+                if pos.0 < evicted {
+                    self.search_pos = None;
+                } else {
+                    self.search_pos = Some((pos.0 - evicted, pos.1));
+                }
+            }
+            if self.copy_pos.0 < evicted {
+                self.copy_pos = (0, 0);
+            } else {
+                self.copy_pos.0 -= evicted;
+            }
+            if self.copy_anchor.0 < evicted {
+                self.copy_anchor = (0, 0);
+            } else {
+                self.copy_anchor.0 -= evicted;
+            }
+            if self.action_menu.is_some() {
+                self.action_menu = None;
+            }
+            if self.url_mode {
+                self.exit_url_mode();
+            }
+            self.needs_render = true;
         }
         if title_changed || self.panes.contains_key(&id) {
             self.needs_render = true;
@@ -2622,20 +3718,60 @@ impl App {
         }
         self.after_pane_feed(id);
         if dead {
-            self.close_pane(id);
+            // Defer pane removal until after the final frame is drawn/committed so
+            // short-lived children (-e) don't lose their trailing output.
+            if !self.pending_close.contains(&id) {
+                self.pending_close.push(id);
+            }
         }
+    }
+
+    fn cursor_blinks(&self) -> bool {
+        self.cfg.cursor_blink
+            && self.focus_pane().map(|p| p.term.cursor_blink()).unwrap_or(true)
     }
 
     fn tick(&mut self) {
         let now = now_ms(self.start);
-        if self.focused && now >= self.blink_at {
-            let blink = self.focus_pane().map(|p| p.term.cursor_blink()).unwrap_or(true);
-            if blink {
-                self.cursor_on = !self.cursor_on;
-            } else {
-                self.cursor_on = true;
-            }
+        let blinks = self.cursor_blinks();
+        if self.focused && blinks && now >= self.blink_at {
+            self.cursor_on = !self.cursor_on;
             self.blink_at = now + 530;
+            self.needs_render = true;
+        } else if !blinks && !self.cursor_on {
+            self.cursor_on = true;
+            self.needs_render = true;
+        }
+        // DEC 2026 sync timeout per pane: never freeze a pane forever.
+        let mut ended_sync = false;
+        for p in self.panes.values_mut() {
+            if p.term.sync_output {
+                match p.sync_since {
+                    None => p.sync_since = Some(now),
+                    Some(t) if now.saturating_sub(t) >= 1500 => {
+                        p.term.sync_output = false;
+                        p.sync_since = None;
+                        p.dirty = true;
+                        ended_sync = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                p.sync_since = None;
+            }
+        }
+        if ended_sync {
+            self.needs_render = true;
+        }
+        if let Some((_, until)) = &self.status_msg {
+            if now >= *until {
+                self.status_msg = None;
+                self.relayout();
+                self.needs_render = true;
+            }
+        }
+        if self.bell_flash_at != 0 && now >= self.bell_flash_at {
+            self.bell_flash_at = 0;
             self.needs_render = true;
         }
         if let Some(mut h) = self.held.take() {
@@ -2645,8 +3781,9 @@ impl App {
                         app_cursor: p.term.app_cursor,
                         newline_mode: false,
                         kitty_flags: p.term.kitty_flags,
+                        app_keypad: p.term.app_keypad,
                     },
-                    None => KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0 },
+                    None => KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0, app_keypad: false },
                 };
                 let bytes = input::encode_key(&h.ev, modes);
                 let interval = (1000 / self.kb.rate.max(1) as u64).max(10);
@@ -2697,12 +3834,43 @@ impl App {
                 }
             }
         }
+        // Idle-only memory trimming: never walk /proc/self/maps or call
+        // malloc_trim/madvise on every event-loop iteration while active.
+        if self.idle_trim_at != 0
+            && now >= self.idle_trim_at
+            && !self.needs_render
+            && !self.panes.values().any(|p| p.dirty)
+        {
+            self.idle_trim_at = 0;
+            unsafe {
+                libc::malloc_trim(0);
+            }
+            self.renderer.drop_font_pages();
+            drop_library_pages();
+        }
     }
 
     fn next_deadline(&self) -> Option<u64> {
         let mut d: Option<u64> = None;
-        if self.focused {
+        if self.focused && self.cursor_blinks() {
             d = Some(self.blink_at);
+        }
+        for p in self.panes.values() {
+            if p.term.sync_output {
+                if let Some(t) = p.sync_since {
+                    let due = t + 1500;
+                    d = Some(d.map(|x| x.min(due)).unwrap_or(due));
+                }
+            }
+        }
+        if let Some((_, until)) = &self.status_msg {
+            d = Some(d.map(|x| x.min(*until)).unwrap_or(*until));
+        }
+        if self.bell_flash_at != 0 {
+            d = Some(d.map(|x| x.min(self.bell_flash_at)).unwrap_or(self.bell_flash_at));
+        }
+        if self.idle_trim_at != 0 {
+            d = Some(d.map(|x| x.min(self.idle_trim_at)).unwrap_or(self.idle_trim_at));
         }
         if let Some(h) = &self.held {
             d = Some(d.map(|x| x.min(h.next)).unwrap_or(h.next));
@@ -2827,21 +3995,7 @@ impl App {
         if value == 0.0 {
             return;
         }
-        let (px, py) = self.pointer_pos;
-        let id = self.pane_at(px, py).unwrap_or_else(|| self.focus_id());
-        let Some(p) = self.panes.get(&id) else { return };
-        let tracking = p.term.mouse_tracking();
-        let alt = p.term.alt_active;
-        let app_cursor = p.term.app_cursor;
-        let kitty_flags = p.term.kitty_flags;
-        let shift = self.kb.mod_active("Shift");
-        if tracking && !shift {
-            let code = (if value > 0.0 { 65 } else { 64 }) | self.mouse_modifiers();
-            self.mouse_report(id, code, false);
-            self.last_mouse_cell = None;
-            return;
-        }
-        // Accumulate fractional trackpad axis deltas; 10.0 units == one notch == 3 lines.
+        // Accumulate fractional trackpad axis deltas; 10.0 units == one notch.
         const UNIT: f64 = 10.0;
         self.scroll_accum += value;
         let mut dir = 0i32;
@@ -2853,10 +4007,26 @@ impl App {
         if dir == 0 {
             return;
         }
+        let (px, py) = self.pointer_pos;
+        let id = self.pane_at(px, py).unwrap_or_else(|| self.focus_id());
+        let Some(p) = self.panes.get(&id) else { return };
+        let tracking = p.term.mouse_tracking();
+        let alt = p.term.alt_active;
+        let app_cursor = p.term.app_cursor;
+        let kitty_flags = p.term.kitty_flags;
+        let shift = self.kb.mod_active("Shift");
+        if tracking && !shift {
+            let code = (if dir > 0 { 65 } else { 64 }) | self.mouse_modifiers();
+            for _ in 0..dir.abs() {
+                self.mouse_report(id, code, false);
+            }
+            self.last_mouse_cell = None;
+            return;
+        }
         if alt {
             let keysym = if dir > 0 { KEY_Down } else { KEY_Up };
-            let ev = KeyEvent { keysym, utf8: String::new(), ctrl: false, alt: false, shift: false };
-            let bytes = input::encode_key(&ev, KeyModes { app_cursor, newline_mode: false, kitty_flags });
+            let ev = KeyEvent { keysym, utf8: String::new(), ctrl: false, alt: false, shift: false, release: false };
+            let bytes = input::encode_key(&ev, KeyModes { app_cursor, newline_mode: false, kitty_flags, app_keypad: false });
             if let Some(p) = self.panes.get_mut(&id) {
                 for _ in 0..dir.abs() {
                     p.queue_write(&bytes);
@@ -2871,14 +4041,27 @@ impl App {
         if value == 0.0 {
             return;
         }
+        const UNIT: f64 = 10.0;
+        self.hwheel_accum += value;
+        let mut dir = 0i32;
+        while self.hwheel_accum.abs() >= UNIT {
+            let s = if self.hwheel_accum > 0.0 { 1 } else { -1 };
+            self.hwheel_accum -= s as f64 * UNIT;
+            dir += s;
+        }
+        if dir == 0 {
+            return;
+        }
         let (px, py) = self.pointer_pos;
         let id = self.pane_at(px, py).unwrap_or_else(|| self.focus_id());
         let Some(p) = self.panes.get(&id) else { return };
         if !p.term.mouse_tracking() || self.kb.mod_active("Shift") {
             return;
         }
-        let code = (if value > 0.0 { 67 } else { 66 }) | self.mouse_modifiers();
-        self.mouse_report(id, code, false);
+        let code = (if dir > 0 { 67 } else { 66 }) | self.mouse_modifiers();
+        for _ in 0..dir.abs() {
+            self.mouse_report(id, code, false);
+        }
         self.last_mouse_cell = None;
     }
 
@@ -2923,12 +4106,7 @@ impl App {
     fn paste_primary(&mut self) {
         if self.primary_source.is_some() {
             let text = String::from_utf8_lossy(&self.primary_data).replace('\0', "");
-            if !text.is_empty() {
-                if let Some(p) = self.focus_pane_mut() {
-                    p.write_paste(&text);
-                }
-                self.needs_render = true;
-            }
+            self.deliver_paste(text);
             return;
         }
         let Some(offer) = self.primary_offer.clone() else { return };
@@ -2942,18 +4120,16 @@ impl App {
         offer.receive(mime, wfile.as_fd());
         drop(wfile);
         let _ = self.conn.flush();
-        let mut buf = Vec::new();
-        let _ = rfile.take(1024 * 1024 + 1).read_to_end(&mut buf);
-        if buf.len() > 1024 * 1024 {
-            buf.truncate(1024 * 1024);
-        }
-        let text = String::from_utf8_lossy(&buf).replace('\0', "");
-        if !text.is_empty() {
-            if let Some(p) = self.focus_pane_mut() {
-                p.write_paste(&text);
+        let buf = match read_offer_timeout(&rfile, 500) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("primary paste: {}", e);
+                self.set_status(msg, 3000);
+                return;
             }
-            self.needs_render = true;
-        }
+        };
+        let text = String::from_utf8_lossy(&buf).replace('\0', "");
+        self.deliver_paste(text);
     }
 
     // ---- cursor shape / CSD edges ----
@@ -3002,13 +4178,18 @@ impl App {
             }
         } else if px < 0.0 || py < 0.0 {
             Shape::Default
-        } else if let Some(e) = self.edge_hit(px, py) {
-            edge_shape(e)
         } else if self.tab_bar_h > 0 && (py as i32) < self.tab_bar_h {
             let (hits, plus) = self.tab_layout();
             let mut sh = Shape::Default;
+            if let Some(btns) = self.window_buttons() {
+                for b in btns {
+                    if b.contains(px, py) {
+                        sh = Shape::Pointer;
+                    }
+                }
+            }
             for h in hits {
-                if h.close.contains(px, py) {
+                if h.close.contains(px, py) || h.tab.contains(px, py) {
                     sh = Shape::Pointer;
                 }
             }
@@ -3016,6 +4197,8 @@ impl App {
                 sh = Shape::Pointer;
             }
             sh
+        } else if let Some(e) = self.edge_hit(px, py) {
+            edge_shape(e)
         } else if let Some(id) = self.pane_at(px, py) {
             let tracking = self.panes.get(&id).map(|p| p.term.mouse_tracking()).unwrap_or(false);
             if ctrl_shift {
@@ -3029,8 +4212,8 @@ impl App {
             Shape::Default
         };
         if self.current_cursor_shape != Some(shape) {
-            if let Some(dev) = &self.cursor_dev {
-                dev.set_shape(self.pointer_enter_serial, shape);
+            if let (Some(dev), Some(serial)) = (&self.cursor_dev, self.pointer_focus_serial) {
+                dev.set_shape(serial, shape);
                 self.current_cursor_shape = Some(shape);
             }
         }
@@ -3041,21 +4224,23 @@ impl App {
         self.sync_clipboard_owner();
         self.sync_primary_owner();
         let (px, py) = self.pointer_pos;
+        if pressed && self.pending_confirm.is_some() {
+            self.pending_confirm = None;
+            self.relayout();
+            self.needs_render = true;
+            return;
+        }
         if pressed && self.palette.is_some() {
             self.palette = None;
             self.needs_render = true;
             return;
         }
         if pressed && self.search_mode {
-            self.search_mode = false;
-            self.search_query.clear();
-            self.search_pos = None;
-            self.needs_render = true;
+            self.exit_search();
             return;
         }
         if pressed && self.copy_mode {
-            self.copy_mode = false;
-            self.needs_render = true;
+            self.exit_copy_mode();
             return;
         }
         if pressed && self.url_mode {
@@ -3116,6 +4301,27 @@ impl App {
         }
         if pressed {
             if self.tab_bar_h > 0 && (py as i32) < self.tab_bar_h {
+                // CSD window controls (minimize / maximize / close).
+                if let Some(btns) = self.window_buttons() {
+                    if btns[0].contains(px, py) {
+                        if button == 272 {
+                            self.run_command(Cmd::Minimize);
+                        }
+                        return;
+                    }
+                    if btns[1].contains(px, py) {
+                        if button == 272 {
+                            self.run_command(Cmd::Maximize);
+                        }
+                        return;
+                    }
+                    if btns[2].contains(px, py) {
+                        if button == 272 {
+                            self.request_quit();
+                        }
+                        return;
+                    }
+                }
                 let (hits, plus) = self.tab_layout();
                 for h in hits {
                     if h.close.contains(px, py) || (button == 274 && h.tab.contains(px, py)) {
@@ -3124,11 +4330,20 @@ impl App {
                     }
                     if h.tab.contains(px, py) {
                         if button == 272 {
+                            let alt = self.kb.mod_active("Alt") || self.kb.mod_active("Mod1");
+                            if alt {
+                                if let Some(seat) = self.seat.clone() {
+                                    self.toplevel._move(&seat, serial);
+                                }
+                                return;
+                            }
                             if self.active_tab != h.idx {
-                                self.active_tab = h.idx;
+                                self.select_tab(h.idx);
                                 self.cursor_on = true;
                                 self.blink_at = now_ms(self.start) + 530;
-                                self.relayout();
+                            } else {
+                                let fid = self.focus_id();
+                                self.clear_urgency(fid);
                             }
                             self.tab_drag = Some(TabDrag { src: h.idx, start_x: px, active: false });
                         }
@@ -3161,6 +4376,11 @@ impl App {
                     self.needs_render = true;
                 }
             }
+            self.clear_urgency(id);
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.term.sync_output = false;
+                p.sync_since = None;
+            }
             let shift = self.kb.mod_active("Shift");
             let alt = self.kb.mod_active("Alt") || self.kb.mod_active("Mod1");
             let ctrl = self.kb.mod_active("Control") || self.kb.mod_active("Ctrl");
@@ -3171,10 +4391,19 @@ impl App {
                     if let Some(t) = tok {
                         if matches!(t.kind, TokenKind::Url | TokenKind::Path | TokenKind::FilePos | TokenKind::Email) {
                             let mut target = smart::open_target(&t.text, t.kind);
+                            let cwd = self.pane_cwd(id);
                             if matches!(t.kind, TokenKind::Path | TokenKind::FilePos) {
-                                target = expand_tilde(&target);
+                                let expanded = expand_tilde(&target);
+                                let p = std::path::Path::new(&expanded);
+                                target = if p.is_absolute() {
+                                    expanded
+                                } else if let Some(dir) = &cwd {
+                                    std::path::Path::new(dir).join(p).to_string_lossy().into_owned()
+                                } else {
+                                    expanded
+                                };
                             }
-                            self.open_url(&target);
+                            self.open_url(&target, cwd.as_deref());
                             return;
                         }
                     }
@@ -3222,7 +4451,7 @@ impl App {
                 match count {
                     2 => {
                         let range = smart::token_at(&p.term, line, col)
-                            .map(|t| ((line, t.start_col), (line, t.end_col)))
+                            .map(|t| ((t.start_line, t.start_col), (t.end_line, t.end_col)))
                             .or_else(|| if alt { smart::word_range(&p.term, line, col) } else { None });
                         if let Some((a, b)) = range {
                             p.selection = Some(Selection::ordered(a, b));
@@ -3389,6 +4618,31 @@ fn parse_key_token(tok: &str) -> Option<u32> {
         "up" => Some(KEY_Up),
         "down" => Some(KEY_Down),
         "backspace" => Some(KEY_BackSpace),
+        "insert" | "ins" => Some(KEY_Insert),
+        "delete" | "del" => Some(KEY_Delete),
+        "print" => Some(KEY_Print),
+        "pause" => Some(KEY_Pause),
+        "menu" => Some(KEY_Menu),
+        "f1" => Some(KEY_F1), "f2" => Some(KEY_F2), "f3" => Some(KEY_F3),
+        "f4" => Some(KEY_F4), "f5" => Some(KEY_F5), "f6" => Some(KEY_F6),
+        "f7" => Some(KEY_F7), "f8" => Some(KEY_F8), "f9" => Some(KEY_F9),
+        "f10" => Some(KEY_F10), "f11" => Some(KEY_F11), "f12" => Some(KEY_F12),
+        "kp_0" | "kp_insert" => Some(KEY_KP_0),
+        "kp_1" | "kp_end" => Some(KEY_KP_1),
+        "kp_2" | "kp_down" => Some(KEY_KP_2),
+        "kp_3" | "kp_page_down" => Some(KEY_KP_3),
+        "kp_4" | "kp_left" => Some(KEY_KP_4),
+        "kp_5" => Some(KEY_KP_5),
+        "kp_6" | "kp_right" => Some(KEY_KP_6),
+        "kp_7" | "kp_home" => Some(KEY_KP_7),
+        "kp_8" | "kp_up" => Some(KEY_KP_8),
+        "kp_9" | "kp_page_up" => Some(KEY_KP_9),
+        "kp_enter" => Some(KEY_KP_Enter),
+        "kp_add" | "kp_plus" => Some(KEY_KP_Add),
+        "kp_subtract" | "kp_minus" => Some(KEY_KP_Subtract),
+        "kp_multiply" => Some(KEY_KP_Multiply),
+        "kp_divide" => Some(KEY_KP_Divide),
+        "kp_decimal" | "kp_delete" => Some(KEY_KP_Decimal),
         "minus" | "-" => Some('-' as u32),
         "plus" | "equal" | "=" => Some('=' as u32),
         "comma" | "," => Some(',' as u32),
@@ -3543,10 +4797,31 @@ fn drop_library_pages() {
     }
 }
 
-pub fn run(cli_config: Option<&str>, cli_cwd: Option<&str>, cli_command: Option<&str>) -> io::Result<()> {
+pub fn run_with(
+    cli_config: Option<&str>,
+    cli_cwd: Option<&str>,
+    cli_command: Option<&str>,
+    geometry: Option<(i32, i32)>,
+    fullscreen: bool,
+    title: Option<&str>,
+    app_id: Option<&str>,
+) -> io::Result<()> {
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|s| !s.is_empty());
     std::env::remove_var("XDG_ACTIVATION_TOKEN");
-    let cfg = Config::load_with(cli_config, cli_cwd, cli_command);
+    let mut cfg = Config::load_with(cli_config, cli_cwd, cli_command);
+    if let Some((w, h)) = geometry {
+        cfg.init_w = w.clamp(200, 16384);
+        cfg.init_h = h.clamp(100, 16384);
+    }
+    if fullscreen {
+        cfg.fullscreen = true;
+    }
+    if let Some(t) = title {
+        cfg.title = Some(t.to_string());
+    }
+    if let Some(a) = app_id {
+        cfg.app_id = Some(a.to_string());
+    }
     run_window(cfg, None, activation_token)
 }
 
@@ -3570,9 +4845,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
             Err(_) => true,
         },
     };
-    let mut renderer = Renderer::new(cfg.font_px, cfg.alpha, start_dark, cfg.font.as_deref())
+    let mut renderer = Renderer::new_with_config(&cfg, start_dark)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no usable monospace font found"))?;
-    renderer.set_scheme(cfg.scheme);
     let init_scale = cfg.force_scale.unwrap_or(1.0);
     if (init_scale - 1.0).abs() > 0.001 {
         renderer.set_px(cfg.font_px, init_scale);
@@ -3618,16 +4892,24 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         (Some(m), Some(s)) => Some(m.get_device(s, &qh, ())),
         _ => None,
     };
-    let _output: Option<wl_output::WlOutput> = globals_list
-        .iter()
-        .find(|g| g.interface == "wl_output")
-        .and_then(|_| globals.bind::<wl_output::WlOutput, _, _>(&qh, 1..=4, ()).ok());
+    let mut outputs: Vec<wl_output::WlOutput> = Vec::new();
+    let mut output_names: HashMap<u32, ObjectId> = HashMap::new();
+    for g in globals_list.iter().filter(|g| g.interface == "wl_output") {
+        let o = globals.registry().bind::<wl_output::WlOutput, _, _>(g.name, g.version.min(4), &qh, ());
+        output_names.insert(g.name, o.id());
+        outputs.push(o);
+    }
+    let _output = outputs.first().cloned();
 
     let surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg_surface.get_toplevel(&qh, ());
-    toplevel.set_title("wisp".into());
-    toplevel.set_app_id("wisp".into());
+    toplevel.set_title(cfg.title.clone().unwrap_or_else(|| "wisp".into()));
+    toplevel.set_app_id(cfg.app_id.clone().unwrap_or_else(|| "wisp".into()));
+    toplevel.set_min_size(200, 100);
+    if cfg.fullscreen {
+        toplevel.set_fullscreen(None);
+    }
     let decoration = deco_mgr.as_ref().map(|m| {
         let d = m.get_toplevel_decoration(&toplevel, &qh, ());
         d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -3635,12 +4917,28 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
     });
     let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
     let frac_scale_obj = frac_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
-    let use_viewport_scale = frac_scale_obj.is_some();
+    let use_viewport_scale = frac_scale_obj.is_some() && viewport.is_some();
     let viewport = if use_viewport_scale { viewport } else { None };
     if let Some(vp) = &viewport {
         vp.set_destination(cfg.init_w, cfg.init_h);
     }
     surface.commit();
+
+    // Fractional scale requires wp_viewport; without it fall back to an integer
+    // scale so the buffer scale never contradicts the surface size.
+    let init_scale = if use_viewport_scale {
+        init_scale
+    } else {
+        let rounded = init_scale.round().clamp(1.0, 4.0);
+        if (rounded - init_scale).abs() > 0.001 {
+            eprintln!(
+                "wisp: scale {} requires wp_viewporter (unavailable); using integer scale {}",
+                init_scale, rounded
+            );
+        }
+        rounded
+    };
+    renderer.set_px(cfg.font_px, init_scale);
 
     let (cw, ch) = (renderer.cell_w(), renderer.cell_h());
     let base_tab_h = (ch as i32 + (8.0 * init_scale).round() as i32).max((20.0 * init_scale).round() as i32);
@@ -3659,7 +4957,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         let first = Pane::new(cols, rows, cw as u16, ch as u16, &cfg, initial_cwd.as_deref(), cfg.command.as_deref())?;
         panes = HashMap::new();
         panes.insert(1u64, first);
-        tabs = vec![Tab { root: Node::Leaf(1), focus: 1, cwd: None }];
+        tabs = vec![Tab { root: Node::Leaf(1), focus: 1, cwd: initial_cwd, zoomed: false }];
         next_pane_id = 2u64;
     }
 
@@ -3719,11 +5017,14 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         use_viewport_scale,
         viewport,
         _output,
+        outputs,
+        output_names,
         output_scale: 1,
+        output_scales: HashMap::new(),
         entered_outputs: Vec::new(),
         cursor_mgr,
         cursor_dev: None,
-        pointer_enter_serial: 0,
+        pointer_focus_serial: None,
         current_cursor_shape: None,
         mouse_pressed_code: None,
         last_mouse_cell: None,
@@ -3741,22 +5042,30 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         split_drag: None,
         pane_drag: None,
         auto_split_horizontal: true,
-        zoomed: false,
         tab_drag: None,
         bindings,
         palette: None,
         search_mode: false,
         search_query: String::new(),
         search_pos: None,
+        search_matches: 0,
+        search_index: 0,
         copy_mode: false,
         copy_pos: (0, 0),
         copy_anchor: (0, 0),
+        pending_confirm: None,
+        status_msg: None,
+        bell_flash_at: 0,
+        pending_close: Vec::new(),
+        is_fullscreen: cfg.fullscreen,
+        is_maximized: false,
         renderer,
         panes,
         tabs,
         active_tab: 0,
         next_pane_id,
         pane_rects: HashMap::new(),
+        last_frame: Vec::new(),
         tab_bar_h: base_tab_h,
         base_tab_h,
         last_title: String::new(),
@@ -3769,7 +5078,9 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         pending_activation: activation_token,
         activation_requested: false,
         buffer_trim_at: 0,
+        idle_trim_at: 0,
         scroll_accum: 0.0,
+        hwheel_accum: 0.0,
         text_input,
         ime_preedit: String::new(),
         ime_rect: None,
@@ -3795,30 +5106,32 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         for p in app.panes.values_mut() {
             p.flush_out();
         }
-        let dead_ids: Vec<u64> = app.panes.iter().filter(|(_, p)| p.pty.dead).map(|(id, _)| *id).collect();
+        let dead_ids: Vec<u64> = app
+            .panes
+            .iter()
+            .filter(|(_, p)| p.pty.dead)
+            .map(|(id, _)| *id)
+            .collect();
         for id in dead_ids {
             app.read_pane(id);
         }
-        let sync_block = app.panes.values().any(|p| p.term.sync_output);
-        if !sync_block && (app.needs_render || app.panes.values().any(|p| p.dirty)) {
+        if app.needs_render || app.panes.values().any(|p| p.dirty) {
             app.draw();
             for p in app.panes.values_mut() {
                 p.dirty = false;
             }
         }
-        if !app.running {
-            break;
+        // Close panes only after their final frame has been drawn and queued.
+        let closing: Vec<u64> = app.pending_close.drain(..).collect();
+        for id in closing {
+            app.close_pane(id);
         }
         event_queue
             .flush()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wayland flush: {:?}", e)))?;
-
-        // About to sleep: release idle heap and font file pages from RSS.
-        unsafe {
-            libc::malloc_trim(0);
+        if !app.running {
+            break;
         }
-        app.renderer.drop_font_pages();
-        drop_library_pages();
 
         let guard = match event_queue.prepare_read() {
             Some(g) => g,
@@ -3903,11 +5216,14 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
             }
         }
 
-        // Reap children.
-        for pid in pty::reap_children() {
-            let dead: Vec<u64> = app.panes.iter().filter(|(_, p)| p.pty.pid == pid).map(|(id, _)| *id).collect();
-            for id in dead {
-                app.close_pane(id);
+        // Reap children: mark exited and keep draining the PTY until EOF/EIO
+        // so short-lived commands don't lose buffered output.
+        for (pid, status) in pty::reap_children() {
+            for p in app.panes.values_mut() {
+                if p.pty.pid == pid {
+                    p.exited = true;
+                    p.exit_status = Some(status);
+                }
             }
         }
     }
@@ -3926,7 +5242,30 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
 // ---- Dispatch implementations ----
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
-    fn event(_state: &mut Self, _registry: &wl_registry::WlRegistry, _event: wl_registry::Event, _data: &GlobalListContents, _conn: &Connection, _qh: &QueueHandle<Self>) {}
+    fn event(state: &mut Self, registry: &wl_registry::WlRegistry, event: wl_registry::Event, _data: &GlobalListContents, _conn: &Connection, qh: &QueueHandle<Self>) {
+        match event {
+            wl_registry::Event::Global { name, interface, version } => {
+                if interface == "wl_output" {
+                    let o = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.output_names.insert(name, o.id());
+                    state.outputs.push(o);
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(id) = state.output_names.remove(&name) {
+                    if let Some(pos) = state.outputs.iter().position(|o| o.id() == id) {
+                        let o = state.outputs.remove(pos);
+                        o.release();
+                    }
+                    state.output_scales.remove(&id);
+                    state.entered_outputs.retain(|x| *x != id);
+                    state.output_scale = state.output_scales.values().copied().max().unwrap_or(1);
+                    state.update_scale_from_outputs();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Dispatch<wl_surface::WlSurface, ()> for App {
@@ -3950,9 +5289,11 @@ impl Dispatch<wl_surface::WlSurface, ()> for App {
 }
 
 impl Dispatch<wl_output::WlOutput, ()> for App {
-    fn event(state: &mut Self, _output: &wl_output::WlOutput, event: wl_output::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
+    fn event(state: &mut Self, output: &wl_output::WlOutput, event: wl_output::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
         if let wl_output::Event::Scale { factor } = event {
-            state.output_scale = factor.max(1);
+            let factor = factor.max(1);
+            state.output_scales.insert(output.id(), factor);
+            state.output_scale = state.output_scales.values().copied().max().unwrap_or(factor);
             state.update_scale_from_outputs();
         }
     }
@@ -4052,6 +5393,7 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for App {
     }
 }
 delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_region::WlRegion);
 delegate_noop!(App: ignore wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(App: ignore wp_viewporter::WpViewporter);
@@ -4071,31 +5413,42 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for App {
             zwp_text_input_v3::Event::Leave { .. } => {
                 ti.disable();
                 ti.commit();
+                let had = !state.ime_preedit.is_empty();
                 state.ime_preedit.clear();
+                if had {
+                    state.relayout();
+                }
                 state.needs_render = true;
             }
             zwp_text_input_v3::Event::PreeditString { text, .. } => {
+                let had = !state.ime_preedit.is_empty();
                 state.ime_preedit = text.unwrap_or_default();
+                let has = !state.ime_preedit.is_empty();
+                if had != has {
+                    state.relayout();
+                }
                 state.needs_render = true;
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 if let Some(t) = text {
-                    if let Some(p) = state.focus_pane_mut() {
-                        p.queue_write(t.as_bytes());
-                        p.scroll_offset = 0;
-                        p.selection = None;
-                    }
+                    state.handle_ime_commit(&t);
                 }
+                let had = !state.ime_preedit.is_empty();
                 state.ime_preedit.clear();
+                if had {
+                    state.relayout();
+                }
                 state.needs_render = true;
             }
             zwp_text_input_v3::Event::DeleteSurroundingText { before_length, after_length } => {
-                if let Some(p) = state.focus_pane_mut() {
-                    for _ in 0..before_length.min(256) {
-                        p.queue_write(&[0x7f]);
-                    }
-                    for _ in 0..after_length.min(256) {
-                        p.queue_write(b"\x1b[3~");
+                if !state.delete_ime_surrounding(before_length, after_length) {
+                    if let Some(p) = state.focus_pane_mut() {
+                        for _ in 0..before_length.min(32) {
+                            p.queue_write(&[0x7f]);
+                        }
+                        for _ in 0..after_length.min(32) {
+                            p.queue_write(b"\x1b[3~");
+                        }
                     }
                 }
                 state.needs_render = true;
@@ -4129,11 +5482,24 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for App {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     fn event(state: &mut Self, _toplevel: &xdg_toplevel::XdgToplevel, event: xdg_toplevel::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
-                state.pending_size = if width > 0 && height > 0 { Some((width, height)) } else { None };
+            xdg_toplevel::Event::Configure { width, height, states, .. } => {
+                state.pending_size = if width > 0 && height > 0 {
+                    Some((width.clamp(200, 16384), height.clamp(100, 16384)))
+                } else {
+                    None
+                };
+                let has_state = |v: u32| -> bool {
+                    if states.len() % 4 == 0 && !states.is_empty() {
+                        states.chunks_exact(4).any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == v)
+                    } else {
+                        states.iter().any(|&b| b as u32 == v)
+                    }
+                };
+                state.is_maximized = has_state(1);
+                state.is_fullscreen = has_state(2);
             }
             xdg_toplevel::Event::Close => {
-                state.running = false;
+                state.request_quit();
             }
             _ => {}
         }
@@ -4184,6 +5550,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
             wl_keyboard::Event::Enter { serial, .. } => {
                 state.serial = serial;
                 state.focused = true;
+                let fid = state.focus_id();
+                state.clear_urgency(fid);
                 state.cursor_on = true;
                 state.blink_at = now_ms(state.start) + 530;
                 state.needs_render = true;
@@ -4209,8 +5577,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 state.update_cursor_shape();
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.kb.rate = rate;
-                state.kb.delay = delay;
+                state.kb.rate = state.cfg.key_repeat_rate.unwrap_or(rate);
+                state.kb.delay = state.cfg.key_repeat_delay.unwrap_or(delay);
             }
             _ => {}
         }
@@ -4222,7 +5590,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         match event {
             wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
                 state.serial = serial;
-                state.pointer_enter_serial = serial;
+                state.pointer_focus_serial = Some(serial);
                 state.current_cursor_shape = None;
                 let s = state.scale as f64;
                 state.pointer_pos = (surface_x * s, surface_y * s);
@@ -4232,6 +5600,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 state.update_cursor_shape();
             }
             wl_pointer::Event::Leave { .. } => {
+                state.pointer_focus_serial = None;
+                state.current_cursor_shape = None;
                 state.pointer_pos = (-1.0, -1.0);
                 state.pointer_down = false;
                 state.sel_scroll_dir = 0;
@@ -4472,5 +5842,54 @@ mod extra_tests {
         assert_eq!(f[0].cmd, Cmd::SchemeFlexoki);
         assert!(filter_commands("theme").iter().any(|c| c.cmd == Cmd::AutoTheme));
         assert!(filter_commands("zzzz").is_empty());
+    }
+
+    #[test]
+    fn ui_text_fits_cells_and_editor_args_split() {
+        assert_eq!(display_width("ab界"), 4);
+        assert_eq!(fit_text("abcdef", 4), "abc…");
+        assert_eq!(fit_text("界界界", 4), "界…");
+        assert_eq!(fit_text("ok", 4), "ok");
+        assert_eq!(
+            split_command_args("nvim -c \"set nu\" 'my file.txt'"),
+            vec!["nvim", "-c", "set nu", "my file.txt"]
+        );
+        assert_eq!(shell_quote("a b'c"), "'a b'\\''c'");
+        assert_eq!(shell_quote("/tmp/plain.rs:1"), "/tmp/plain.rs:1");
+    }
+
+    #[test]
+    fn clipboard_offer_read_has_timeout_and_reads_data() {
+        // Data available, writer closed -> returns content.
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let r = unsafe { File::from_raw_fd(fds[0]) };
+        let mut w = unsafe { File::from_raw_fd(fds[1]) };
+        use std::io::Write;
+        w.write_all(b"hello").unwrap();
+        drop(w);
+        assert_eq!(read_offer_timeout(&r, 200).unwrap(), b"hello");
+
+        // Writer stays open and silent -> bounded timeout instead of hanging.
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let r = unsafe { File::from_raw_fd(fds[0]) };
+        let w = unsafe { File::from_raw_fd(fds[1]) };
+        let start = Instant::now();
+        let err = read_offer_timeout(&r, 40).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(w);
+    }
+
+    #[test]
+    fn key_tokens_include_function_and_navigation_keys() {
+        for (token, sym) in [
+            ("f1", KEY_F1), ("f12", KEY_F12), ("insert", KEY_Insert), ("delete", KEY_Delete),
+            ("print", KEY_Print), ("pause", KEY_Pause), ("menu", KEY_Menu),
+            ("kp_enter", KEY_KP_Enter), ("kp_1", KEY_KP_1), ("kp_decimal", KEY_KP_Decimal),
+        ] {
+            assert_eq!(parse_key_token(token), Some(sym), "{}", token);
+        }
     }
 }

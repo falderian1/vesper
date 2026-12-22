@@ -70,11 +70,13 @@ impl Pty {
                 libc::setenv(tp.as_ptr(), tpv.as_ptr(), 1);
 
                 if let Some(c) = &cwd_c {
-                    if libc::chdir(c.as_ptr()) == 0 {
-                        // chdir ok
-                    } else if let Ok(home) = std::env::var("HOME") {
-                        if let Ok(h) = CString::new(home) {
-                            libc::chdir(h.as_ptr());
+                    if libc::chdir(c.as_ptr()) != 0 {
+                        let msg = b"wisp: cannot chdir to requested working directory; falling back to HOME\n";
+                        libc::write(2, msg.as_ptr() as *const _, msg.len());
+                        if let Ok(home) = std::env::var("HOME") {
+                            if let Ok(h) = CString::new(home) {
+                                libc::chdir(h.as_ptr());
+                            }
                         }
                     }
                 } else if let Ok(home) = std::env::var("HOME") {
@@ -91,7 +93,8 @@ impl Pty {
                     libc::execvp(shell_c.as_ptr(), args.as_ptr());
                 }
                 // exec failed
-                libc::write(2, b"wisp: exec shell failed\n".as_ptr() as *const _, 25);
+                let msg = b"wisp: exec shell failed\n";
+                libc::write(2, msg.as_ptr() as *const _, msg.len());
                 libc::_exit(127);
             }
         }
@@ -196,13 +199,13 @@ fn shell_command(override_shell: Option<&str>) -> (String, String) {
     (shell, format!("-{}", base))
 }
 
-pub fn reap_children() -> Vec<i32> {
+pub fn reap_children() -> Vec<(i32, i32)> {
     let mut exited = Vec::new();
     loop {
         let mut status = 0;
         let pid = unsafe { libc::waitpid(-1, &mut status as *mut _, libc::WNOHANG) };
         if pid > 0 {
-            exited.push(pid);
+            exited.push((pid, status));
         } else {
             break;
         }
@@ -284,6 +287,33 @@ mod tests {
         unsafe {
             libc::waitpid(pid, &mut status, 0);
         }
+    }
+
+    #[test]
+    fn reaped_child_output_still_drains() {
+        let mut p = Pty::spawn(20, 5, 8, 16, Some("/bin/sh"), None, Some("printf reaped-ok")).unwrap();
+        let pid = p.pid;
+        let mut status = 0;
+        unsafe {
+            libc::waitpid(pid, &mut status, 0);
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 128];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match p.read(&mut buf) {
+                Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
+                Ok(_) => {
+                    if p.dead {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(String::from_utf8_lossy(&out).contains("reaped-ok"));
+        p.close();
     }
 
     #[test]

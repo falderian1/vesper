@@ -22,15 +22,12 @@ pub struct SmartToken {
     pub kind: TokenKind,
     pub start_col: usize,
     pub end_col: usize,
+    pub start_line: usize,
+    pub end_line: usize,
 }
 
 fn is_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | '|' | ';' | ',')
-}
-
-fn row_chars(term: &Terminal, line: usize) -> Option<Vec<char>> {
-    let cells = term.line_cells(line)?;
-    Some(cells.iter().map(|c| if c.is_widecont() { '\u{1}' } else { c.ch() }).collect())
 }
 
 fn is_email(s: &str) -> bool {
@@ -135,55 +132,111 @@ pub fn open_target(token: &str, kind: TokenKind) -> String {
     }
 }
 
-/// Case-insensitive text matches over scrollback + screen (line, start_col, end_col).
-pub fn find_matches(term: &Terminal, query: &str) -> Vec<(usize, usize, usize)> {
+/// Build the flattened, soft-wrap-joined characters of the logical line
+/// containing `line`, together with each character's (line, col) position.
+fn logical_flat(term: &Terminal, line: usize) -> Option<(Vec<char>, Vec<(usize, usize)>)> {
+    let ((start, _), (end, _)) = logical_line_bounds(term, line)?;
+    let mut chars = Vec::new();
+    let mut map = Vec::new();
+    for l in start..=end {
+        let cells = term.line_cells(l)?;
+        for (col, c) in cells.iter().enumerate() {
+            if c.is_widecont() {
+                continue;
+            }
+            chars.push(c.ch());
+            map.push((l, col));
+        }
+    }
+    Some((chars, map))
+}
+
+/// Case-insensitive text matches over scrollback + screen (start pos, end pos).
+/// Uses Unicode lowercase folding, joins soft-wrapped rows, and maps matches
+/// back to real cell columns (wide continuation cells are skipped).
+pub fn find_matches(term: &Terminal, query: &str) -> Vec<((usize, usize), (usize, usize))> {
     let qv: Vec<char> = query.to_lowercase().chars().collect();
     if qv.is_empty() { return Vec::new(); }
     let sb = term.scrollback.len();
     let total = sb + term.rows();
     let mut out = Vec::new();
-    for line in 0..total {
-        let Some(cells) = term.line_cells(line) else { break };
-        let low: Vec<char> = cells.iter().filter(|c| !c.is_widecont()).map(|c| c.ch().to_ascii_lowercase()).collect();
-        if low.len() < qv.len() { continue; }
-        let mut i = 0;
-        while i + qv.len() <= low.len() {
-            if low[i..i + qv.len()] == qv[..] {
-                out.push((line, i, i + qv.len() - 1));
+    let mut line = 0usize;
+    let mut folded: Vec<char> = Vec::new();
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    while line < total {
+        let Some(((sl, _), (el, _))) = logical_line_bounds(term, line) else { break };
+        folded.clear();
+        map.clear();
+        for l in sl..=el {
+            let Some(cells) = term.line_cells(l) else { break };
+            for (col, c) in cells.iter().enumerate() {
+                if c.is_widecont() {
+                    continue;
+                }
+                for lc in c.ch().to_lowercase() {
+                    folded.push(lc);
+                    map.push((l, col));
+                }
             }
-            i += 1;
         }
+        if folded.len() >= qv.len() {
+            let mut i = 0;
+            while i + qv.len() <= folded.len() {
+                if folded[i..i + qv.len()] == qv[..] {
+                    let start = map[i];
+                    let end = map[i + qv.len() - 1];
+                    out.push((start, end));
+                }
+                i += 1;
+            }
+        }
+        line = el + 1;
     }
     out
 }
 
-/// Expand a smart token around `col` on one row.
+/// Expand a smart token around `col` on the logical line (across soft wraps).
 pub fn token_at(term: &Terminal, line: usize, col: usize) -> Option<SmartToken> {
-    let chars = row_chars(term, line)?;
-    if chars.is_empty() { return None; }
-    let cols = term.cols();
-    let mut col = col.min(cols.saturating_sub(1)).min(chars.len() - 1);
-    let cells = term.line_cells(line)?;
-    while col > 0 && cells[col].is_widecont() {
-        col -= 1;
+    let (chars, map) = logical_flat(term, line)?;
+    if chars.is_empty() || map.is_empty() {
+        return None;
     }
-    if is_delim(chars[col]) {
-        return Some(SmartToken { text: chars[col].to_string(), kind: TokenKind::Word, start_col: col, end_col: col });
+    // Locate the flat index matching the requested cell, backing up to a wide lead.
+    let mut idx = map.iter().position(|&(l, c)| l == line && c >= col).unwrap_or(chars.len() - 1);
+    if idx >= chars.len() {
+        idx = chars.len() - 1;
     }
-    let mut a = col;
+    if is_delim(chars[idx]) {
+        return Some(SmartToken {
+            text: chars[idx].to_string(),
+            kind: TokenKind::Word,
+            start_col: map[idx].1,
+            end_col: map[idx].1,
+            start_line: map[idx].0,
+            end_line: map[idx].0,
+        });
+    }
+    let mut a = idx;
     while a > 0 && !is_delim(chars[a - 1]) {
         a -= 1;
     }
-    let mut b = col;
+    let mut b = idx;
     while b + 1 < chars.len() && !is_delim(chars[b + 1]) {
         b += 1;
     }
     while b > a && matches!(chars[b], '.' | ':' | '!' | '?') {
         b -= 1;
     }
-    let text: String = cells[a..=b].iter().filter(|c| !c.is_widecont()).map(|c| c.ch()).collect();
+    let text: String = chars[a..=b].iter().collect();
     let kind = classify(&text);
-    Some(SmartToken { text, kind, start_col: a, end_col: b })
+    Some(SmartToken {
+        text,
+        kind,
+        start_col: map[a].1,
+        end_col: map[b].1,
+        start_line: map[a].0,
+        end_line: map[b].0,
+    })
 }
 
 /// Whitespace-delimited word bounds around `col`.
@@ -323,9 +376,29 @@ mod tests {
         let t = term_with(40, 3, "Hello world hello\r\nHELLO again");
         let m = find_matches(&t, "hello");
         assert_eq!(m.len(), 3);
-        assert_eq!(m[0], (0, 0, 4));
-        assert_eq!(m[1], (0, 12, 16));
-        assert_eq!(m[2].0, 1);
+        assert_eq!(m[0], ((0, 0), (0, 4)));
+        assert_eq!(m[1], ((0, 12), (0, 16)));
+        assert_eq!(m[2].0 .0, 1);
         assert!(find_matches(&t, "").is_empty());
+    }
+
+    #[test]
+    fn search_joins_wraps_and_maps_wide_unicode() {
+        let t = term_with(10, 3, "界abc");
+        let m = find_matches(&t, "abc");
+        assert_eq!(m, vec![((0, 2), (0, 4))]);
+        let m = find_matches(&t, "界a");
+        assert_eq!(m, vec![((0, 0), (0, 2))]);
+
+        let t = term_with(4, 3, "привет");
+        let m = find_matches(&t, "привет");
+        assert_eq!(m, vec![((0, 0), (1, 1))]);
+        let m = find_matches(&t, "ПРИВ");
+        assert_eq!(m, vec![((0, 0), (0, 3))]);
+
+        let t = term_with(8, 3, "abcdefghijkl");
+        let tok = token_at(&t, 0, 3).unwrap();
+        assert_eq!(tok.text, "abcdefghijkl");
+        assert_eq!((tok.start_line, tok.start_col, tok.end_line, tok.end_col), (0, 0, 1, 3));
     }
 }

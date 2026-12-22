@@ -10,6 +10,8 @@ pub const STYLE_REGULAR: u8 = 0;
 pub const STYLE_BOLD: u8 = 1;
 pub const STYLE_ITALIC: u8 = 2;
 pub const STYLE_BOLD_ITALIC: u8 = 3;
+pub const MIN_FONT_PX: f32 = 6.0;
+pub const MAX_FONT_PX: f32 = 96.0;
 
 struct Mapping {
     ptr: *mut libc::c_void,
@@ -73,19 +75,32 @@ pub struct FontSet {
     pub baseline: i32,
     paths: [Option<String>; 4],
     faces: [Option<Face>; 4],
+    synth: [(bool, bool); 4],
     fallback_paths: Vec<String>,
     fallback_faces: Vec<Option<Face>>,
     cache: HashMap<(u8, u16), RasterGlyph>,
 }
 
 impl FontSet {
+    #[cfg(test)]
     pub fn new(px: f32, dpi: f32, font: Option<&str>) -> Option<FontSet> {
-        let paths = resolve_paths(font);
+        Self::new_styled(px, dpi, font, None, None, None)
+    }
+
+    pub fn new_styled(
+        px: f32,
+        dpi: f32,
+        font: Option<&str>,
+        bold: Option<&str>,
+        italic: Option<&str>,
+        bold_italic: Option<&str>,
+    ) -> Option<FontSet> {
+        let paths = resolve_paths(font, bold, italic, bold_italic);
         if paths[0].is_none() {
             return None;
         }
         let fallback_paths = resolve_fallbacks(&paths);
-        let fallback_faces = (0..fallback_paths.len()).map(|_| None).collect();
+        let fallback_faces: Vec<Option<Face>> = (0..fallback_paths.len()).map(|_| None).collect();
         let mut fs = FontSet {
             px,
             dpi,
@@ -94,17 +109,41 @@ impl FontSet {
             baseline: 1,
             paths,
             faces: [None, None, None, None],
+            synth: [(false, false); 4],
             fallback_paths,
             fallback_faces,
             cache: HashMap::new(),
         };
-        fs.ensure_face(STYLE_REGULAR)?;
+        if fs.ensure_face(STYLE_REGULAR).is_none() {
+            if let Some(custom) = font.filter(|s| !s.is_empty()) {
+                eprintln!("wisp: font: cannot load configured font `{}`; falling back to default search", custom);
+                fs.paths = resolve_paths(None, None, None, None);
+                if fs.paths[0].is_none() {
+                    return None;
+                }
+                fs.faces = [None, None, None, None];
+                fs.synth = [(false, false); 4];
+                fs.cache.clear();
+                fs.fallback_paths = resolve_fallbacks(&fs.paths);
+                fs.fallback_faces = (0..fs.fallback_paths.len()).map(|_| None).collect();
+                if fs.ensure_face(STYLE_REGULAR).is_none() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
         fs.compute_metrics();
         Some(fs)
     }
 
+    /// Whether the requested style is being synthesized (bold, italic).
+    pub fn synthetic(&self, style: u8) -> (bool, bool) {
+        self.synth.get(style as usize).copied().unwrap_or((false, false))
+    }
+
     pub fn set_size(&mut self, px: f32, dpi: f32) {
-        self.px = px.clamp(6.0, 96.0);
+        self.px = px.clamp(MIN_FONT_PX, MAX_FONT_PX);
         self.dpi = dpi;
         self.cache.clear();
         self.compute_metrics();
@@ -147,6 +186,7 @@ impl FontSet {
         }
         for &s in &candidates {
             if self.faces[s].is_some() {
+                self.record_synth(style as u8, s as u8);
                 return Some(s as u8);
             }
             let Some(path) = self.paths[s].as_deref() else { continue };
@@ -154,9 +194,22 @@ impl FontSet {
             let bytes = map.slice();
             let Ok(font) = FontRef::try_from_slice(bytes) else { continue };
             self.faces[s] = Some(Face { font, _map: map });
+            self.record_synth(style as u8, s as u8);
             return Some(s as u8);
         }
         None
+    }
+
+    fn record_synth(&mut self, requested: u8, resolved: u8) {
+        let want = |s: u8| (s == STYLE_BOLD || s == STYLE_BOLD_ITALIC, s == STYLE_ITALIC || s == STYLE_BOLD_ITALIC);
+        let (wb, wi) = want(requested);
+        let (rb, ri) = want(resolved);
+        let mut synth = (wb && !rb, wi && !ri);
+        // Bold-italic can also be composed from a bold fallback + synthetic italic.
+        if requested == STYLE_BOLD_ITALIC && resolved == STYLE_BOLD {
+            synth = (false, true);
+        }
+        self.synth[requested as usize] = synth;
     }
 
     fn ensure_fallback(&mut self, idx: usize) -> bool {
@@ -269,48 +322,78 @@ impl FontSet {
     }
 }
 
+fn font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(h) = std::env::var_os("HOME") {
+        let h = std::path::PathBuf::from(h);
+        dirs.push(h.join(".local/share/fonts"));
+        dirs.push(h.join(".fonts"));
+    }
+    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
+        if !x.is_empty() {
+            dirs.push(std::path::PathBuf::from(x).join("fonts"));
+        }
+    }
+    for d in ["/usr/local/share/fonts", "/usr/share/fonts", "/run/host/fonts"] {
+        dirs.push(std::path::PathBuf::from(d));
+    }
+    dirs
+}
+
+fn scan_font_dir(dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+    if depth == 0 || out.len() >= 6000 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_font_dir(&path, depth - 1, out);
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc") {
+                out.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+}
+
+fn all_font_files() -> Vec<String> {
+    let mut out = Vec::new();
+    for d in font_dirs() {
+        scan_font_dir(&d, 6, &mut out);
+    }
+    out
+}
+
 fn resolve_fallbacks(primary: &[Option<String>; 4]) -> Vec<String> {
     let prim = primary[0].as_deref().unwrap_or("");
-    let mut candidates: Vec<String> = [
-        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
-        "/usr/share/fonts/TTF/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-        "/usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-Regular.ttf",
-    ].iter().map(|s| s.to_string()).collect();
-    // Common CJK / broad-coverage fallback locations (outline fonts only;
-    // bitmap-only color emoji are skipped because ab_glyph can't rasterize them).
-    let dirs = [
-        "/usr/share/fonts/noto-cjk",
-        "/usr/share/fonts/opentype/noto",
-        "/usr/share/fonts/noto",
-        "/usr/share/fonts/truetype/noto",
-        "/usr/share/fonts/TTF",
-        "/usr/share/fonts/truetype",
-    ];
+    let files = all_font_files();
+    let mut candidates: Vec<String> = Vec::new();
     let needles = [
-        "NotoSansCJK", "NotoSansMonoCJK", "NotoSansSC", "NotoSansTC", "NotoSansJP",
-        "NotoSansKR", "DroidSansFallback", "wqy-zenhei", "wqy-microhei", "unifont",
-        "NotoSans-", "DejaVuSansMono", "LiberationMono",
+        "notosanssymbols2", "notosanssymbols", "caskaydiacoven", "notosanscjk", "notosansmonocjk",
+        "notosanssc", "notosanstc", "notosansjp", "notosanskr", "droidsansfallback",
+        "wqy-zenhei", "wqy-microhei", "unifont", "notosans-", "dejavusansmono", "liberationmono",
     ];
-    for dir in dirs {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if !(name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc")) {
+    for needle in needles {
+        for f in &files {
+            let name = f.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if !name.contains(needle) || f == prim {
                 continue;
             }
-            if !needles.iter().any(|n| name.starts_with(n)) {
+            // Skip common non-regular faces to keep the fallback list tight.
+            if name.contains("italic") || name.contains("bold") || name.contains("oblique") {
                 continue;
             }
-            let s = path.to_string_lossy().to_string();
-            if s != prim && !candidates.iter().any(|c| c == &s) {
-                candidates.push(s);
+            if !candidates.iter().any(|c| c == f) {
+                candidates.push(f.clone());
             }
             if candidates.len() >= 12 {
                 break;
             }
+        }
+        if candidates.len() >= 12 {
+            break;
         }
     }
     let mut out = Vec::new();
@@ -344,42 +427,93 @@ mod tests {
     }
 }
 
-fn resolve_paths(custom: Option<&str>) -> [Option<String>; 4] {
-    if let Some(custom) = custom {
-        if !custom.is_empty() {
-            let p = |suffix: &str| {
-                let path = if custom.contains("Regular") {
-                    custom.replace("Regular", suffix)
-                } else {
-                    custom.to_string()
-                };
-                if std::path::Path::new(&path).exists() { Some(path) } else { None }
-            };
-            let reg = Some(custom.to_string()).filter(|p| std::path::Path::new(p).exists());
-            if reg.is_some() {
-                return [reg, p("Bold"), p("Italic"), p("BoldItalic")];
+fn find_in_dir_for_family(files: &[String], family: &str) -> [Option<String>; 4] {
+    let styles = ["regular", "bold", "italic", "bolditalic"];
+    let mut found: [Option<String>; 4] = [None, None, None, None];
+    for f in files {
+        let name = f.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+        if !stem.starts_with(family) {
+            continue;
+        }
+        let rest = &stem[family.len()..];
+        // Normalize separators for matching (handles e.g. `-Regular` and `-NerdFontMono-Regular`).
+        let rest_clean: String = rest.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if rest_clean.ends_with("bolditalic") || rest_clean.ends_with("boldoblique") {
+            if found[3].is_none() {
+                found[3] = Some(f.clone());
+            }
+        } else if rest_clean.ends_with("bold") {
+            if found[1].is_none() {
+                found[1] = Some(f.clone());
+            }
+        } else if rest_clean.ends_with("italic") || rest_clean.ends_with("oblique") {
+            if found[2].is_none() {
+                found[2] = Some(f.clone());
+            }
+        } else if rest_clean.ends_with("regular") || rest_clean.ends_with("mono") {
+            if found[0].is_none() {
+                found[0] = Some(f.clone());
             }
         }
     }
-    let dirs = ["/usr/share/fonts/TTF", "/usr/share/fonts", "/usr/share/fonts/truetype"];
-    let families: &[(&str, [&str; 4])] = &[
-        (
-            "CaskaydiaCoveNerdFontMono-",
-            ["Regular", "Bold", "Italic", "BoldItalic"],
-        ),
-        ("AdwaitaMono-", ["Regular", "Bold", "Italic", "BoldItalic"]),
-        ("LiberationMono-", ["Regular", "Bold", "Italic", "BoldItalic"]),
-    ];
-    for dir in dirs {
-        for (prefix, suffixes) in families.iter() {
-            let make = |i: usize| {
-                let path = format!("{}/{}{}.ttf", dir, prefix, suffixes[i]);
-                if std::path::Path::new(&path).exists() { Some(path) } else { None }
-            };
-            let set = [make(0), make(1), make(2), make(3)];
-            if set[0].is_some() {
-                return set;
+    let _ = styles;
+    found
+}
+
+fn resolve_paths(
+    custom: Option<&str>,
+    bold: Option<&str>,
+    italic: Option<&str>,
+    bold_italic: Option<&str>,
+) -> [Option<String>; 4] {
+    let explicit = [bold, italic, bold_italic];
+    if let Some(custom) = custom {
+        if !custom.is_empty() {
+            if std::path::Path::new(custom).exists() {
+                let reg = Some(custom.to_string());
+                let mut out = [reg, None, None, None];
+                for i in 0..3 {
+                    if let Some(e) = explicit[i] {
+                        if std::path::Path::new(e).exists() {
+                            out[i + 1] = Some(e.to_string());
+                            continue;
+                        }
+                        eprintln!("wisp: font: configured style font `{}` not found", e);
+                    }
+                    let desired = ["Bold", "Italic", "BoldItalic"][i];
+                    let candidate = if custom.contains("Regular") {
+                        custom.replace("Regular", desired)
+                    } else {
+                        // Try sibling next to a custom font without "Regular" in the name.
+                        let p = std::path::Path::new(custom);
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("ttf");
+                        let base = stem.trim_end_matches(['-', '_']);
+                        p.with_file_name(format!("{}-{}.{}", base, desired, ext)).to_string_lossy().into_owned()
+                    };
+                    if candidate != custom && std::path::Path::new(&candidate).exists() {
+                        out[i + 1] = Some(candidate);
+                    }
+                }
+                for (i, label) in ["bold", "italic", "bold-italic"].iter().enumerate() {
+                    if out[i + 1].is_none() {
+                        eprintln!("wisp: font: no {} face found for `{}`; using synthetic style", label, custom);
+                    }
+                }
+                return out;
             }
+            eprintln!("wisp: font: configured font `{}` not found; falling back to default search", custom);
+        }
+    }
+    let files = all_font_files();
+    let families = [
+        "caskaydiacoven", "adwaitamono", "liberationmono", "dejavusansmono", "notosansmono",
+    ];
+    for family in families {
+        let set = find_in_dir_for_family(&files, family);
+        if set[0].is_some() {
+            return set;
         }
     }
     [None, None, None, None]
@@ -413,6 +547,7 @@ impl FontSet {
             baseline,
             paths: [None, None, None, None],
             faces: [None, None, None, None],
+            synth: [(false, false); 4],
             fallback_paths: Vec::new(),
             fallback_faces: Vec::new(),
             cache,

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1b1a"/>
+      <stop offset="1" stop-color="#100f0f"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3aa99f" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#3aa99f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ring" gradientUnits="userSpaceOnUse" x1="60" y1="190" x2="196" y2="70">
+      <stop offset="0" stop-color="#dcd7ba"/>
+      <stop offset="0.55" stop-color="#9af0e2"/>
+      <stop offset="1" stop-color="#3aa99f"/>
+    </linearGradient>
+    <radialGradient id="ember" cx="0.4" cy="0.35" r="0.7">
+      <stop offset="0" stop-color="#fffcf0"/>
+      <stop offset="0.4" stop-color="#9af0e2"/>
+      <stop offset="1" stop-color="#3aa99f"/>
+    </radialGradient>
+    <filter id="glow" x="-120%" y="-120%" width="340%" height="340%">
+      <feGaussianBlur stdDeviation="11"/>
+    </filter>
+    <clipPath id="tileClip"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tileClip)">
+  <circle cx="128" cy="128" r="108" fill="url(#halo)"/>
+  <path d="M196.1 99.1 A74 74 0 1 1 156.9 59.9" fill="none" stroke="url(#ring)"
+        stroke-width="15" stroke-linecap="round"/>
+  <circle cx="180.3" cy="75.7" r="24" fill="#3aa99f" opacity="0.7" filter="url(#glow)"/>
+  <circle cx="180.3" cy="75.7" r="14" fill="url(#ember)"/>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="#fff" stroke-opacity="0.07" stroke-width="2"/>
+</svg>

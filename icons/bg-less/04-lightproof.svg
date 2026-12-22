@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="halo" cx="0.5" cy="0.6" r="0.5">
+      <stop offset="0" stop-color="#3aa99f" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#3aa99f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="flame" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#9af0e2"/>
+      <stop offset="0.5" stop-color="#3aa99f"/>
+      <stop offset="1" stop-color="#4385be"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#fffcf0"/>
+      <stop offset="1" stop-color="#9af0e2"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+  </defs>
+  <g transform="translate(128 134) scale(1.22) translate(-128 -134)">
+    <circle cx="128" cy="150" r="92" fill="url(#halo)"/>
+    <path d="M134 44 C 126 84 78 112 78 160 C 78 194 100 216 128 216 C 156 216 178 194 178 160 C 178 132 158 112 148 92 C 146 108 138 116 130 114 C 138 92 140 66 134 44 Z"
+          fill="#071f26" opacity="0.5" filter="url(#shadow)" transform="translate(0 6)"/>
+    <path d="M134 44 C 126 84 78 112 78 160 C 78 194 100 216 128 216 C 156 216 178 194 178 160 C 178 132 158 112 148 92 C 146 108 138 116 130 114 C 138 92 140 66 134 44 Z"
+          fill="#3aa99f" opacity="0.55" filter="url(#glow)"/>
+    <path d="M134 44 C 126 84 78 112 78 160 C 78 194 100 216 128 216 C 156 216 178 194 178 160 C 178 132 158 112 148 92 C 146 108 138 116 130 114 C 138 92 140 66 134 44 Z"
+          fill="url(#flame)" stroke="#0b2a33" stroke-width="3.6" stroke-linejoin="round"/>
+    <path d="M128 150 C 116 168 106 176 106 190 C 106 202 116 208 128 208 C 140 208 150 202 150 190 C 150 176 140 168 128 150 Z"
+          fill="url(#core)" opacity="0.92"/>
+  </g>
+</svg>

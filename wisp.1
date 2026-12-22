@@ -27,12 +27,34 @@ Working directory for the spawned shell.
 .TP
 .BR \-e ", " \-\-command " " \fICMD\fR
 Run CMD via \fBshell \-c\fR in the initial pane.
+.TP
+.BR \-\-geometry " " \fIWxH\fR
+Initial window size in logical pixels (minimum 200x100).
+.TP
+.B \-\-fullscreen
+Start fullscreen.
+.TP
+.BR \-\-title " " \fITITLE\fR
+Override the window title.
+.TP
+.BR \-\-class " " \fICLASS\fR ", " \-\-app-id " " \fIID\fR
+Set the Wayland app_id / window class.
+.TP
+.B \-\-check-config
+Validate configuration, print diagnostics, and exit non-zero on issues.
 .SH CONFIGURATION
 Config lives at \fB$XDG_CONFIG_HOME/wisp/config\fR (default
-\fB~/.config/wisp/config\fR). See \fB/usr/share/doc/wisp/config.example\fR.
-Keys: font, font_size, alpha, padding, theme (auto|dark|light), scheme
-(default|flexoki|vscode|kanso), scale, scrollback_kb, shell, and
+\fB~/.config/wisp/config\fR); \fBWISP_CONFIG\fR overrides it (empty disables).
+See \fB/usr/share/doc/wisp/config.example\fR.
+Keys: font, font_bold, font_italic, font_bold_italic, font_size, alpha, padding,
+theme (auto|dark|light), scheme (default|flexoki|vscode|kanso), scale, scrollback_kb
+(max 65536), shell, cursor_blink, bell, scrollbar, confirm_close,
+search_scope (pane|all), color_fg, color_bg, color_cursor,
+color_selection, color0..color15, geometry or window_width/window_height, fullscreen,
+title, app_id/class, key_repeat_rate, key_repeat_delay, and
 \fBkey_<command-id> = chord\fR keybinding overrides.
+Relative font/shell paths resolve against the config file directory; unknown keys and
+invalid values are reported as diagnostics.
 .SH KEYBINDINGS
 .TP
 .B Ctrl+Shift+T / W
@@ -42,7 +64,13 @@ New tab / close pane.
 Split focused pane left-right / top-bottom / alternating auto-split.
 .TP
 .B Ctrl+Shift+Arrows, Ctrl+Shift+N
-Focus panes (arrows wrap; N cycles next).
+Move focus to the pane in that direction / cycle to next pane.
+.TP
+.B Ctrl+Shift+Z
+Toggle pane zoom (per tab).
+.TP
+.B Alt+Shift+Arrows
+Resize the split around the focused pane.
 .TP
 .B Ctrl+Shift+P
 Command palette.
@@ -55,6 +83,13 @@ URL hint mode.
 .TP
 .B Ctrl+Shift+U / M
 Cycle smart selection / open action menu at cursor.
+.TP
+.B Ctrl+Shift+P
+Command palette (also exposes maximize, minimize, fullscreen, reload-config,
+config-errors, schemes, quit).
+.TP
+.B F11
+Toggle fullscreen.
 .TP
 .B Ctrl+Shift+L / A
 Toggle manual dark-light theme / return to auto system color mode.
@@ -70,6 +105,25 @@ Quit.
 .TP
 .B Ctrl+Tab, Ctrl+Shift+Tab, Alt+1..9
 Next/previous tab, jump to tab.
+.SH ENVIRONMENT
+.TP
+.B WISP_CONFIG, WISP_FONT, WISP_FONT_BOLD, WISP_FONT_ITALIC, WISP_FONT_BOLD_ITALIC
+Config path and font face overrides.
+.TP
+.B WISP_FONT_SIZE, WISP_ALPHA, WISP_PADDING, WISP_SCALE, WISP_SCHEME, WISP_THEME
+Appearance overrides.
+.TP
+.B WISP_COLOR_FG, WISP_COLOR_BG, WISP_COLOR_CURSOR, WISP_COLOR_SELECTION, WISP_COLOR_0..15
+Color overrides.
+.TP
+.B WISP_CURSOR_BLINK, WISP_BELL, WISP_SCROLLBAR, WISP_CONFIRM_CLOSE
+Boolean behavior toggles; .B WISP_SEARCH_SCOPE (pane|all).
+.TP
+.B WISP_WINDOW_WIDTH, WISP_WINDOW_HEIGHT, WISP_GEOMETRY, WISP_FULLSCREEN, WISP_TITLE, WISP_APP_ID
+Initial window properties.
+.TP
+.B WISP_KEY_REPEAT_RATE, WISP_KEY_REPEAT_DELAY, WISP_SCROLLBACK_KB, WISP_SHELL
+Input and shell overrides.
 .SH FILES
 .TP
 .I ~/.config/wisp/config
@@ -79,4 +133,4 @@ User configuration.
 Documented configuration template.
 .SH SEE ALSO
 .BR xterm (1),
-.BR XDG (1)
+.BR xdg-open (1)

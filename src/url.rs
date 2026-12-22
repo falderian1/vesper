@@ -9,16 +9,16 @@ pub struct UrlSpan {
     pub end: (usize, usize),
 }
 
-const PREFIXES: [&str; 5] = ["https://", "http://", "ftp://", "file://", "mailto:"];
+const PREFIXES: [&str; 6] = ["https://", "http://", "ftp://", "file://", "mailto:", "www."];
 
 fn is_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|')
 }
 
-fn starts_with_ci(lower: &[char], at: usize, pat: &str) -> bool {
+fn starts_with_ci(chars: &[char], at: usize, pat: &str) -> bool {
     let mut k = at;
     for p in pat.chars() {
-        if k >= lower.len() || lower[k] != p {
+        if k >= chars.len() || chars[k].to_ascii_lowercase() != p {
             return false;
         }
         k += 1;
@@ -27,7 +27,6 @@ fn starts_with_ci(lower: &[char], at: usize, pat: &str) -> bool {
 }
 
 fn scan_line(chars: &[char], map: &[(usize, usize)], out: &mut Vec<UrlSpan>) {
-    let lower: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
     let mut i = 0usize;
     while i < chars.len() {
         if i > 0 {
@@ -37,7 +36,7 @@ fn scan_line(chars: &[char], map: &[(usize, usize)], out: &mut Vec<UrlSpan>) {
                 continue;
             }
         }
-        let Some(pref) = PREFIXES.iter().find(|p| starts_with_ci(&lower, i, p)) else {
+        let Some(pref) = PREFIXES.iter().find(|p| starts_with_ci(chars, i, p)) else {
             i += 1;
             continue;
         };
@@ -73,6 +72,7 @@ fn scan_line(chars: &[char], map: &[(usize, usize)], out: &mut Vec<UrlSpan>) {
         if j > i + plen {
             let url: String = chars[i..j].iter().collect();
             out.push(UrlSpan { url, start: map[i], end: map[j - 1] });
+
         }
         i = j.max(i + 1);
     }
@@ -153,5 +153,13 @@ mod tests {
         let urls = find_urls(&t, 0, 2);
         assert_eq!(urls.len(), 1);
         assert_eq!(urls[0].url, "mailto:a@b.test");
+    }
+
+    #[test]
+    fn detects_www_without_scheme() {
+        let t = term_with(80, 2, "visit www.example.com/path.");
+        let urls = find_urls(&t, 0, 2);
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].url, "www.example.com/path");
     }
 }

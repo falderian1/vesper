@@ -28,6 +28,7 @@ pub struct KeyEvent {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    pub release: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,9 +36,14 @@ pub struct KeyModes {
     pub app_cursor: bool,
     pub newline_mode: bool,
     pub kitty_flags: u32,
+    pub app_keypad: bool,
 }
 
 impl Keyboard {
+    /// Human-readable pending dead-key accent for the status bar, if any.
+    pub fn dead_pending(&self) -> Option<char> {
+        self.dead.and_then(dead_spacing)
+    }
     pub fn new() -> Keyboard {
         let ctx = Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES);
         let locale = std::env::var("LC_ALL").ok().filter(|s| !s.is_empty())
@@ -150,7 +156,10 @@ impl Keyboard {
             utf8: raw_utf8.clone(),
             ctrl: active("Control") || active("Ctrl"),
             alt: active("Alt") || active("Mod1"),
-            shift: active("Shift") || active("Lock"),
+            // Lock is intentionally excluded: the keymap already applies it to
+            // utf8/keysym, and shortcuts (Alt+1..9) must not break with Caps Lock.
+            shift: active("Shift"),
+            release: !pressed,
         };
         let _ = state.update_key(keycode, if pressed { KeyDirection::Down } else { KeyDirection::Up });
         if pressed {
@@ -161,12 +170,37 @@ impl Keyboard {
                 return ev;
             }
             if let Some(d) = self.dead.take() {
-                if let Some(base) = raw_utf8.chars().next() {
+                let base = raw_utf8.chars().next();
+                let mut composed = None;
+                if let Some(cs) = self.ensure_compose() {
+                    cs.reset();
+                    let _ = cs.feed(xkb::Keysym::new(d));
+                    let _ = cs.feed(xkb::Keysym::new(ks));
+                    if matches!(cs.status(), ComposeStatus::Composed) {
+                        let text = cs.utf8();
+                        let sym = cs.keysym();
+                        composed = text.and_then(|s| s.chars().next().map(|c| (c, sym)));
+                    }
+                    cs.reset();
+                }
+                if let Some((ch, sym)) = composed {
+                    ev.keysym = sym.map(|k| k.raw()).unwrap_or(ch as u32);
+                    ev.utf8 = ch.to_string();
+                    return ev;
+                }
+                if let Some(base) = base {
                     if let Some(ch) = compose_dead(d, base) {
                         ev.keysym = ch as u32;
                         ev.utf8 = ch.to_string();
+                    } else {
+                        // Fallback: emit the spacing accent followed by the base
+                        // character instead of silently dropping the dead key.
+                        let accent = dead_spacing(d).unwrap_or(' ');
+                        ev.keysym = accent as u32;
+                        ev.utf8 = format!("{}{}", accent, base);
                     }
                 }
+                return ev;
             }
             if self.compose.is_some() || ks == KEY_Multi_key {
                 if let Some(cs) = self.ensure_compose() {
@@ -197,6 +231,28 @@ impl Keyboard {
     }
 }
 
+fn dead_spacing(dead: u32) -> Option<char> {
+    match dead {
+        x if x == KEY_dead_grave => Some('`'),
+        x if x == KEY_dead_acute => Some('´'),
+        x if x == KEY_dead_circumflex => Some('^'),
+        x if x == KEY_dead_tilde => Some('~'),
+        x if x == KEY_dead_diaeresis => Some('¨'),
+        x if x == KEY_dead_cedilla => Some('¸'),
+        x if x == KEY_dead_caron => Some('ˇ'),
+        x if x == KEY_dead_abovering => Some('°'),
+        x if x == KEY_dead_macron => Some('¯'),
+        x if x == KEY_dead_breve => Some('˘'),
+        x if x == KEY_dead_doubleacute => Some('˝'),
+        x if x == KEY_dead_abovedot => Some('˙'),
+        x if x == KEY_dead_stroke => Some('/'),
+        x if x == KEY_dead_belowdot => Some('̣'),
+        x if x == KEY_dead_hook => Some('̉'),
+        x if x == KEY_dead_horn => Some('̛'),
+        _ => None,
+    }
+}
+
 fn is_dead_key(ks: u32) -> bool {
     (0xfe50..=0xfe93).contains(&ks)
 }
@@ -204,16 +260,33 @@ fn is_dead_key(ks: u32) -> bool {
 fn compose_dead(dead: u32, base: char) -> Option<char> {
     let lower = base.to_ascii_lowercase();
     let table: &[(char, char)] = match dead {
-        x if x == KEY_dead_grave => &[('a', 'à'), ('e', 'è'), ('i', 'ì'), ('o', 'ò'), ('u', 'ù')],
-        x if x == KEY_dead_acute => &[('a', 'á'), ('c', 'ć'), ('e', 'é'), ('i', 'í'), ('n', 'ń'), ('o', 'ó'), ('s', 'ś'), ('u', 'ú'), ('y', 'ý'), ('z', 'ź')],
-        x if x == KEY_dead_circumflex => &[('a', 'â'), ('c', 'ĉ'), ('e', 'ê'), ('g', 'ĝ'), ('h', 'ĥ'), ('i', 'î'), ('j', 'ĵ'), ('o', 'ô'), ('s', 'ŝ'), ('u', 'û'), ('w', 'ŵ'), ('y', 'ŷ')],
-        x if x == KEY_dead_tilde => &[('a', 'ã'), ('n', 'ñ'), ('o', 'õ')],
+        x if x == KEY_dead_grave => &[
+            ('a', 'à'), ('e', 'è'), ('i', 'ì'), ('o', 'ò'), ('u', 'ù'),
+            ('ă', 'ằ'), ('â', 'ầ'), ('ê', 'ề'), ('ô', 'ồ'), ('ơ', 'ờ'), ('ư', 'ừ'),
+        ],
+        x if x == KEY_dead_acute => &[
+            ('a', 'á'), ('c', 'ć'), ('e', 'é'), ('i', 'í'), ('n', 'ń'), ('o', 'ó'),
+            ('s', 'ś'), ('u', 'ú'), ('y', 'ý'), ('z', 'ź'),
+            ('ă', 'ắ'), ('â', 'ấ'), ('ê', 'ế'), ('ô', 'ố'), ('ơ', 'ớ'), ('ư', 'ứ'),
+        ],
+        x if x == KEY_dead_circumflex => &[
+            ('a', 'â'), ('c', 'ĉ'), ('e', 'ê'), ('g', 'ĝ'), ('h', 'ĥ'), ('i', 'î'),
+            ('j', 'ĵ'), ('o', 'ô'), ('s', 'ŝ'), ('u', 'û'), ('w', 'ŵ'), ('y', 'ŷ'),
+        ],
+        x if x == KEY_dead_tilde => &[
+            ('a', 'ã'), ('n', 'ñ'), ('o', 'õ'),
+            ('ă', 'ẵ'), ('â', 'ẫ'), ('ê', 'ễ'), ('ô', 'ỗ'), ('ơ', 'ỡ'), ('ư', 'ữ'),
+        ],
         x if x == KEY_dead_diaeresis => &[('a', 'ä'), ('e', 'ë'), ('i', 'ï'), ('o', 'ö'), ('u', 'ü'), ('y', 'ÿ')],
         x if x == KEY_dead_cedilla => &[('c', 'ç'), ('s', 'ş'), ('t', 'ţ')],
         x if x == KEY_dead_caron => &[('c', 'č'), ('d', 'ď'), ('e', 'ě'), ('n', 'ň'), ('r', 'ř'), ('s', 'š'), ('t', 'ť'), ('z', 'ž')],
         x if x == KEY_dead_abovering => &[('a', 'å'), ('u', 'ů')],
         x if x == KEY_dead_macron => &[('a', 'ā'), ('e', 'ē'), ('i', 'ī'), ('o', 'ō'), ('u', 'ū')],
         x if x == KEY_dead_breve => &[('a', 'ă'), ('e', 'ĕ'), ('g', 'ğ'), ('i', 'ĭ'), ('o', 'ŏ'), ('u', 'ŭ')],
+        x if x == KEY_dead_horn => &[('o', 'ơ'), ('u', 'ư')],
+        x if x == KEY_dead_hook => &[('a', 'ả'), ('ă', 'ẳ'), ('â', 'ẩ'), ('e', 'ẻ'), ('ê', 'ể'), ('i', 'ỉ'), ('o', 'ỏ'), ('ô', 'ổ'), ('ơ', 'ở'), ('u', 'ủ'), ('ư', 'ử'), ('y', 'ỷ')],
+        x if x == KEY_dead_belowdot => &[('a', 'ạ'), ('ă', 'ặ'), ('â', 'ậ'), ('e', 'ẹ'), ('ê', 'ệ'), ('i', 'ị'), ('o', 'ọ'), ('ô', 'ộ'), ('ơ', 'ợ'), ('u', 'ụ'), ('ư', 'ự'), ('y', 'ỵ')],
+        x if x == KEY_dead_doubleacute => &[('o', 'ő'), ('u', 'ű')],
         _ => &[],
     };
     if base == ' ' {
@@ -266,17 +339,30 @@ fn kitty_codepoint(ev: &KeyEvent) -> Option<u32> {
     })
 }
 
-fn kitty_seq(code: u32, mods: u32, ev: &KeyEvent, flags: u32) -> Vec<u8> {
+fn kitty_seq(code: u32, alt: Option<u32>, mods: u32, ev: &KeyEvent, flags: u32) -> Vec<u8> {
     let mut s = format!("\x1b[{}", code);
+    if let Some(a) = alt {
+        s.push_str(&format!(":{}", a));
+    }
     let text = if flags & 16 != 0 {
         ev.utf8.chars().next().map(|c| c as u32)
     } else {
         None
     };
-    if let Some(t) = text {
+    let need_mods = mods != 1 || flags & 2 != 0;
+    if need_mods {
+        let mods_part = if flags & 2 != 0 {
+            let event_type = if ev.release { 3 } else { 1 };
+            format!("{}:{}", mods, event_type)
+        } else {
+            format!("{}", mods)
+        };
+        s.push_str(&format!(";{}", mods_part));
+        if let Some(t) = text {
+            s.push_str(&format!(";{}", t));
+        }
+    } else if let Some(t) = text {
         s.push_str(&format!(";{};{}", mods, t));
-    } else if mods != 1 {
-        s.push_str(&format!(";{}", mods));
     }
     s.push('u');
     s.into_bytes()
@@ -288,7 +374,23 @@ fn encode_kitty(ev: &KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
     let mods = 1 + (ev.shift as u32) + ((ev.alt as u32) << 1) + ((ev.ctrl as u32) << 2);
     let all = f & 8 != 0;
     let disambig = f & 1 != 0;
+    let report_events = f & 2 != 0;
+    let alt_keys = f & 4 != 0;
     let ks = ev.keysym;
+    // Alternate key code: report the shifted/unicode form when flag 4 is set.
+    let alt_of = |code: u32| -> Option<u32> {
+        if !alt_keys {
+            return None;
+        }
+        let shifted = ev.utf8.chars().next().map(|c| c as u32).or_else(|| {
+            if ev.shift && (0x21..=0x7e).contains(&code) {
+                Some(code)
+            } else {
+                None
+            }
+        });
+        shifted.filter(|s| *s != code)
+    };
     let special = match ks {
         KEY_Escape => Some(27u32),
         KEY_Return | KEY_KP_Enter => Some(13),
@@ -297,8 +399,8 @@ fn encode_kitty(ev: &KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
         _ => None,
     };
     if let Some(code) = special {
-        if all || disambig || mods > 1 {
-            return Some(kitty_seq(code, mods, ev, f));
+        if all || disambig || mods > 1 || report_events {
+            return Some(kitty_seq(code, alt_of(code), mods, ev, f));
         }
     }
     let arrow = match ks {
@@ -307,7 +409,11 @@ fn encode_kitty(ev: &KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
         _ => None,
     };
     if let Some(ch) = arrow {
-        if mods > 1 || all {
+        if mods > 1 || all || report_events {
+            if report_events {
+                let ev_type = if ev.release { 3 } else { 1 };
+                return Some(format!("\x1b[1;{}:{}{}", mods, ev_type, ch).into_bytes());
+            }
             return Some(format!("\x1b[1;{}{}", mods, ch).into_bytes());
         }
     }
@@ -318,14 +424,21 @@ fn encode_kitty(ev: &KeyEvent, modes: KeyModes) -> Option<Vec<u8>> {
         _ => None,
     };
     if let Some(code) = tilde {
-        if mods > 1 || all {
+        if mods > 1 || all || report_events {
+            if report_events {
+                let ev_type = if ev.release { 3 } else { 1 };
+                return Some(format!("\x1b[{};{}:{}~", code, mods, ev_type).into_bytes());
+            }
             return Some(format!("\x1b[{};{}~", code, mods).into_bytes());
         }
     }
     if let Some(code) = kitty_codepoint(ev) {
         let plain_text_key = !ev.ctrl && !ev.alt && !ev.shift;
-        if all || ((!plain_text_key) && (disambig || ev.ctrl || ev.alt || ev.shift)) {
-            return Some(kitty_seq(code, mods, ev, f));
+        if all
+            || report_events
+            || ((!plain_text_key) && (disambig || ev.ctrl || ev.alt || ev.shift))
+        {
+            return Some(kitty_seq(code, alt_of(code), mods, ev, f));
         }
     }
     None
@@ -343,6 +456,23 @@ pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
     let cursor = |normal: &[u8], app: &[u8]| -> Vec<u8> {
         if modes.app_cursor { app.to_vec() } else { normal.to_vec() }
     };
+    // Application keypad mode (DECPAM/DECKPAM): numeric keypad transmits SS3 sequences.
+    if modes.app_keypad && !ev.ctrl && !ev.alt && !ev.shift {
+        let kp = match ks {
+            KEY_KP_0 => Some(b'p'), KEY_KP_1 => Some(b'q'), KEY_KP_2 => Some(b'r'),
+            KEY_KP_3 => Some(b's'), KEY_KP_4 => Some(b't'), KEY_KP_5 => Some(b'u'),
+            KEY_KP_6 => Some(b'v'), KEY_KP_7 => Some(b'w'), KEY_KP_8 => Some(b'x'),
+            KEY_KP_9 => Some(b'y'),
+            KEY_KP_Decimal => Some(b'n'), KEY_KP_Separator => Some(b'o'),
+            KEY_KP_Add => Some(b'k'), KEY_KP_Subtract => Some(b'm'),
+            KEY_KP_Multiply => Some(b'j'), KEY_KP_Divide => Some(b'o'),
+            KEY_KP_Enter => Some(b'M'),
+            _ => None,
+        };
+        if let Some(c) = kp {
+            return vec![0x1b, b'O', c];
+        }
+    }
     let mut seq: Vec<u8> = if is(ks, KEY_Up) {
         cursor(b"\x1b[A", b"\x1bOA")
     } else if is(ks, KEY_Down) {
@@ -451,8 +581,8 @@ pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
     };
 
     // Alt acts as ESC prefix for keys that don't already have special handling
-    // (except when the sequence came from ctrl mapping).
-    if ev.alt && !ev.ctrl {
+    // (Alt+Ctrl+a sends ESC + control byte; already-ESC sequences are not doubled).
+    if ev.alt {
         if seq.is_empty() {
             if let Some(c) = ev.utf8.chars().next() {
                 let mut v = vec![0x1b];
@@ -522,7 +652,7 @@ mod tests {
         }
     }
 
-    const MODES: KeyModes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0 };
+    const MODES: KeyModes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0, app_keypad: false };
 
     #[test]
     fn typing_and_modifiers() {
@@ -572,7 +702,7 @@ mod tests {
     #[test]
     fn kitty_keyboard_encoding() {
         let mut kb = us_keyboard();
-        let kitty = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 1 };
+        let kitty = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 1, app_keypad: false };
         kb.update_mods(5, 0, 0, 0);
         let c = kb.key_event(46, true);
         assert_eq!(encode_key(&c, kitty), b"\x1b[99;6u");
@@ -625,6 +755,35 @@ mod tests {
         assert!(!kb.mod_active("Alt"));
         kb.update_mods(0, 0, 0, 0);
         assert!(!kb.mod_active("Shift"));
+    }
+
+    #[test]
+    fn kitty_events_alt_and_app_keypad() {
+        let events = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 2, app_keypad: false };
+        let press = KeyEvent { keysym: 'a' as u32, utf8: "a".into(), ..Default::default() };
+        assert_eq!(encode_key(&press, events), b"\x1b[97;1:1u");
+        let release = KeyEvent { keysym: 'a' as u32, utf8: "a".into(), release: true, ..Default::default() };
+        assert_eq!(encode_key(&release, events), b"\x1b[97;1:3u");
+
+        let alt_modes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 4, app_keypad: false };
+        let shifted = KeyEvent { keysym: 'a' as u32, utf8: "A".into(), shift: true, ..Default::default() };
+        assert_eq!(encode_key(&shifted, alt_modes), b"\x1b[97:65;2u");
+
+        let kp = KeyEvent { keysym: KEY_KP_1, utf8: "1".into(), ..Default::default() };
+        let app_kp = KeyModes { app_keypad: true, ..MODES };
+        assert_eq!(encode_key(&kp, app_kp), b"\x1bOq");
+        assert_eq!(encode_key(&kp, MODES), b"1");
+
+        let ctrl_alt = KeyEvent { keysym: 'a' as u32, utf8: "a".into(), ctrl: true, alt: true, ..Default::default() };
+        assert_eq!(encode_key(&ctrl_alt, MODES), vec![0x1b, 0x01]);
+    }
+
+    #[test]
+    fn dead_marks_expand_and_fallback() {
+        assert_eq!(compose_dead(KEY_dead_acute, 'ă'), Some('ắ'));
+        assert_eq!(compose_dead(KEY_dead_acute, 'q'), None);
+        assert_eq!(dead_spacing(KEY_dead_acute), Some('´'));
+        assert!(is_dead_key(KEY_dead_acute));
     }
 
     #[test]

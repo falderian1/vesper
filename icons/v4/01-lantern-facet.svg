@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1b1a"/>
+      <stop offset="1" stop-color="#100f0f"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3aa99f" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#3aa99f" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="tileClip"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tileClip)">
+    <circle cx="128" cy="130" r="108" fill="url(#halo)"/>
+    <g stroke-width="0.8" stroke-linejoin="round">
+      <!-- finial loop -->
+      <polygon points="128,16 111,34 128,52 128,43 120,34 128,26" fill="#fffcf0" stroke="#fffcf0"/>
+      <polygon points="128,16 128,26 136,34 128,43 128,52 145,34" fill="#c9c3b1" stroke="#c9c3b1"/>
+      <!-- cap -->
+      <polygon points="104,52 128,68 94,68" fill="#dcd7ba" stroke="#dcd7ba"/>
+      <polygon points="104,52 152,52 128,68" fill="#fffcf0" stroke="#fffcf0"/>
+      <polygon points="152,52 162,68 128,68" fill="#a8a292" stroke="#a8a292"/>
+      <!-- body facets -->
+      <polygon points="94,68 162,68 128,88" fill="#7ce3d6" stroke="#7ce3d6"/>
+      <polygon points="94,68 128,88 104,130" fill="#4cc0b5" stroke="#4cc0b5"/>
+      <polygon points="94,68 104,130 78,130" fill="#3aa99f" stroke="#3aa99f"/>
+      <polygon points="162,68 152,130 128,88" fill="#4b90c6" stroke="#4b90c6"/>
+      <polygon points="162,68 178,130 152,130" fill="#3a78af" stroke="#3a78af"/>
+      <polygon points="78,130 104,130 128,172" fill="#2f968f" stroke="#2f968f"/>
+      <polygon points="78,130 128,172 94,192" fill="#23797a" stroke="#23797a"/>
+      <polygon points="178,130 152,130 128,172" fill="#2c5f92" stroke="#2c5f92"/>
+      <polygon points="178,130 128,172 162,192" fill="#24486e" stroke="#24486e"/>
+      <polygon points="94,192 162,192 128,172" fill="#2a6a7f" stroke="#2a6a7f"/>
+      <!-- core -->
+      <polygon points="128,88 152,130 104,130" fill="#e0fdf8" stroke="#e0fdf8"/>
+      <polygon points="104,130 128,172 152,130" fill="#8ce9dc" stroke="#8ce9dc"/>
+      <!-- base -->
+      <polygon points="94,192 162,192 150,208" fill="#c9c3b1" stroke="#c9c3b1"/>
+      <polygon points="94,192 150,208 106,208" fill="#9c9688" stroke="#9c9688"/>
+    </g>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="#fff" stroke-opacity="0.07" stroke-width="2"/>
+</svg>

@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c2738"/>
+      <stop offset="0.55" stop-color="#111927"/>
+      <stop offset="1" stop-color="#0a0f18"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="0.4" stop-color="#ffffff" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.3"/>
+    </linearGradient>
+    <radialGradient id="bgGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3fb5a9" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#3fb5a9" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ribbon" gradientUnits="userSpaceOnUse" x1="48" y1="204" x2="178" y2="84">
+      <stop offset="0" stop-color="#3fc0b3" stop-opacity="0"/>
+      <stop offset="0.3" stop-color="#3fc0b3" stop-opacity="0.4"/>
+      <stop offset="0.72" stop-color="#6fd9cc" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#b8f4ea" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="ribbonCore" gradientUnits="userSpaceOnUse" x1="88" y1="168" x2="178" y2="84">
+      <stop offset="0" stop-color="#eafffb" stop-opacity="0"/>
+      <stop offset="0.55" stop-color="#eafffb" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.95"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="0.4" cy="0.38" r="0.7">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.32" stop-color="#b6f4ea"/>
+      <stop offset="0.72" stop-color="#4cbfb4"/>
+      <stop offset="1" stop-color="#2e8f8a"/>
+    </radialGradient>
+    <filter id="glowBig" x="-120%" y="-120%" width="340%" height="340%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+    <filter id="glowSmall" x="-120%" y="-120%" width="340%" height="340%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <clipPath id="tileClip"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#tile)"/>
+  <g clip-path="url(#tileClip)">
+    <circle cx="168" cy="96" r="120" fill="url(#bgGlow)"/>
+    <path d="M52 204 C 92 200 92 152 130 134 C 156 122 168 106 180 84"
+          fill="none" stroke="url(#ribbon)" stroke-width="16" stroke-linecap="round"/>
+    <path d="M52 204 C 92 200 92 152 130 134 C 156 122 168 106 180 84"
+          fill="none" stroke="url(#ribbonCore)" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="183" cy="79" r="22" fill="#56cfc2" opacity="0.42" filter="url(#glowBig)"/>
+    <circle cx="183" cy="79" r="15" fill="url(#orb)"/>
+    <circle cx="178" cy="74" r="3.2" fill="#ffffff" opacity="0.55" filter="url(#glowSmall)"/>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="0" y2="162">
+      <stop offset="0" stop-color="#0e1830"/>
+      <stop offset="0.5" stop-color="#2a3c68"/>
+      <stop offset="0.82" stop-color="#a8644f"/>
+      <stop offset="1" stop-color="#f0b46a"/>
+    </linearGradient>
+    <linearGradient id="water" gradientUnits="userSpaceOnUse" x1="0" y1="160" x2="0" y2="248">
+      <stop offset="0" stop-color="#1d3454"/>
+      <stop offset="0.5" stop-color="#122640"/>
+      <stop offset="1" stop-color="#081324"/>
+    </linearGradient>
+    <radialGradient id="wispGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffe6a3" stop-opacity="0.75"/>
+      <stop offset="0.35" stop-color="#f7b267" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#f7b267" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="tileClip"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <g clip-path="url(#tileClip)">
+    <rect x="8" y="8" width="240" height="156" fill="url(#sky)"/>
+    <rect x="8" y="160" width="240" height="88" fill="url(#water)"/>
+    <circle cx="166" cy="112" r="72" fill="url(#wispGlow)"/>
+    <circle cx="166" cy="112" r="22" fill="#ffe6a3" opacity="0.18"/>
+    <circle cx="166" cy="112" r="13" fill="#fff4cc"/>
+    <g fill="#f2b56b">
+      <rect x="150" y="172" width="32" height="5" rx="2.5" opacity="0.85"/>
+      <rect x="140" y="182" width="52" height="4" rx="2" opacity="0.55"/>
+      <rect x="154" y="192" width="24" height="4" rx="2" opacity="0.45"/>
+      <rect x="144" y="202" width="44" height="3.5" rx="1.75" opacity="0.32"/>
+      <rect x="158" y="213" width="16" height="3" rx="1.5" opacity="0.25"/>
+    </g>
+    <path d="M8 164 C 40 154 70 160 104 158 C 136 156 170 162 204 158 C 224 156 238 160 248 158 L248 170 L8 170 Z"
+          fill="#0c1a2c"/>
+    <g fill="none" stroke="#07101d" stroke-linecap="round">
+      <path d="M64 250 C 66 216 72 190 86 168" stroke-width="5"/>
+      <path d="M92 250 C 96 226 106 204 122 190" stroke-width="4.5"/>
+      <path d="M46 250 C 50 226 54 212 62 198" stroke-width="4"/>
+      <path d="M200 250 C 196 222 188 200 174 184" stroke-width="5"/>
+      <path d="M220 250 C 216 230 210 214 200 202" stroke-width="4"/>
+    </g>
+    <g fill="#07101d">
+      <ellipse cx="87" cy="160" rx="6" ry="17" transform="rotate(14 87 160)"/>
+      <ellipse cx="125" cy="184" rx="5" ry="14" transform="rotate(28 125 184)"/>
+      <ellipse cx="61" cy="194" rx="4.5" ry="11" transform="rotate(16 61 194)"/>
+      <ellipse cx="172" cy="178" rx="6" ry="17" transform="rotate(-22 172 178)"/>
+      <ellipse cx="199" cy="197" rx="4.5" ry="12" transform="rotate(-24 199 197)"/>
+    </g>
+    <path d="M8 230 C 48 222 92 236 140 230 C 184 224 220 232 248 226 L248 248 L8 248 Z"
+          fill="#07101d"/>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="#fff" stroke-opacity="0.08" stroke-width="2"/>
+</svg>

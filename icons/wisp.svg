@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <radialGradient id="glow" cx="156.5" cy="188" r="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffe0a0" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#ffe0a0" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g transform="scale(0.8152866242)">
+    <g transform="translate(157 157) scale(1.267) translate(-156.5 -149.25)">
+      <circle cx="156.5" cy="188" r="92" fill="url(#glow)"/>
+      <!-- roof -->
+      <path d="M156.5 62 L72.8 111.9 Q54.3 123 75.9 123 L237.1 123 Q258.7 123 240.2 111.9 Z"
+            fill="#8ba4b0"/>
+      <!-- hanging ring -->
+      <circle cx="156.5" cy="52" r="17" fill="none" stroke="#8ba4b0" stroke-width="13"/>
+      <!-- side posts -->
+      <g stroke="#8ba4b0" stroke-width="14.5" stroke-linecap="round">
+        <path d="M97.5 136.4 L111 244"/>
+        <path d="M215.5 136.4 L202 244"/>
+      </g>
+      <!-- base -->
+      <rect x="85" y="242" width="144" height="28" rx="14" fill="#8ba4b0"/>
+      <!-- flame -->
+      <path d="M159.5 135 C 155 158 124 174 124 202 C 124 216 137 225 156.5 225 C 176 225 189 216 189 202 C 189 174 162 158 159.5 135 Z"
+            fill="#c4b28a"/>
+      <path d="M158.5 174 C 156 190 140 198 140 208 C 140 215 147 218 156.5 218 C 166 218 173 215 173 208 C 173 198 158 190 158.5 174 Z"
+            fill="#f2f1ef"/>
+    </g>
+  </g>
+</svg>

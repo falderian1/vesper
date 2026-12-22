@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1b1a"/>
+      <stop offset="1" stop-color="#100f0f"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3aa99f" stop-opacity="0.30"/>
+      <stop offset="1" stop-color="#3aa99f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="trail" gradientUnits="userSpaceOnUse" x1="52" y1="208" x2="176" y2="88">
+      <stop offset="0" stop-color="#3aa99f" stop-opacity="0"/>
+      <stop offset="0.45" stop-color="#3aa99f" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#7ce3d6" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="trailCore" gradientUnits="userSpaceOnUse" x1="70" y1="190" x2="176" y2="88">
+      <stop offset="0" stop-color="#9af0e2" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#9af0e2" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#fffcf0" stop-opacity="0.95"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="0.38" cy="0.35" r="0.7">
+      <stop offset="0" stop-color="#fffcf0"/>
+      <stop offset="0.35" stop-color="#9af0e2"/>
+      <stop offset="0.75" stop-color="#3aa99f"/>
+      <stop offset="1" stop-color="#4385be"/>
+    </radialGradient>
+    <filter id="glow" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <clipPath id="tileClip"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tileClip)">
+  <circle cx="176" cy="88" r="128" fill="url(#halo)"/>
+  <path d="M54 206 C 84 170 108 140 176 88" fill="none" stroke="url(#trail)"
+        stroke-width="30" stroke-linecap="round"/>
+  <path d="M68 190 C 92 162 118 136 176 88" fill="none" stroke="url(#trailCore)"
+        stroke-width="9" stroke-linecap="round"/>
+  <circle cx="60" cy="176" r="4" fill="#7ce3d6" opacity="0.35"/>
+  <circle cx="88" cy="140" r="3" fill="#7ce3d6" opacity="0.45"/>
+  <circle cx="176" cy="88" r="44" fill="#3aa99f" opacity="0.55" filter="url(#glow)"/>
+  <circle cx="176" cy="88" r="27" fill="url(#orb)"/>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="#fff" stroke-opacity="0.07" stroke-width="2"/>
+</svg>

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#222b3b"/>
+      <stop offset="0.55" stop-color="#161d2a"/>
+      <stop offset="1" stop-color="#0e131d"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="0.4" stop-color="#ffffff" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.3"/>
+    </linearGradient>
+    <linearGradient id="backPane" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#253145"/>
+      <stop offset="1" stop-color="#1a2333"/>
+    </linearGradient>
+    <linearGradient id="frontPane" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#2c3749"/>
+      <stop offset="1" stop-color="#1b2331"/>
+    </linearGradient>
+    <linearGradient id="paneRim" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.35"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#8ce6da"/>
+      <stop offset="1" stop-color="#2f9a92"/>
+    </linearGradient>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <filter id="glow" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#tile)"/>
+  <rect x="116" y="58" width="84" height="92" rx="18" fill="url(#backPane)"
+        stroke="#5c6f8a" stroke-opacity="0.55" stroke-width="2"/>
+  <rect x="56" y="97" width="128" height="100" rx="18" fill="#000000" opacity="0.45"
+        filter="url(#shadow)"/>
+  <rect x="56" y="92" width="128" height="100" rx="18" fill="url(#frontPane)"
+        stroke="url(#paneRim)" stroke-width="2"/>
+  <path d="M84 126 L98 140 L84 154" fill="none" stroke="#c9d2df" stroke-width="7"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="110" y="128" width="10" height="24" rx="4" fill="#6fd9cc" opacity="0.6"
+        filter="url(#glow)"/>
+  <rect x="110" y="128" width="10" height="24" rx="4" fill="url(#teal)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="url(#rim)" stroke-width="2"/>
+</svg>

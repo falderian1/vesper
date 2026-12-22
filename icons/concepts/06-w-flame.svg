@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1b1a"/>
+      <stop offset="1" stop-color="#100f0f"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3aa99f" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#3aa99f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="strokeGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#9af0e2"/>
+      <stop offset="0.5" stop-color="#3aa99f"/>
+      <stop offset="1" stop-color="#4385be"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+    <clipPath id="tileClip"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tileClip)">
+  <circle cx="128" cy="128" r="108" fill="url(#halo)"/>
+  <path d="M62 126 L86 188 C 98 158 118 110 128 68 C 138 110 158 158 170 188 L194 126"
+        transform="translate(0,8)" fill="none" stroke="#3aa99f" stroke-width="20"
+        stroke-linecap="round" stroke-linejoin="round" opacity="0.55" filter="url(#glow)"/>
+  <path d="M62 126 L86 188 C 98 158 118 110 128 68 C 138 110 158 158 170 188 L194 126"
+        transform="translate(0,8)" fill="none" stroke="url(#strokeGrad)" stroke-width="17"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="none" stroke="#fff" stroke-opacity="0.07" stroke-width="2"/>
+</svg>

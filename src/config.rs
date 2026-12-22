@@ -30,6 +30,9 @@ pub fn parse_scheme(v: &str) -> Option<Scheme> {
 #[derive(Clone)]
 pub struct Config {
     pub font: Option<String>,
+    pub font_bold: Option<String>,
+    pub font_italic: Option<String>,
+    pub font_bold_italic: Option<String>,
     pub font_px: f32,
     pub alpha: u8,
     pub scrollback_cap: usize,
@@ -44,11 +47,32 @@ pub struct Config {
     pub cwd: Option<String>,
     pub command: Option<String>,
     pub key_bindings: Vec<(String, String)>,
+    pub cursor_blink: bool,
+    pub bell: bool,
+    pub scrollbar: bool,
+    pub confirm_close: bool,
+    pub search_all: bool,
+    pub color_fg: Option<u32>,
+    pub color_bg: Option<u32>,
+    pub color_cursor: Option<u32>,
+    pub color_selection: Option<u32>,
+    pub color_ansi: [Option<u32>; 16],
+    pub key_repeat_rate: Option<i32>,
+    pub key_repeat_delay: Option<i32>,
+    pub fullscreen: bool,
+    pub title: Option<String>,
+    pub app_id: Option<String>,
+    /// CLI --config override (preserved across palette config reload).
+    pub config_override: Option<String>,
+    pub diagnostics: Vec<String>,
 }
 
 #[derive(Clone, Default)]
 struct Settings {
     font: Option<String>,
+    font_bold: Option<String>,
+    font_italic: Option<String>,
+    font_bold_italic: Option<String>,
     font_size: Option<f32>,
     alpha: Option<f32>,
     padding: Option<i32>,
@@ -59,6 +83,24 @@ struct Settings {
     scrollback_kb: Option<usize>,
     shell: Option<String>,
     key_bindings: Vec<(String, String)>,
+    cursor_blink: Option<bool>,
+    bell: Option<bool>,
+    scrollbar: Option<bool>,
+    confirm_close: Option<bool>,
+    search_all: Option<bool>,
+    color_fg: Option<u32>,
+    color_bg: Option<u32>,
+    color_cursor: Option<u32>,
+    color_selection: Option<u32>,
+    color_ansi: [Option<u32>; 16],
+    window_width: Option<i32>,
+    window_height: Option<i32>,
+    key_repeat_rate: Option<i32>,
+    key_repeat_delay: Option<i32>,
+    fullscreen: Option<bool>,
+    title: Option<String>,
+    app_id: Option<String>,
+    diagnostics: Vec<String>,
 }
 
 impl Config {
@@ -79,8 +121,75 @@ impl Config {
         if let Some(c) = command {
             cfg.command = Some(c.to_string());
         }
+        cfg.config_override = config_override.map(|s| s.to_string());
         cfg
     }
+}
+
+/// Expand a leading `~` / `~/` to $HOME.
+pub fn expand_tilde(v: &str) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            if let Some(rest) = v.strip_prefix("~/") {
+                return PathBuf::from(&home).join(rest).to_string_lossy().into_owned();
+            }
+            if v == "~" {
+                return PathBuf::from(home).to_string_lossy().into_owned();
+            }
+        }
+    }
+    v.to_string()
+}
+
+/// Resolve a path from the config file: `~` expands, relative paths become
+/// relative to the config file's directory.
+fn resolve_file_path(v: &str, cfg_path: &Path) -> String {
+    let expanded = expand_tilde(v);
+    if expanded != v || expanded.starts_with('/') {
+        return expanded;
+    }
+    if let Some(dir) = cfg_path.parent() {
+        if !dir.as_os_str().is_empty() {
+            let joined = dir.join(&expanded);
+            let mut clean = PathBuf::new();
+            for comp in joined.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        clean.pop();
+                    }
+                    other => clean.push(other.as_os_str()),
+                }
+            }
+            return clean.to_string_lossy().into_owned();
+        }
+    }
+    expanded
+}
+
+/// Parse `#rrggbb`, `rrggbb`, `0xrrggbb`, or `rgb:rr/gg/bb`.
+pub fn parse_color(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("rgb:") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let comp = |p: &str| -> Option<u32> {
+            if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let v = u32::from_str_radix(p, 16).ok()?;
+            let max = (1u32 << (4 * p.len() as u32)) - 1;
+            Some((v * 255 + max / 2) / max)
+        };
+        return Some((comp(parts[0])? << 16) | (comp(parts[1])? << 8) | comp(parts[2])?);
+    }
+    let hex = t.strip_prefix('#').or_else(|| t.strip_prefix("0x")).or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    None
 }
 
 fn config_path(cli_override: Option<&str>) -> Option<PathBuf> {
@@ -101,13 +210,29 @@ fn config_path(cli_override: Option<&str>) -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".config").join("wisp").join("config"))
 }
 
-fn warn(path: &Path, line: usize, msg: &str) {
-    eprintln!("wisp: config: {}:{}: {}", path.display(), line, msg);
+fn warn(s: &mut Settings, path: &Path, line: usize, msg: &str) {
+    let text = format!("{}:{}: {}", path.display(), line, msg);
+    s.diagnostics.push(text.clone());
+    eprintln!("wisp: config: {}", text);
+}
+
+fn push_warn(s: &mut Settings, msg: String) {
+    s.diagnostics.push(msg.clone());
+    eprintln!("wisp: config: {}", msg);
+}
+
+fn parse_bool(v: &str) -> Result<bool, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("invalid boolean `{}` (want true/false)", v)),
+    }
 }
 
 fn strip_comment(s: &str) -> &str {
     let bytes = s.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut kept_color = false;
     for (i, &b) in bytes.iter().enumerate() {
         match quote {
             Some(q) => {
@@ -119,6 +244,15 @@ fn strip_comment(s: &str) -> &str {
                 if b == b'"' || b == b'\'' {
                     quote = Some(b);
                 } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                    // A `#rrggbb` value at the start of the value is a color, not a comment.
+                    let color = s.trim_start().starts_with('#')
+                        && bytes.len() >= i + 7
+                        && bytes[i + 1..i + 7].iter().all(|c| c.is_ascii_hexdigit())
+                        && (bytes.len() == i + 7 || bytes[i + 7].is_ascii_whitespace());
+                    if color && !kept_color && s[..i].trim().is_empty() {
+                        kept_color = true;
+                        continue;
+                    }
                     return &s[..i];
                 }
             }
@@ -144,14 +278,26 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
             continue;
         }
         let Some(eq) = line.find('=') else {
-            warn(path, line_no, "expected key = value");
+            warn(s, path, line_no, "expected key = value");
             continue;
         };
         let key = line[..eq].trim().to_ascii_lowercase().replace('-', "_");
         let value = unquote(strip_comment(line[eq + 1..].trim()).trim());
         let res: Result<(), String> = match key.as_str() {
             "font" => {
-                s.font = if value.is_empty() { None } else { Some(value.to_string()) };
+                s.font = if value.is_empty() { None } else { Some(resolve_file_path(value, path)) };
+                Ok(())
+            }
+            "font_bold" => {
+                s.font_bold = if value.is_empty() { None } else { Some(resolve_file_path(value, path)) };
+                Ok(())
+            }
+            "font_italic" => {
+                s.font_italic = if value.is_empty() { None } else { Some(resolve_file_path(value, path)) };
+                Ok(())
+            }
+            "font_bold_italic" => {
+                s.font_bold_italic = if value.is_empty() { None } else { Some(resolve_file_path(value, path)) };
                 Ok(())
             }
             "font_size" => parse_f32(value).map(|v| s.font_size = Some(v)),
@@ -185,7 +331,7 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 }
             }
             "shell" => {
-                s.shell = if value.is_empty() { None } else { Some(value.to_string()) };
+                s.shell = if value.is_empty() { None } else { Some(resolve_file_path(value, path)) };
                 Ok(())
             }
             "scheme" | "preset" => match parse_scheme(value) {
@@ -195,6 +341,50 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 }
                 None => Err(format!("invalid scheme `{}` (want default, flexoki, vscode or kanso)", value)),
             },
+            "cursor_blink" => parse_bool(value).map(|v| s.cursor_blink = Some(v)),
+            "bell" => parse_bool(value).map(|v| s.bell = Some(v)),
+            "scrollbar" => parse_bool(value).map(|v| s.scrollbar = Some(v)),
+            "confirm_close" => parse_bool(value).map(|v| s.confirm_close = Some(v)),
+            "search_scope" => match value.to_ascii_lowercase().as_str() {
+                "pane" | "focused" => {
+                    s.search_all = Some(false);
+                    Ok(())
+                }
+                "all" | "all_panes" => {
+                    s.search_all = Some(true);
+                    Ok(())
+                }
+                _ => Err(format!("invalid search_scope `{}` (want pane or all)", value)),
+            },
+            "color_fg" | "fg" => parse_color(value).map(|v| s.color_fg = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
+            "color_bg" | "bg" => parse_color(value).map(|v| s.color_bg = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
+            "color_cursor" | "cursor_color" => parse_color(value).map(|v| s.color_cursor = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
+            "color_selection" | "selection_color" => parse_color(value).map(|v| s.color_selection = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
+            _ if key.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()).map(|i| i < 16).unwrap_or(false) => {
+                let idx = key[5..].parse::<usize>().unwrap_or(0);
+                parse_color(value).map(|v| s.color_ansi[idx] = Some(v)).ok_or_else(|| format!("invalid color `{}`", value))
+            }
+            "window_width" => value.parse::<i32>().map(|v| s.window_width = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
+            "window_height" => value.parse::<i32>().map(|v| s.window_height = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
+            "geometry" => (|| -> Result<(), String> {
+                let (w, h) = value.split_once(['x', 'X']).ok_or_else(|| format!("invalid geometry `{}` (want WxH)", value))?;
+                let w = w.trim().parse::<i32>().map_err(|_| format!("invalid geometry `{}` (want WxH)", value))?;
+                let h = h.trim().parse::<i32>().map_err(|_| format!("invalid geometry `{}` (want WxH)", value))?;
+                s.window_width = Some(w);
+                s.window_height = Some(h);
+                Ok(())
+            })(),
+            "key_repeat_rate" => value.parse::<i32>().map(|v| s.key_repeat_rate = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
+            "key_repeat_delay" => value.parse::<i32>().map(|v| s.key_repeat_delay = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
+            "fullscreen" => parse_bool(value).map(|v| s.fullscreen = Some(v)),
+            "title" => {
+                s.title = if value.is_empty() { None } else { Some(value.to_string()) };
+                Ok(())
+            }
+            "app_id" | "class" => {
+                s.app_id = if value.is_empty() { None } else { Some(value.to_string()) };
+                Ok(())
+            }
             _ if key.starts_with("key_") => {
                 s.key_bindings.push((key[4..].to_string(), value.to_string()));
                 Ok(())
@@ -202,7 +392,7 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
             _ => Err(format!("unknown key `{}`", key)),
         };
         if let Err(msg) = res {
-            warn(path, line_no, &msg);
+            warn(s, path, line_no, &msg);
         }
     }
 }
@@ -215,13 +405,18 @@ fn parse_f32(s: &str) -> Result<f32, String> {
 }
 
 fn apply_env(s: &mut Settings) {
+    let mut vars: Vec<(String, String)> = Vec::new();
     for (k, v) in std::env::vars_os() {
-        let Some(k) = k.to_str() else { continue };
-        if !k.starts_with("WISP_") {
-            continue;
+        if let (Some(k), Some(v)) = (k.to_str(), v.to_str()) {
+            if k.starts_with("WISP_") {
+                vars.push((k.to_string(), v.to_string()));
+            }
         }
-        if let Some(v) = v.to_str() {
-            apply_env_var(s, k, v);
+    }
+    vars.sort();
+    for (k, v) in vars {
+        if !apply_env_var(s, &k, &v) && !v.is_empty() && k != "WISP_CONFIG" {
+            push_warn(s, format!("{}: invalid value `{}`", k, v));
         }
     }
 }
@@ -265,50 +460,150 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
             }
         }
         "WISP_SHELL" => s.shell = Some(value.to_string()),
+        "WISP_FONT_BOLD" => s.font_bold = Some(value.to_string()),
+        "WISP_FONT_ITALIC" => s.font_italic = Some(value.to_string()),
+        "WISP_FONT_BOLD_ITALIC" => s.font_bold_italic = Some(value.to_string()),
+        "WISP_CURSOR_BLINK" => match parse_bool(value) {
+            Ok(v) => s.cursor_blink = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_BELL" => match parse_bool(value) {
+            Ok(v) => s.bell = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_SCROLLBAR" => match parse_bool(value) {
+            Ok(v) => s.scrollbar = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_CONFIRM_CLOSE" => match parse_bool(value) {
+            Ok(v) => s.confirm_close = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_SEARCH_SCOPE" => match value.to_ascii_lowercase().as_str() {
+            "pane" | "focused" => s.search_all = Some(false),
+            "all" | "all_panes" => s.search_all = Some(true),
+            _ => return false,
+        },
+        "WISP_COLOR_FG" => match parse_color(value) {
+            Some(v) => s.color_fg = Some(v),
+            None => return false,
+        },
+        "WISP_COLOR_BG" => match parse_color(value) {
+            Some(v) => s.color_bg = Some(v),
+            None => return false,
+        },
+        "WISP_COLOR_CURSOR" => match parse_color(value) {
+            Some(v) => s.color_cursor = Some(v),
+            None => return false,
+        },
+        "WISP_COLOR_SELECTION" => match parse_color(value) {
+            Some(v) => s.color_selection = Some(v),
+            None => return false,
+        },
+        "WISP_WINDOW_WIDTH" => match value.parse::<i32>() {
+            Ok(v) => s.window_width = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_WINDOW_HEIGHT" => match value.parse::<i32>() {
+            Ok(v) => s.window_height = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_GEOMETRY" => {
+            let Some((w, h)) = value.split_once(['x', 'X']) else { return false };
+            let (Ok(w), Ok(h)) = (w.trim().parse::<i32>(), h.trim().parse::<i32>()) else { return false };
+            s.window_width = Some(w);
+            s.window_height = Some(h);
+        }
+        "WISP_KEY_REPEAT_RATE" => match value.parse::<i32>() {
+            Ok(v) => s.key_repeat_rate = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_KEY_REPEAT_DELAY" => match value.parse::<i32>() {
+            Ok(v) => s.key_repeat_delay = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_FULLSCREEN" => match parse_bool(value) {
+            Ok(v) => s.fullscreen = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_TITLE" => s.title = Some(value.to_string()),
+        "WISP_APP_ID" => s.app_id = Some(value.to_string()),
         "WISP_SCHEME" => match parse_scheme(value) {
             Some(v) => s.scheme = Some(v),
             None => return false,
         },
+        _ if key.strip_prefix("WISP_COLOR_").and_then(|n| n.parse::<usize>().ok()).map(|i| i < 16).unwrap_or(false) => {
+            let idx = key[11..].parse::<usize>().unwrap_or(0);
+            match parse_color(value) {
+                Some(v) => s.color_ansi[idx] = Some(v),
+                None => return false,
+            }
+        }
         _ => return false,
     }
     true
 }
 
-fn expand_tilde(v: &str) -> String {
-    if let Some(rest) = v.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home).join(rest).to_string_lossy().into_owned();
-            }
-        }
-    }
-    v.to_string()
-}
-
 impl Settings {
-    fn into_config(self) -> Config {
-        let font_px = self.font_size.unwrap_or(18.0).clamp(6.0, 96.0);
+    pub fn into_config(self) -> Config {
+        let font_px = self.font_size.unwrap_or(18.0).clamp(crate::font::MIN_FONT_PX, crate::font::MAX_FONT_PX);
         let alpha_f = self.alpha.unwrap_or(0.92).clamp(0.1, 1.0);
-        let scrollback_kb = self.scrollback_kb.unwrap_or(1024).min(1024 * 1024);
+        let scrollback_kb = self.scrollback_kb.unwrap_or(1024).min(64 * 1024);
         let force_scale = match self.scale {
             Some(opt) => opt.map(|s| s.clamp(0.5, 4.0)),
             None => None,
         };
+        let clean = |s: Option<String>| s.filter(|v| !v.is_empty()).map(|v| expand_tilde(&v));
+        let font = clean(self.font);
+        let font_bold = clean(self.font_bold);
+        let font_italic = clean(self.font_italic);
+        let font_bold_italic = clean(self.font_bold_italic);
+        let shell = clean(self.shell);
+        let mut diagnostics = self.diagnostics.clone();
+        for (label, value) in [("font", &font), ("font_bold", &font_bold), ("font_italic", &font_italic), ("font_bold_italic", &font_bold_italic)] {
+            if let Some(path) = value {
+                if !std::path::Path::new(path).exists() {
+                    let msg = format!("{}: `{}` not found", label, path);
+                    eprintln!("wisp: config: {}", msg);
+                    diagnostics.push(msg);
+                }
+            }
+        }
         Config {
-            font: self.font.filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)),
+            font,
+            font_bold,
+            font_italic,
+            font_bold_italic,
             font_px,
             alpha: (alpha_f * 255.0).round() as u8,
             scrollback_cap: scrollback_kb.saturating_mul(1024),
-            init_w: 1200,
-            init_h: 720,
+            init_w: self.window_width.unwrap_or(1200).clamp(200, 32768),
+            init_h: self.window_height.unwrap_or(720).clamp(100, 32768),
             padding: self.padding.unwrap_or(8).clamp(0, 64),
             theme: self.theme.unwrap_or(ThemePref::Auto),
             scheme: self.scheme.unwrap_or(Scheme::Default),
             force_scale,
-            shell: self.shell.filter(|s| !s.is_empty()).map(|s| expand_tilde(&s)),
+            shell,
             cwd: None,
             command: None,
             key_bindings: self.key_bindings.clone(),
+            cursor_blink: self.cursor_blink.unwrap_or(true),
+            bell: self.bell.unwrap_or(true),
+            scrollbar: self.scrollbar.unwrap_or(true),
+            confirm_close: self.confirm_close.unwrap_or(false),
+            search_all: self.search_all.unwrap_or(false),
+            color_fg: self.color_fg,
+            color_bg: self.color_bg,
+            color_cursor: self.color_cursor,
+            color_selection: self.color_selection,
+            color_ansi: self.color_ansi,
+            key_repeat_rate: self.key_repeat_rate.filter(|v| *v >= 0),
+            key_repeat_delay: self.key_repeat_delay.filter(|v| *v >= 0),
+            fullscreen: self.fullscreen.unwrap_or(false),
+            title: self.title.filter(|s| !s.is_empty()),
+            app_id: self.app_id.filter(|s| !s.is_empty()),
+            config_override: None,
+            diagnostics,
         }
     }
 }
@@ -430,5 +725,36 @@ mod extra_tests {
         let mut s = Settings::default();
         assert!(apply_env_var(&mut s, "WISP_SCHEME", "kanso"));
         assert_eq!(s.into_config().scheme, Scheme::Kanso);
+    }
+
+    #[test]
+    fn relative_paths_colors_and_diagnostics() {
+        let mut s = Settings::default();
+        apply_text(
+            &mut s,
+            "font = fonts/My.ttf\nfont_bold = fonts/Bold.ttf\nshell = ./sh\n\
+             geometry = 900x500\ncolor1 = #ff0000\ncolor_fg = rgb:11/22/33\n\
+             search_scope = all\nconfirm_close = true\n\
+             scrollback_kb = 9999999\n",
+            Path::new("/tmp/cfgdir/config"),
+        );
+        let c = s.into_config();
+        assert_eq!(c.font.as_deref(), Some("/tmp/cfgdir/fonts/My.ttf"));
+        assert_eq!(c.font_bold.as_deref(), Some("/tmp/cfgdir/fonts/Bold.ttf"));
+        assert_eq!(c.shell.as_deref(), Some("/tmp/cfgdir/sh"));
+        assert_eq!((c.init_w, c.init_h), (900, 500));
+        assert_eq!(c.color_ansi[1], Some(0xff0000));
+        assert_eq!(c.color_fg, Some(0x112233));
+        assert!(c.search_all && c.confirm_close);
+        assert_eq!(c.scrollback_cap, 64 * 1024 * 1024);
+        // Missing font paths are reported as diagnostics, not silently dropped.
+        assert!(c.diagnostics.iter().any(|d| d.contains("fonts/My.ttf")));
+
+        let mut s = Settings::default();
+        apply_text(&mut s, "bogus = 1\nalpha = nope\n", Path::new("t"));
+        let c = s.into_config();
+        assert_eq!(c.diagnostics.len(), 2);
+        assert!(!apply_env_var(&mut Settings::default(), "WISP_ALPHA", "nope"));
+        assert_eq!(parse_color("rgb:ff/00/80"), Some(0xff0080));
     }
 }

@@ -131,6 +131,37 @@ impl Screen {
             *c = Cell::blank(bg);
         }
     }
+    /// Repair wide-char lead/continuation pairing after a row mutation.
+    fn normalize_row(&mut self, y: usize, bg: u32) {
+        let row = y * self.cols;
+        let cols = self.cols;
+        let mut x = 0;
+        while x < cols {
+            let i = row + x;
+            if self.cells[i].is_wide() {
+                if x + 1 < cols && self.cells[i + 1].is_widecont() {
+                    x += 2;
+                    continue;
+                }
+                self.cells[i] = Cell::blank(bg);
+            } else if self.cells[i].is_widecont() {
+                self.cells[i] = Cell::blank(bg);
+            }
+            x += 1;
+        }
+    }
+    /// Blank the wide partner of the cell at (x, y), if any.
+    fn clear_wide_at(&mut self, y: usize, x: usize, bg: u32) {
+        if x >= self.cols {
+            return;
+        }
+        let i = y * self.cols + x;
+        if self.cells[i].is_wide() && x + 1 < self.cols && self.cells[i + 1].is_widecont() {
+            self.cells[i + 1] = Cell::blank(bg);
+        } else if self.cells[i].is_widecont() && x > 0 && self.cells[i - 1].is_wide() {
+            self.cells[i - 1] = Cell::blank(bg);
+        }
+    }
 }
 
 pub struct Terminal {
@@ -155,6 +186,12 @@ pub struct Terminal {
     pub cwd: Option<String>,
     pub query_fg: u32,
     pub query_bg: u32,
+    /// Precomputed default fg/bg last sent by the renderer (for OSC queries).
+    pub fg_explicit: bool,
+    pub bg_explicit: bool,
+    pub cursor_override: Option<u32>,
+    pub palette_override: [Option<u32>; 256],
+    pub scrollback_evicted: usize,
     pub bracketed_paste: bool,
     pub app_cursor: bool,
     pub app_keypad: bool,
@@ -164,8 +201,6 @@ pub struct Terminal {
     pub mouse_sgr: bool,
     pub title: String,
     pub replies: Vec<u8>,
-    pub clipboard_set: Option<Vec<u8>>,
-    pub clipboard_query: bool,
     pub bell: bool,
     pub dirty: bool,
     last_printed: Option<Cell>,
@@ -196,6 +231,11 @@ impl Terminal {
             cwd: None,
             query_fg: 0xd7dae0,
             query_bg: 0x1b1e24,
+            fg_explicit: false,
+            bg_explicit: false,
+            cursor_override: None,
+            palette_override: [None; 256],
+            scrollback_evicted: 0,
             bracketed_paste: false,
             app_cursor: false,
             app_keypad: false,
@@ -203,8 +243,6 @@ impl Terminal {
             mouse_sgr: false,
             title: String::new(),
             replies: Vec::new(),
-            clipboard_set: None,
-            clipboard_query: false,
             bell: false,
             dirty: true,
             last_printed: None,
@@ -272,6 +310,71 @@ impl Terminal {
 
     /// Rebuild the main screen and scrollback at a new size, reflowing soft-wrapped lines.
     fn reflow_main(&mut self, new_cols: usize, new_rows: usize) {
+        // Fast path: no scrollback and no soft wraps; widening or same-width
+        // height shrink just preserves rows without rebuilding logical lines.
+        if self.scrollback.is_empty()
+            && new_cols >= self.main.cols
+            && new_rows >= self.main.rows
+            && (0..self.main.rows).all(|y| {
+                !self.main.row(y).last().map(|c| c.is_wrapped()).unwrap_or(false)
+            })
+        {
+            let old = std::mem::replace(&mut self.main, Screen::new(new_cols, new_rows, C_DEFAULT));
+            let blank = Cell::blank(C_DEFAULT);
+            let mut cells = Vec::with_capacity(new_cols * new_rows);
+            for y in 0..new_rows {
+                if y < old.rows {
+                    cells.extend_from_slice(old.row(y));
+                    if new_cols > old.cols {
+                        cells.extend(std::iter::repeat(blank).take(new_cols - old.cols));
+                    }
+                } else {
+                    cells.extend(std::iter::repeat(blank).take(new_cols));
+                }
+            }
+            self.main = Screen {
+                cols: new_cols,
+                rows: new_rows,
+                cells,
+                cx: old.cx.min(new_cols - 1),
+                cy: old.cy.min(new_rows - 1),
+                wrap_pending: false,
+                scroll_top: 0,
+                scroll_bottom: new_rows - 1,
+                origin: old.origin,
+                insert: old.insert,
+                autowrap: old.autowrap,
+                saved: old.saved,
+            };
+            return;
+        }
+        // Fast path: width unchanged, height shrinks; push top rows to scrollback.
+        if new_cols == self.main.cols && new_rows < self.main.rows {
+            let drop_rows = self.main.rows - new_rows;
+            let old = std::mem::replace(&mut self.main, Screen::new(new_cols, new_rows, C_DEFAULT));
+            for y in 0..drop_rows {
+                self.push_scrollback(old.row(y).to_vec());
+            }
+            let mut cells = Vec::with_capacity(new_cols * new_rows);
+            for y in drop_rows..old.rows {
+                cells.extend_from_slice(old.row(y));
+            }
+            self.main = Screen {
+                cols: new_cols,
+                rows: new_rows,
+                cells,
+                cx: old.cx.min(new_cols - 1),
+                cy: old.cy.saturating_sub(drop_rows).min(new_rows - 1),
+                wrap_pending: false,
+                scroll_top: 0,
+                scroll_bottom: new_rows - 1,
+                origin: old.origin,
+                insert: old.insert,
+                autowrap: old.autowrap,
+                saved: old.saved,
+            };
+            return;
+        }
         let old_main = std::mem::replace(&mut self.main, Screen::new(new_cols, new_rows, C_DEFAULT));
         let sb_len = self.scrollback.len();
         let total_source_rows = sb_len + old_main.rows;
@@ -280,8 +383,8 @@ impl Terminal {
         let cursor_active = !self.alt_active;
 
         // 1. Merge soft-wrapped rows into logical lines.
-        let mut logicals: Vec<Vec<Cell>> = Vec::new();
-        let mut cur: Vec<Cell> = Vec::new();
+        let mut logicals: Vec<Vec<Cell>> = Vec::with_capacity(sb_len + 4);
+        let mut cur: Vec<Cell> = Vec::with_capacity(new_cols);
         let mut prev_wrapped = false;
         let mut cursor_map: Option<(usize, usize)> = None; // (logical line index, cell offset)
         for idx in 0..total_source_rows {
@@ -315,20 +418,19 @@ impl Terminal {
         }
 
         // 2. Re-split logical lines at the new width.
-        let mut out_rows: Vec<Vec<Cell>> = Vec::new();
+        let mut out_rows: Vec<Vec<Cell>> = Vec::with_capacity(total_source_rows.max(new_rows));
         let mut new_cursor: Option<(usize, usize)> = None;
         for (li, line) in logicals.iter().enumerate() {
-            let mut chunks: Vec<Vec<Cell>> = Vec::new();
-            let mut chunk: Vec<Cell> = Vec::new();
+            let base_row = out_rows.len();
+            let mut chunk: Vec<Cell> = Vec::with_capacity(new_cols);
             let mut i = 0;
             while i < line.len() {
                 let cell = line[i];
                 let wide = cell.is_wide() && i + 1 < line.len() && line[i + 1].is_widecont();
                 if wide && chunk.len() + 2 > new_cols {
-                    while chunk.len() < new_cols {
-                        chunk.push(Cell::blank(C_DEFAULT));
-                    }
-                    chunks.push(std::mem::take(&mut chunk));
+                    chunk.resize(new_cols, Cell::blank(C_DEFAULT));
+                    out_rows.push(std::mem::take(&mut chunk));
+                    chunk = Vec::with_capacity(new_cols);
                     if new_cols < 2 {
                         i += 2; // degenerate 1-column grid cannot hold wide pairs
                     }
@@ -342,22 +444,20 @@ impl Terminal {
                     i += 1;
                 }
                 if chunk.len() >= new_cols {
-                    chunks.push(std::mem::take(&mut chunk));
+                    out_rows.push(std::mem::take(&mut chunk));
+                    chunk = Vec::with_capacity(new_cols);
                 }
             }
-            if !chunk.is_empty() || chunks.is_empty() {
-                chunks.push(chunk);
+            if !chunk.is_empty() || out_rows.len() == base_row {
+                chunk.resize(new_cols, Cell::blank(C_DEFAULT));
+                out_rows.push(chunk);
             }
-            let nchunks = chunks.len();
-            let base_row = out_rows.len();
-            for (ci, mut ch) in chunks.into_iter().enumerate() {
-                ch.resize(new_cols, Cell::blank(C_DEFAULT));
-                if ci + 1 < nchunks {
-                    if let Some(last) = ch.last_mut() {
-                        last.ch_attrs |= A_WRAPPED;
-                    }
+            let nchunks = out_rows.len() - base_row;
+            let wrapped_end = out_rows.len().saturating_sub(1);
+            for ch in &mut out_rows[base_row..wrapped_end] {
+                if let Some(last) = ch.last_mut() {
+                    last.ch_attrs |= A_WRAPPED;
                 }
-                out_rows.push(ch);
             }
             if let Some((cl, off)) = cursor_map {
                 if cl == li {
@@ -371,18 +471,26 @@ impl Terminal {
         // 3. Split overflow into scrollback and install the new visible screen.
         let total = out_rows.len();
         let overflow = total.saturating_sub(new_rows);
-        self.scrollback = out_rows[..overflow].iter().cloned().collect();
-        self.scrollback_bytes = overflow * new_cols * std::mem::size_of::<Cell>();
-        self.evict_scrollback();
-
-        let mut cells: Vec<Cell> = Vec::with_capacity(new_cols * new_rows);
-        for y in 0..new_rows {
-            let src_y = overflow + y;
-            if src_y < total {
-                cells.extend_from_slice(&out_rows[src_y]);
-            } else {
-                cells.extend(std::iter::repeat(Cell::blank(C_DEFAULT)).take(new_cols));
+        self.scrollback.clear();
+        self.scrollback_bytes = 0;
+        self.scrollback_evicted = 0;
+        let mut iter = out_rows.into_iter();
+        for _ in 0..overflow {
+            if let Some(row) = iter.next() {
+                let bytes = row.len() * std::mem::size_of::<Cell>();
+                self.scrollback_bytes += bytes;
+                self.scrollback.push_back(row);
             }
+        }
+        self.evict_scrollback();
+        let mut cells: Vec<Cell> = Vec::with_capacity(new_cols * new_rows);
+        let mut filled = 0usize;
+        for row in iter {
+            cells.extend_from_slice(&row);
+            filled += 1;
+        }
+        for _ in filled..new_rows {
+            cells.extend(std::iter::repeat(Cell::blank(C_DEFAULT)).take(new_cols));
         }
         let (cx, cy) = match new_cursor {
             Some((by, bx)) => (bx.min(new_cols - 1), by.saturating_sub(overflow).min(new_rows - 1)),
@@ -423,7 +531,10 @@ impl Terminal {
         let cell = std::mem::size_of::<Cell>();
         while self.scrollback_bytes > self.scrollback_cap {
             match self.scrollback.pop_front() {
-                Some(row) => self.scrollback_bytes = self.scrollback_bytes.saturating_sub(row.len() * cell),
+                Some(row) => {
+                    self.scrollback_bytes = self.scrollback_bytes.saturating_sub(row.len() * cell);
+                    self.scrollback_evicted = self.scrollback_evicted.saturating_add(1);
+                }
                 None => break,
             }
         }
@@ -516,10 +627,21 @@ impl Terminal {
 
     fn attach_mark(&mut self, mark: char) {
         let s = self.screen_mut();
-        if s.wrap_pending { return; }
-        let (cx, cy) = (s.cx.min(s.cols - 1), s.cy.min(s.rows - 1));
-        if cx == 0 { return; }
-        let idx = s.idx(cx - 1, cy);
+        let (mut cx, cy) = (s.cx.min(s.cols - 1), s.cy.min(s.rows - 1));
+        if s.wrap_pending {
+            // The base character sits in the last column of the current row.
+            cx = s.cols - 1;
+        } else if cx == 0 {
+            return;
+        } else {
+            cx -= 1;
+        }
+        // Attach to the wide lead cell, not its continuation cell.
+        let mut idx = s.idx(cx, cy);
+        if s.cells[idx].is_widecont() && cx > 0 {
+            cx -= 1;
+            idx = s.idx(cx, cy);
+        }
         let base = s.cells[idx].ch();
         if let Some(ch) = compose_mark(base, mark) {
             s.cells[idx].ch_attrs = (s.cells[idx].ch_attrs & !CH_MASK) | (ch as u32);
@@ -533,7 +655,8 @@ impl Terminal {
             self.attach_mark(c);
             return;
         }
-        let w = if w > 2 { 2 } else { w };
+        let cols_now = self.cols();
+        let w = if w > 2 || w > cols_now { 1 } else { w };
         let bg = self.bg;
         let fg = self.fg;
         let attrs = self.attrs;
@@ -588,9 +711,12 @@ impl Terminal {
                 s.cells.copy_within(row_start + x..row_end - w, row_start + x + w);
             }
             for k in 0..w {
-                let i = row_start + x + k;
-                s.cells[i] = Cell::blank(bg);
+                if x + k < s.cols {
+                    let i = row_start + x + k;
+                    s.cells[i] = Cell::blank(bg);
+                }
             }
+            s.normalize_row(cy, bg);
         }
 
         let mut cell = Cell { ch_attrs: c as u32 | attrs, fg, bg };
@@ -598,6 +724,10 @@ impl Terminal {
             cell.ch_attrs |= A_WIDE;
         }
         let s = self.screen_mut();
+        s.clear_wide_at(cy, cx, bg);
+        if w == 2 && cx + 1 < s.cols {
+            s.clear_wide_at(cy, cx + 1, bg);
+        }
         let i = s.idx(cx, cy);
         s.cells[i] = cell;
         if w == 2 && cx + 1 < s.cols {
@@ -712,8 +842,6 @@ impl Terminal {
         let (cols, rows) = (self.cols(), self.rows());
         let cap = self.scrollback_cap;
         let title = std::mem::take(&mut self.title);
-        let keep_cb = self.clipboard_set.take();
-        let _ = keep_cb;
         *self = Terminal::new(cols, rows, cap);
         self.title = title;
     }
@@ -786,7 +914,7 @@ impl Terminal {
             for p in params.iter() {
                 match p[0] {
                     4 => self.screen_mut().insert = enable,
-                    20 => self.screen_mut().autowrap = false, // LNLM (newline mode) not supported
+                    // LNM (20) is not implemented; ignore it rather than toggling autowrap.
                     _ => {}
                 }
             }
@@ -843,6 +971,11 @@ impl Terminal {
     fn csi(&mut self, params: &Params, intermediates: &[u8], action: char) {
         let slices: Vec<&[u16]> = params.iter().collect();
         let private = intermediates.first() == Some(&b'?');
+        if action == 'c' && intermediates.first() == Some(&b'>') {
+            // Secondary DA (VT220+); report a simple xterm-compatible identity.
+            self.replies.extend_from_slice(b"\x1b[>0;95;0c");
+            return;
+        }
         let n = |idx: usize, def: usize| -> usize {
             match slices.get(idx) {
                 Some(s) => {
@@ -970,6 +1103,7 @@ impl Terminal {
                             let i = s.idx(x, cy);
                             s.cells[i] = Cell::blank(bg);
                         }
+                        s.normalize_row(cy, bg);
                         self.erase_rows(cy + 1, rows);
                     }
                     1 => {
@@ -979,6 +1113,7 @@ impl Terminal {
                             let i = s.idx(x, cy);
                             s.cells[i] = Cell::blank(bg);
                         }
+                        s.normalize_row(cy, bg);
                     }
                     2 => self.erase_rows(0, rows),
                     3 => self.clear_scrollback(),
@@ -1006,6 +1141,7 @@ impl Terminal {
                     2 => s.clear_row(cy, bg),
                     _ => {}
                 }
+                s.normalize_row(cy, bg);
                 self.dirty = true;
             }
             'L' => {
@@ -1060,6 +1196,7 @@ impl Terminal {
                 for x in (cols - cnt)..cols {
                     s.cells[start + x] = Cell::blank(bg);
                 }
+                s.normalize_row(cy, bg);
                 s.wrap_pending = false;
                 self.dirty = true;
             }
@@ -1077,6 +1214,7 @@ impl Terminal {
                 for x in cx..cx + cnt {
                     s.cells[start + x] = Cell::blank(bg);
                 }
+                s.normalize_row(cy, bg);
                 s.wrap_pending = false;
                 self.dirty = true;
             }
@@ -1089,7 +1227,24 @@ impl Terminal {
                 for x in cx..(cx + cnt).min(cols) {
                     s.cells[start + x] = Cell::blank(bg);
                 }
+                s.normalize_row(cy, bg);
                 self.dirty = true;
+            }
+            'Z' => {
+                // Cursor backward tab.
+                let s = self.screen_mut();
+                for _ in 0..count(0) {
+                    if s.cx == 0 {
+                        break;
+                    }
+                    s.cx = (s.cx - 1) / 8 * 8;
+                }
+                s.wrap_pending = false;
+            }
+            'I' => {
+                for _ in 0..count(0) {
+                    self.tab();
+                }
             }
             'S' => self.scroll_up_region_only(count(0)),
             'T' => self.scroll_down_region_only(count(0)),
@@ -1100,34 +1255,42 @@ impl Terminal {
                     let s = self.screen_mut();
                     s.scroll_top = top;
                     s.scroll_bottom = bottom;
-                    s.origin = false;
+                    // DECSTBM must not reset DECOM; home respecting origin mode.
                     s.cx = 0;
-                    s.cy = 0;
+                    s.cy = if s.origin { top } else { 0 };
                     s.wrap_pending = false;
                 }
             }
             's' => self.save_cursor(),
             'u' => self.restore_cursor(),
-            'm' => self.sgr(params),
+            'm' if intermediates.is_empty() => self.sgr(params),
             'h' => self.mode(params, private, true),
             'l' => self.mode(params, private, false),
             'n' => {
                 let code = n(0, 0);
                 match code {
-                    5 => self.replies.extend_from_slice(b"\x1b[0n"),
+                    5 => {
+                        if private {
+                            self.replies.extend_from_slice(b"\x1b[?0n");
+                        } else {
+                            self.replies.extend_from_slice(b"\x1b[0n");
+                        }
+                    }
                     6 => {
                         let (cx, cy) = self.cursor();
-                        self.replies.extend_from_slice(format!("\x1b[{};{}R", cy + 1, cx + 1).as_bytes());
+                        let reply = if private {
+                            format!("\x1b[?{};{}R", cy + 1, cx + 1)
+                        } else {
+                            format!("\x1b[{};{}R", cy + 1, cx + 1)
+                        };
+                        self.replies.extend_from_slice(reply.as_bytes());
                     }
                     _ => {}
                 }
             }
             'c' => {
-                if private {
-                    self.replies.extend_from_slice(b"\x1b[?62;1;2;6;7;9;15;18;21;22c");
-                } else {
-                    self.replies.extend_from_slice(b"\x1b[?1;2c");
-                }
+                // DA1: advertise only what is actually implemented (VT220 + ANSI color).
+                self.replies.extend_from_slice(b"\x1b[?62;22c");
             }
             'b' => {
                 // REP: repeat last printed char
@@ -1178,21 +1341,38 @@ impl Terminal {
                     self.dirty = true;
                 }
             }
-            b"52" => {
-                if params.len() >= 3 {
-                    let sel = params[1];
-                    let data = params[2];
-                    if data == b"?" {
-                        self.clipboard_query = true;
-                    } else {
-                        if let Some(decoded) = base64_decode(data) {
-                            if decoded.len() <= 1024 * 1024 {
-                                let _ = sel;
-                                self.clipboard_set = Some(decoded);
+            b"4" => {
+                // Palette index queries/sets: OSC 4;idx;spec;idx;spec...
+                let mut i = 1;
+                while i + 1 < params.len() {
+                    let idx = String::from_utf8_lossy(params[i]).trim().parse::<usize>().ok();
+                    let spec = String::from_utf8_lossy(params[i + 1]);
+                    if let Some(idx) = idx.filter(|&n| n < 256) {
+                        if spec == "?" {
+                            let rgb = self.palette_override[idx].unwrap_or_else(|| default_palette_rgb(idx));
+                            let reply = format!("\x1b]4;{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\", idx, (rgb >> 16) & 0xff, (rgb >> 16) & 0xff, (rgb >> 8) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff, rgb & 0xff);
+                            self.replies.extend_from_slice(reply.as_bytes());
+                        } else if let Some(rgb) = parse_osc_rgb(&spec) {
+                            self.palette_override[idx] = Some(rgb);
+                            self.dirty = true;
+                        }
+                    }
+                    i += 2;
+                }
+            }
+            b"104" => {
+                if params.len() == 1 {
+                    self.palette_override = [None; 256];
+                } else {
+                    for p in &params[1..] {
+                        if let Ok(idx) = String::from_utf8_lossy(p).trim().parse::<usize>() {
+                            if idx < 256 {
+                                self.palette_override[idx] = None;
                             }
                         }
                     }
                 }
+                self.dirty = true;
             }
             b"7" => {
                 if params.len() > 1 {
@@ -1204,21 +1384,41 @@ impl Terminal {
                     }
                 }
             }
-            b"10" | b"11" => {
+            b"10" | b"11" | b"12" => {
                 if params.len() > 1 {
                     let arg = String::from_utf8_lossy(params[1]);
                     let is_fg = cmd == b"10";
+                    let is_bg = cmd == b"11";
                     if arg == "?" {
-                        let rgb = if is_fg { self.query_fg } else { self.query_bg };
+                        let rgb = if is_fg {
+                            if self.fg_explicit { self.query_fg } else { self.query_fg }
+                        } else if is_bg {
+                            self.query_bg
+                        } else {
+                            self.cursor_override.unwrap_or(self.query_fg)
+                        };
                         let r = (rgb >> 16) & 0xff;
                         let g = (rgb >> 8) & 0xff;
                         let b = rgb & 0xff;
                         let reply = format!("\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\", String::from_utf8_lossy(cmd), r, r, g, g, b, b);
                         self.replies.extend_from_slice(reply.as_bytes());
                     } else if let Some(rgb) = parse_osc_rgb(&arg) {
-                        if is_fg { self.query_fg = rgb; } else { self.query_bg = rgb; }
+                        if is_fg {
+                            self.query_fg = rgb;
+                            self.fg_explicit = true;
+                        } else if is_bg {
+                            self.query_bg = rgb;
+                            self.bg_explicit = true;
+                        } else {
+                            self.cursor_override = Some(rgb);
+                        }
+                        self.dirty = true;
                     }
                 }
+            }
+            b"112" => {
+                self.cursor_override = None;
+                self.dirty = true;
             }
             _ => {}
         }
@@ -1289,6 +1489,29 @@ fn resize_screen(s: &mut Screen, cols: usize, rows: usize, bg: u32) {
     if s.cx == cols - 1 {
         s.wrap_pending = false;
     }
+    for y in 0..rows {
+        s.normalize_row(y, bg);
+    }
+}
+
+fn default_palette_rgb(i: usize) -> u32 {
+    const BASE: [u32; 16] = [
+        0x1e2127, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xabb2bf,
+        0x5c6370, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xffffff,
+    ];
+    if i < 16 {
+        return BASE[i];
+    }
+    if i < 232 {
+        let levels = [0u8, 95, 135, 175, 215, 255];
+        let n = i - 16;
+        let r = levels[n / 36] as u32;
+        let g = levels[(n / 6) % 6] as u32;
+        let b = levels[n % 6] as u32;
+        return (r << 16) | (g << 8) | b;
+    }
+    let v = (8 + (i - 232) * 10) as u32;
+    (v << 16) | (v << 8) | v
 }
 
 fn parse_extended_color(slices: &[&[u16]], i: usize) -> (Option<u32>, usize) {
@@ -1425,7 +1648,7 @@ impl Terminal {
             let last_col = cells.len().saturating_sub(1);
             if line == end.0 {
                 let stop = end.1.min(last_col);
-                push_cells(&mut out, &cells[col.min(cells.len())..=stop]);
+                push_cells_trimmed(&mut out, &cells[col.min(cells.len())..=stop]);
                 break;
             }
             let slice = if col < cells.len() { &cells[col..] } else { &cells[cells.len()..] };
@@ -1463,20 +1686,26 @@ fn push_cells_trimmed(out: &mut String, cells: &[Cell]) {
 fn compose_mark(base: char, mark: char) -> Option<char> {
     let lower = base.to_ascii_lowercase();
     let pairs: &[(char, char)] = match mark {
-        '\u{0300}' => &[('a', 'à'), ('e', 'è'), ('i', 'ì'), ('o', 'ò'), ('u', 'ù')],
-        '\u{0301}' => &[('a', 'á'), ('c', 'ć'), ('e', 'é'), ('i', 'í'), ('n', 'ń'), ('o', 'ó'), ('s', 'ś'), ('u', 'ú'), ('y', 'ý'), ('z', 'ź')],
+        '\u{0300}' => &[('a', 'à'), ('e', 'è'), ('i', 'ì'), ('o', 'ò'), ('u', 'ù'), ('ă', 'ằ'), ('â', 'ầ'), ('ê', 'ề'), ('ô', 'ồ'), ('ơ', 'ờ'), ('ư', 'ừ')],
+        '\u{0301}' => &[('a', 'á'), ('c', 'ć'), ('e', 'é'), ('i', 'í'), ('n', 'ń'), ('o', 'ó'), ('s', 'ś'), ('u', 'ú'), ('y', 'ý'), ('z', 'ź'), ('ă', 'ắ'), ('â', 'ấ'), ('ê', 'ế'), ('ô', 'ố'), ('ơ', 'ớ'), ('ư', 'ứ')],
         '\u{0302}' => &[('a', 'â'), ('c', 'ĉ'), ('e', 'ê'), ('g', 'ĝ'), ('h', 'ĥ'), ('i', 'î'), ('j', 'ĵ'), ('o', 'ô'), ('s', 'ŝ'), ('u', 'û'), ('w', 'ŵ'), ('y', 'ŷ')],
-        '\u{0303}' => &[('a', 'ã'), ('n', 'ñ'), ('o', 'õ')],
+        '\u{0303}' => &[('a', 'ã'), ('n', 'ñ'), ('o', 'õ'), ('ă', 'ẵ'), ('â', 'ẫ'), ('ê', 'ễ'), ('ô', 'ỗ'), ('ơ', 'ỡ'), ('ư', 'ữ')],
         '\u{0308}' => &[('a', 'ä'), ('e', 'ë'), ('i', 'ï'), ('o', 'ö'), ('u', 'ü'), ('y', 'ÿ')],
         '\u{0327}' => &[('c', 'ç'), ('s', 'ş'), ('t', 'ţ')],
         '\u{030C}' => &[('c', 'č'), ('d', 'ď'), ('e', 'ě'), ('n', 'ň'), ('r', 'ř'), ('s', 'š'), ('t', 'ť'), ('z', 'ž')],
         '\u{030A}' => &[('a', 'å'), ('u', 'ů')],
         '\u{0304}' => &[('a', 'ā'), ('e', 'ē'), ('i', 'ī'), ('o', 'ō'), ('u', 'ū')],
         '\u{0306}' => &[('a', 'ă'), ('e', 'ĕ'), ('g', 'ğ'), ('i', 'ĭ'), ('o', 'ŏ'), ('u', 'ŭ')],
+        '\u{0309}' => &[('a', 'ả'), ('ă', 'ẳ'), ('â', 'ẩ'), ('e', 'ẻ'), ('ê', 'ể'), ('i', 'ỉ'), ('o', 'ỏ'), ('ô', 'ổ'), ('ơ', 'ở'), ('u', 'ủ'), ('ư', 'ử'), ('y', 'ỷ')],
+        '\u{0323}' => &[('a', 'ạ'), ('ă', 'ặ'), ('â', 'ậ'), ('e', 'ẹ'), ('ê', 'ệ'), ('i', 'ị'), ('o', 'ọ'), ('ô', 'ộ'), ('ơ', 'ợ'), ('u', 'ụ'), ('ư', 'ự'), ('y', 'ỵ')],
         _ => &[],
     };
-    let ch = pairs.iter().find(|(b, _)| *b == lower).map(|(_, c)| *c)?;
-    if base.is_uppercase() { ch.to_uppercase().next() } else { Some(ch) }
+    let ch = pairs.iter().find(|(b, _)| *b == base || *b == lower).map(|(_, c)| *c)?;
+    if base.is_uppercase() {
+        ch.to_uppercase().next()
+    } else {
+        Some(ch)
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1504,6 +1733,12 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn parse_osc_rgb(s: &str) -> Option<u32> {
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        return None;
+    }
     let rest = s.strip_prefix("rgb:")?;
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 3 { return None; }
@@ -1514,52 +1749,6 @@ fn parse_osc_rgb(s: &str) -> Option<u32> {
         Some((v * 255 + max / 2) / max)
     };
     Some((comp(parts[0])? << 16) | (comp(parts[1])? << 8) | comp(parts[2])?)
-}
-
-// ---- base64 ----
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(B64[(n >> 18 & 63) as usize] as char);
-        out.push(B64[(n >> 12 & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { B64[(n >> 6 & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
-
-pub fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::new();
-    let mut buf: u32 = 0;
-    let mut bits = 0u32;
-    for &c in data {
-        if c == b'=' || c == b'\n' || c == b'\r' || c == b' ' {
-            continue;
-        }
-        let v = val(c)? as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -1672,12 +1861,10 @@ mod tests {
     }
 
     #[test]
-    fn osc_title_and_clipboard() {
+    fn osc_title() {
         let (mut t, mut p) = term(10, 2);
         run(&mut t, &mut p, "\x1b]2;hello\x07\x1b]52;c;aGk=\x07");
         assert_eq!(t.title, "hello");
-        assert_eq!(t.clipboard_set.as_deref(), Some(b"hi".as_slice()));
-        assert_eq!(base64_encode(b"hi"), "aGk=");
     }
 
     #[test]
@@ -1782,6 +1969,13 @@ mod extra_tests {
     use super::*;
     use vte::Parser;
 
+    fn term(cols: usize, rows: usize) -> (Terminal, Parser) {
+        (Terminal::new(cols, rows, 4096), Parser::new())
+    }
+    fn run(t: &mut Terminal, p: &mut Parser, s: &str) {
+        t.feed(p, s.as_bytes());
+    }
+
     #[test]
     fn osc7_cwd_and_color_queries() {
         let mut t = Terminal::new(20, 3, 4096);
@@ -1831,6 +2025,112 @@ mod extra_tests {
         t.feed(&mut p, "e\u{301}".as_bytes());
         assert_eq!(t.screen().row(0)[0].ch(), 'é');
         assert_eq!(t.cursor(), (1, 0));
+
+        // Combining mark arriving while wrap_pending attaches to the last cell.
+        let (mut t, mut p) = term(1, 3);
+        run(&mut t, &mut p, "a\u{301}");
+        assert_eq!(t.line_cells(0).unwrap()[0].ch(), 'á');
+    }
+
+    #[test]
+    fn wide_char_edits_keep_pairs_valid() {
+        // 1-column pane in insert mode must not panic or corrupt cells.
+        let (mut t, mut p) = term(1, 3);
+        run(&mut t, &mut p, "\x1b[4h界A");
+        assert_eq!(t.line_cells(0).unwrap()[0].ch(), '界');
+
+        // Overwriting a continuation cell clears its wide lead.
+        let (mut t, mut p) = term(4, 2);
+        run(&mut t, &mut p, "界a\x1b[1;2HX");
+        let row = t.line_cells(0).unwrap();
+        assert_eq!(row[0].ch(), ' ');
+        assert_eq!(row[1].ch(), 'X');
+        assert_eq!(row[2].ch(), 'a');
+        assert!(!row.iter().any(|c| c.is_wide() || c.is_widecont()));
+
+        // DCH removing half a wide pair leaves no orphan continuation cell,
+        // and removing both cells shifts the remaining text left.
+        let (mut t, mut p) = term(4, 2);
+        run(&mut t, &mut p, "界ab\x1b[1;1H\x1b[1P");
+        let row = t.line_cells(0).unwrap();
+        assert!(!row.iter().any(|c| c.is_wide() || c.is_widecont()));
+        assert_eq!(row[1].ch(), 'a');
+        assert_eq!(row[2].ch(), 'b');
+        let (mut t, mut p) = term(4, 2);
+        run(&mut t, &mut p, "界ab\x1b[1;1H\x1b[2P");
+        let row = t.line_cells(0).unwrap();
+        assert_eq!(row[0].ch(), 'a');
+        assert_eq!(row[1].ch(), 'b');
+
+        // ECH erasing half a wide pair clears the other half.
+        let (mut t, mut p) = term(4, 2);
+        run(&mut t, &mut p, "界a\x1b[1;2H\x1b[1X");
+        let row = t.line_cells(0).unwrap();
+        assert!(!row.iter().any(|c| c.is_wide() || c.is_widecont()));
+        assert_eq!(row[2].ch(), 'a');
+
+        // Insert mode shifting through a wide pair keeps pairing normal.
+        let (mut t, mut p) = term(5, 2);
+        run(&mut t, &mut p, "界ab\x1b[1;2H\x1b[4hZ");
+        let row = t.line_cells(0).unwrap();
+        let leads = row.iter().filter(|c| c.is_wide()).count();
+        let conts = row.iter().filter(|c| c.is_widecont()).count();
+        assert_eq!(leads, conts);
+    }
+
+    #[test]
+    fn protocol_replies_and_guards() {
+        let (mut t, mut p) = term(10, 5);
+        // LNM (mode 20) must not disable autowrap.
+        run(&mut t, &mut p, "\x1b[?20l");
+        run(&mut t, &mut p, "x");
+        assert_eq!(t.cursor(), (1, 0));
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?6n");
+        assert_eq!(t.replies, b"\x1b[?1;2R");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[c");
+        assert_eq!(t.replies, b"\x1b[?62;22c");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[>c");
+        assert_eq!(t.replies, b"\x1b[>0;95;0c");
+        // SGR with an intermediate byte is ignored.
+        run(&mut t, &mut p, "\x1b[1$mY");
+        let row = t.line_cells(0).unwrap();
+        assert_eq!(row[1].ch(), 'Y');
+        assert_eq!(row[1].attrs() & A_BOLD, 0);
+        // DECSTBM homes to the top margin when origin mode is set.
+        run(&mut t, &mut p, "\x1b[?6h\x1b[2;4r");
+        assert_eq!(t.cursor(), (0, 1));
+        assert!(t.screen().origin);
+    }
+
+    #[test]
+    fn osc_palette_and_color_overrides() {
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\x1b]4;1;rgb:ff/00/00\x07");
+        assert_eq!(t.palette_override[1], Some(0xff0000));
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b]4;1;?\x07");
+        assert!(String::from_utf8_lossy(&t.replies).contains("]4;1;rgb:ffff/0000/0000"));
+        run(&mut t, &mut p, "\x1b]104;1\x07");
+        assert_eq!(t.palette_override[1], None);
+        run(&mut t, &mut p, "\x1b]10;#112233\x07\x1b]11;#445566\x07\x1b]12;#778899\x07");
+        assert!(t.fg_explicit && t.bg_explicit);
+        assert_eq!((t.query_fg, t.query_bg, t.cursor_override), (0x112233, 0x445566, Some(0x778899)));
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b]10;?\x07\x1b]12;?\x07");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert!(r.contains("]10;rgb:1111/2222/3333"));
+        assert!(r.contains("]12;rgb:7777/8888/9999"));
+    }
+
+    #[test]
+    fn selection_trims_trailing_spaces_on_last_line() {
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "ab   \r\ncd  ");
+        assert_eq!(t.selection_text((0, 0), (1, 3)), "ab\ncd");
+        assert_eq!(t.selection_text((0, 0), (0, 4)), "ab");
     }
 
     #[test]

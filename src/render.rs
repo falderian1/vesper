@@ -1,8 +1,8 @@
 //! Software renderer: terminal grid -> premultiplied ARGB8888 pixels.
 
-use crate::config::Scheme;
+use crate::config::{Config, Scheme};
 use crate::font::{self, FontSet};
-use crate::term::{A_BOLD, A_DIM, A_HIDDEN, A_ITALIC, A_REVERSE, A_STRIKE, A_UNDERLINE, C_DEFAULT, C_INDEXED, C_KIND_MASK, C_RGB, Terminal};
+use crate::term::{A_BLINK, A_BOLD, A_DIM, A_HIDDEN, A_ITALIC, A_REVERSE, A_STRIKE, A_UNDERLINE, C_DEFAULT, C_INDEXED, C_KIND_MASK, C_RGB, Terminal};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -73,6 +73,16 @@ pub struct View {
     pub scroll_offset: usize,
     pub selection: Option<Selection>,
     pub cursor_style: u8,
+    pub blink_on: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Overrides {
+    pub fg: Option<u32>,
+    pub bg: Option<u32>,
+    pub cursor: Option<u32>,
+    pub selection: Option<u32>,
+    pub ansi: [Option<u32>; 16],
 }
 
 pub struct Theme {
@@ -92,6 +102,7 @@ pub struct Theme {
 }
 
 impl Theme {
+    #[cfg(test)]
     pub fn new(alpha: u8, dark: bool) -> Theme {
         Theme::new_with_scheme(alpha, dark, Scheme::Default)
     }
@@ -273,6 +284,7 @@ pub struct Renderer {
     pub fonts: FontSet,
     pub theme: Theme,
     pub scheme: Scheme,
+    pub overrides: Overrides,
     shapes: HashMap<ShapeKey, Rc<Shaped>>,
 }
 
@@ -283,15 +295,63 @@ impl Renderer {
             fonts: font::FontSet::test_fixture(cell_w, cell_h, baseline),
             theme: Theme::new(alpha, dark),
             scheme: Scheme::Default,
+            overrides: Overrides::default(),
             shapes: HashMap::new(),
         }
     }
 }
 
 impl Renderer {
+    #[cfg(test)]
     pub fn new(px: f32, alpha: u8, dark: bool, font: Option<&str>) -> Option<Renderer> {
         let fonts = FontSet::new(px, 1.0, font)?;
-        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, shapes: HashMap::new() })
+        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, overrides: Overrides::default(), shapes: HashMap::new() })
+    }
+
+    pub fn new_with_config(cfg: &Config, dark: bool) -> Option<Renderer> {
+        let fonts = FontSet::new_styled(
+            cfg.font_px,
+            1.0,
+            cfg.font.as_deref(),
+            cfg.font_bold.as_deref(),
+            cfg.font_italic.as_deref(),
+            cfg.font_bold_italic.as_deref(),
+        )?;
+        let mut r = Renderer {
+            fonts,
+            theme: Theme::new_with_scheme(cfg.alpha, dark, cfg.scheme),
+            scheme: cfg.scheme,
+            overrides: Overrides {
+                fg: cfg.color_fg,
+                bg: cfg.color_bg,
+                cursor: cfg.color_cursor,
+                selection: cfg.color_selection,
+                ansi: cfg.color_ansi,
+            },
+            shapes: HashMap::new(),
+        };
+        r.apply_overrides();
+        Some(r)
+    }
+
+    fn apply_overrides(&mut self) {
+        if let Some(v) = self.overrides.fg {
+            self.theme.fg = v;
+        }
+        if let Some(v) = self.overrides.bg {
+            self.theme.bg = v;
+        }
+        if let Some(v) = self.overrides.cursor {
+            self.theme.cursor = v;
+        }
+        if let Some(v) = self.overrides.selection {
+            self.theme.selection = v;
+        }
+        for (i, v) in self.overrides.ansi.iter().enumerate() {
+            if let Some(rgb) = v {
+                self.theme.palette[i] = *rgb;
+            }
+        }
     }
 
     pub fn toggle_theme(&mut self) {
@@ -303,6 +363,7 @@ impl Renderer {
         if self.theme.dark != dark {
             let alpha = self.theme.alpha;
             self.theme = Theme::new_with_scheme(alpha, dark, self.scheme);
+            self.apply_overrides();
         }
     }
 
@@ -310,6 +371,7 @@ impl Renderer {
         self.scheme = scheme;
         let (alpha, dark) = (self.theme.alpha, self.theme.dark);
         self.theme = Theme::new_with_scheme(alpha, dark, scheme);
+        self.apply_overrides();
     }
 
     pub fn cell_w(&self) -> usize {
@@ -386,7 +448,18 @@ impl Renderer {
         shaped
     }
 
-    /// Render one pane's terminal into the buffer. `pane` is the pixel rect of the pane.
+#[inline]
+fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -> u32 {
+    if packed & C_KIND_MASK == C_INDEXED {
+        let idx = (packed & 0xff) as usize;
+        if let Some(rgb) = term.palette_override[idx] {
+            return rgb;
+        }
+    }
+    theme.resolve(packed, default_rgb)
+}
+
+/// Render one pane's terminal into the buffer. `pane` is the pixel rect of the pane.
     pub fn render_pane(&mut self, buf: &mut [u32], bw: usize, bh: usize, pane: Rect, term: &Terminal, view: &View) {
         let (cw, chh) = (self.fonts.cell_w as i32, self.fonts.cell_h as i32);
         if pane.w <= 0 || pane.h <= 0 || cw <= 0 || chh <= 0 {
@@ -398,8 +471,14 @@ impl Renderer {
             return;
         }
         let clip = pane.intersect(&Rect::new(0, 0, bw as i32, bh as i32));
+        let fg_default = if term.fg_explicit { term.query_fg } else { self.theme.fg };
+        let bg_default = if term.bg_explicit { term.query_bg } else { self.theme.bg };
+        let cursor_color = term.cursor_override.unwrap_or(self.theme.cursor);
+        let selection_color = self.theme.selection;
+        let dpi = self.fonts.dpi.max(1.0);
+        let thick = dpi.round().max(1.0) as i32;
         // Pane base background with configured alpha.
-        fill_rect(buf, bw, bh, clip, pane, self.theme.bg, self.theme.alpha);
+        fill_rect(buf, bw, bh, clip, pane, bg_default, self.theme.alpha);
 
         let sb = term.scrollback.len();
         let cursor = term.cursor();
@@ -407,8 +486,6 @@ impl Renderer {
         let cursor_shape = view.cursor_style;
         let block_cursor = cursor_visible && cursor_shape == 0;
         let base_bg_alpha = self.theme.alpha;
-        let fg_default = self.theme.fg;
-        let bg_default = self.theme.bg;
 
         for y in 0..rows {
             let line_idx_signed = sb as isize - view.scroll_offset as isize + y as isize;
@@ -427,13 +504,13 @@ impl Renderer {
                 let selected = view.selection.map(|s| s.contains(line_idx, x)).unwrap_or(false);
                 let reverse = cell.attrs() & A_REVERSE != 0;
                 let (bg_rgb, bg_a) = if is_cursor {
-                    (self.theme.cursor, 255u8)
+                    (cursor_color, 255u8)
                 } else if selected {
-                    (self.theme.selection, 255)
+                    (selection_color, 255)
                 } else if reverse {
-                    (self.theme.resolve(cell.fg, fg_default), 255)
+                    (Self::resolve_term(&self.theme, term, cell.fg, fg_default), 255)
                 } else if (cell.bg & C_KIND_MASK) != C_DEFAULT {
-                    (self.theme.resolve(cell.bg, bg_default), 255)
+                    (Self::resolve_term(&self.theme, term, cell.bg, bg_default), 255)
                 } else {
                     (bg_default, base_bg_alpha)
                 };
@@ -462,12 +539,13 @@ impl Renderer {
                 let is_cursor = block_cursor && cursor.1 == y && cursor.0 == x;
                 let ch = cell.ch();
                 let attrs = cell.attrs();
-                let hidden = attrs & A_HIDDEN != 0;
+                let blink_off = attrs & A_BLINK != 0 && !view.blink_on;
+                let hidden = attrs & A_HIDDEN != 0 || blink_off;
                 let reverse = attrs & A_REVERSE != 0;
                 let mut fg_rgb = if reverse {
-                    self.theme.resolve(cell.bg, bg_default)
+                    Self::resolve_term(&self.theme, term, cell.bg, bg_default)
                 } else {
-                    self.theme.resolve(cell.fg, fg_default)
+                    Self::resolve_term(&self.theme, term, cell.fg, fg_default)
                 };
                 if attrs & A_DIM != 0 && !reverse {
                     fg_rgb = dim(fg_rgb);
@@ -479,15 +557,18 @@ impl Renderer {
 
                 if cell.is_wide() {
                     if !hidden && !ch.is_whitespace() {
-                        let (fk, gid) = self.fonts.resolve(Self::style_of(attrs), ch);
+                        let style = Self::style_of(attrs);
+                        let (fk, gid) = self.fonts.resolve(style, ch);
+                        let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
                         let g = self.fonts.glyph(fk, gid);
-                        blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
+                        let cell_clip = if fk >= 4 { clip.intersect(&Rect::new(cell_x, row_y, cw * 2, chh)) } else { clip };
+                        blend_glyph_ex(buf, bw, bh, cell_clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb, synth, dpi);
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
-                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - 2, cw * 2, 1), fg_rgb, 255);
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, cw * 2, thick), fg_rgb, 255);
                     }
                     if attrs & A_STRIKE != 0 && !is_cursor {
-                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw * 2, 1), fg_rgb, 255);
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw * 2, thick), fg_rgb, 255);
                     }
                     x += 2;
                     continue;
@@ -503,14 +584,16 @@ impl Renderer {
                 if is_cursor || reverse {
                     if !ch.is_whitespace() {
                         let (fk, gid) = self.fonts.resolve(style, ch);
+                        let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
                         let g = self.fonts.glyph(fk, gid);
-                        blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
+                        let cell_clip = if fk >= 4 { clip.intersect(&Rect::new(cell_x, row_y, cw, chh)) } else { clip };
+                        blend_glyph_ex(buf, bw, bh, cell_clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb, synth, dpi);
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
-                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - 2, cw, 1), fg_rgb, 255);
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, cw, thick), fg_rgb, 255);
                     }
                     if attrs & A_STRIKE != 0 && !is_cursor {
-                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw, 1), fg_rgb, 255);
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw, thick), fg_rgb, 255);
                     }
                     x += 1;
                     continue;
@@ -530,10 +613,13 @@ impl Renderer {
                             break;
                         }
                         let ca = c.attrs();
-                        if ca & (A_HIDDEN | A_REVERSE) != 0 || Self::style_of(ca) != style {
+                        if ca & (A_HIDDEN | A_REVERSE) != 0
+                            || (ca & A_BLINK != 0 && !view.blink_on)
+                            || Self::style_of(ca) != style
+                        {
                             break;
                         }
-                        let mut c_fg = self.theme.resolve(c.fg, fg_default);
+                        let mut c_fg = Self::resolve_term(&self.theme, term, c.fg, fg_default);
                         if ca & A_DIM != 0 {
                             c_fg = dim(c_fg);
                         }
@@ -557,6 +643,7 @@ impl Renderer {
 
                 if rx - run_start >= 2 {
                     let shaped = self.shape(style, &run_text);
+                    let synth = self.fonts.synthetic(style);
                     let cw_i = cw as i32;
                     for sg in &shaped.glyphs {
                         let g = self.fonts.glyph(style, sg.gid);
@@ -565,22 +652,24 @@ impl Renderer {
                         }
                         let pen_x = cell_x + sg.cell as i32 * cw_i + sg.x_off.round() as i32;
                         let pen_y = (baseline_y as f32 - sg.y).round() as i32;
-                        blend_glyph(buf, bw, bh, clip, pen_x + g.left, pen_y + g.top, g, fg_rgb);
+                        blend_glyph_ex(buf, bw, bh, clip, pen_x + g.left, pen_y + g.top, g, fg_rgb, synth, dpi);
                     }
                 } else if !ch.is_whitespace() {
                     let (fk, gid) = self.fonts.resolve(style, ch);
+                    let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
                     let g = self.fonts.glyph(fk, gid);
-                    blend_glyph(buf, bw, bh, clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb);
+                    let cell_clip = if fk >= 4 { clip.intersect(&Rect::new(cell_x, row_y, cw, chh)) } else { clip };
+                    blend_glyph_ex(buf, bw, bh, cell_clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb, synth, dpi);
                 }
 
                 // Decoration lines across the run.
                 let end_x = pane.x + rx as i32 * cw;
                 if attrs & A_UNDERLINE != 0 {
-                    fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - 2, end_x - cell_x, 1), fg_rgb, 255);
+                    fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, end_x - cell_x, thick), fg_rgb, 255);
                 }
                 if attrs & A_STRIKE != 0 {
                     let sy = row_y + chh * 45 / 100;
-                    fill_rect(buf, bw, bh, clip, Rect::new(cell_x, sy, end_x - cell_x, 1), fg_rgb, 255);
+                    fill_rect(buf, bw, bh, clip, Rect::new(cell_x, sy, end_x - cell_x, thick), fg_rgb, 255);
                 }
                 x = rx.max(x + 1);
             }
@@ -589,10 +678,11 @@ impl Renderer {
                 let wide = line.get(cursor.0).map(|c| c.is_wide()).unwrap_or(false);
                 if cursor_shape == 1 {
                     let w = if wide { cw * 2 } else { cw };
-                    fill_rect(buf, bw, bh, clip, Rect::new(cx, row_y + chh - 2, w, 2), self.theme.cursor, 255);
+                    let cthick = ((2.0 * dpi).round() as i32).max(2);
+                    fill_rect(buf, bw, bh, clip, Rect::new(cx, row_y + chh - cthick, w, cthick), cursor_color, 255);
                 } else {
-                    let barw = (cw / 6).max(1);
-                    fill_rect(buf, bw, bh, clip, Rect::new(cx, row_y, barw, chh), self.theme.cursor, 255);
+                    let barw = ((cw as f32 / 6.0).round() as i32).max(1);
+                    fill_rect(buf, bw, bh, clip, Rect::new(cx, row_y, barw, chh), cursor_color, 255);
                 }
             }
         }
@@ -611,15 +701,25 @@ impl Renderer {
         style: u8,
         rgb: u32,
     ) -> i32 {
+        use unicode_width::UnicodeWidthChar;
         let cw = self.fonts.cell_w as i32;
+        let chh = self.fonts.cell_h as i32;
+        let top = baseline_y - self.fonts.baseline;
         let mut pen = x;
         for c in text.chars() {
+            let w = c.width().unwrap_or(0) as i32;
+            if w == 0 {
+                continue;
+            }
             if !c.is_whitespace() {
                 let (fk, gid) = self.fonts.resolve(style, c);
+                let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
+                let dpi = self.fonts.dpi.max(1.0);
                 let g = self.fonts.glyph(fk, gid);
-                blend_glyph(buf, bw, bh, clip, pen + g.left, baseline_y + g.top, g, rgb);
+                let cell_clip = clip.intersect(&Rect::new(pen, top, cw * w, chh));
+                blend_glyph_ex(buf, bw, bh, cell_clip, pen + g.left, baseline_y + g.top, g, rgb, synth, dpi);
             }
-            pen += cw;
+            pen += cw * w;
         }
         pen
     }
@@ -633,7 +733,7 @@ fn dim(rgb: u32) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blend_glyph(
+fn blend_glyph_ex(
     buf: &mut [u32],
     bw: usize,
     bh: usize,
@@ -642,6 +742,27 @@ fn blend_glyph(
     y0: i32,
     g: &font::RasterGlyph,
     fg_rgb: u32,
+    synth: (bool, bool),
+    dpi: f32,
+) {
+    blend_glyph_inner(buf, bw, bh, clip, x0, y0, g, fg_rgb, synth.1);
+    if synth.0 {
+        let off = dpi.round().max(1.0) as i32;
+        blend_glyph_inner(buf, bw, bh, clip, x0 + off, y0, g, fg_rgb, synth.1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_glyph_inner(
+    buf: &mut [u32],
+    bw: usize,
+    bh: usize,
+    clip: Rect,
+    x0: i32,
+    y0: i32,
+    g: &font::RasterGlyph,
+    fg_rgb: u32,
+    italic: bool,
 ) {
     if g.w == 0 || g.h == 0 {
         return;
@@ -653,12 +774,13 @@ fn blend_glyph(
         }
         let row = &g.cov[gy * g.w..(gy + 1) * g.w];
         let dst_row = y as usize * bw;
+        let shear = if italic { ((g.h - 1 - gy) as i32) / 5 } else { 0 };
         for gx in 0..g.w {
             let cov = row[gx] as u32;
             if cov == 0 {
                 continue;
             }
-            let x = x0 + gx as i32;
+            let x = x0 + gx as i32 + shear;
             if x < clip.x || x >= clip.x + clip.w || x < 0 || x >= bw as i32 {
                 continue;
             }
@@ -724,6 +846,7 @@ mod tests {
             scroll_offset: 0,
             selection: Some(Selection::ordered((0, 1), (1, 4))),
             cursor_style: 0,
+            blink_on: true,
         };
         let pane = Rect::new(0, 0, bw as i32, bh as i32);
         r.render_pane(&mut buf, bw, bh, pane, &term, &view);
