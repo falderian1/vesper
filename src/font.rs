@@ -1,10 +1,12 @@
 //! Font loading (mmap, lazy faces) and glyph rasterization via ab_glyph.
 
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
+use ab_glyph::GlyphImageFormat;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
+use std::sync::OnceLock;
 
 pub const STYLE_REGULAR: u8 = 0;
 pub const STYLE_BOLD: u8 = 1;
@@ -59,11 +61,13 @@ pub struct RasterGlyph {
     pub left: i32,
     pub top: i32, // relative to baseline, negative is above
     pub cov: Vec<u8>,
+    /// Premultiplied ARGB pixels for color bitmap glyphs (emoji).
+    pub color: Option<Vec<u32>>,
 }
 
 impl RasterGlyph {
     pub fn empty() -> RasterGlyph {
-        RasterGlyph { w: 0, h: 0, left: 0, top: 0, cov: Vec::new() }
+        RasterGlyph { w: 0, h: 0, left: 0, top: 0, cov: Vec::new(), color: None }
     }
 }
 
@@ -142,6 +146,10 @@ impl FontSet {
         self.synth.get(style as usize).copied().unwrap_or((false, false))
     }
 
+    pub fn primary_path(&self) -> Option<&str> {
+        self.paths[0].as_deref()
+    }
+
     pub fn set_size(&mut self, px: f32, dpi: f32) {
         self.px = px.clamp(MIN_FONT_PX, MAX_FONT_PX);
         self.dpi = dpi;
@@ -179,12 +187,24 @@ impl FontSet {
         if self.faces[style].is_some() {
             return Some(style as u8);
         }
-        // Resolve fallbacks: bold/italic missing -> regular.
-        let mut candidates: [usize; 4] = [style, STYLE_REGULAR as usize, style, style];
+        // Resolve fallbacks: bold/italic missing -> regular (no duplicate probes).
+        let mut candidates = [usize::MAX; 4];
+        let mut n = 0usize;
+        candidates[n] = style;
+        n += 1;
         if style == STYLE_BOLD_ITALIC as usize {
-            candidates = [style, STYLE_BOLD as usize, STYLE_ITALIC as usize, STYLE_REGULAR as usize];
+            candidates[n] = STYLE_BOLD as usize;
+            n += 1;
+            candidates[n] = STYLE_ITALIC as usize;
+            n += 1;
+        }
+        if style != STYLE_REGULAR as usize {
+            candidates[n] = STYLE_REGULAR as usize;
         }
         for &s in &candidates {
+            if s >= 4 {
+                continue;
+            }
             if self.faces[s].is_some() {
                 self.record_synth(style as u8, s as u8);
                 return Some(s as u8);
@@ -255,15 +275,24 @@ impl FontSet {
         self.resolve(style, ch).0 >= 4
     }
 
-    /// Returns (font bytes, pixels per font unit) for shaping with rustybuzz.
-    pub fn shape_data(&mut self, style: u8) -> Option<(&'static [u8], f32)> {
-        let s = self.ensure_face(style)? as usize;
-        let face = self.faces[s].as_ref()?;
+    /// Returns (font bytes, pixels per font unit) for shaping a face key with rustybuzz.
+    pub fn shape_data_for(&mut self, fk: u8) -> Option<(&'static [u8], f32)> {
+        let px = self.effective_px();
+        let face = if fk < 4 {
+            let s = self.ensure_face(fk)? as usize;
+            self.faces[s].as_ref()?
+        } else {
+            let i = (fk - 4) as usize;
+            if !self.ensure_fallback(i) {
+                return None;
+            }
+            self.fallback_faces.get(i)?.as_ref()?
+        };
         let height_units = face.font.height_unscaled();
         if height_units <= 0.0 {
             return None;
         }
-        Some((face._map.slice(), self.effective_px() / height_units))
+        Some((face._map.slice(), px / height_units))
     }
 
     pub fn glyph(&mut self, font_key: u8, gid: u16) -> &RasterGlyph {
@@ -282,7 +311,58 @@ impl FontSet {
             } else {
                 self.fallback_faces.get((fk - 4) as usize).and_then(|f| f.as_ref())
             };
-            let rg = match face.and_then(|f| f.font.outline_glyph(glyph)) {
+            let raster = face.and_then(|f| {
+                let sz = self.effective_px().max(1.0) as u16;
+                f.font.glyph_raster_image2(ab_glyph::GlyphId(gid), sz)
+            });
+            let color_rg = raster.and_then(|img| {
+                if !matches!(img.format, GlyphImageFormat::Png) {
+                    return None;
+                }
+                let (iw, ih, rgba) = decode_png_rgba(img.data)?;
+                let target_h = self.cell_h.max(1) as i32;
+                let target_w = ((iw as f32 * target_h as f32 / ih.max(1) as f32).round() as i32).max(1);
+                if target_w > 512 || target_h > 512 {
+                    return None;
+                }
+                let mut px = vec![0u32; (target_w * target_h) as usize];
+                for y in 0..target_h {
+                    let fy = ((y as f32 + 0.5) * ih as f32 / target_h as f32 - 0.5).max(0.0);
+                    let y0 = (fy.floor() as usize).min(ih - 1);
+                    let y1 = (y0 + 1).min(ih - 1);
+                    let wy = fy - fy.floor();
+                    for x in 0..target_w {
+                        let fx = ((x as f32 + 0.5) * iw as f32 / target_w as f32 - 0.5).max(0.0);
+                        let x0 = (fx.floor() as usize).min(iw - 1);
+                        let x1 = (x0 + 1).min(iw - 1);
+                        let wx = fx - fx.floor();
+                        let sample = |sx: usize, sy: usize| -> [f32; 4] {
+                            let i = (sy * iw + sx) * 4;
+                            [rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32, rgba[i + 3] as f32]
+                        };
+                        let p00 = sample(x0, y0);
+                        let p10 = sample(x1, y0);
+                        let p01 = sample(x0, y1);
+                        let p11 = sample(x1, y1);
+                        let mut c = [0f32; 4];
+                        for k in 0..4 {
+                            let top = p00[k] + (p10[k] - p00[k]) * wx;
+                            let bot = p01[k] + (p11[k] - p01[k]) * wx;
+                            c[k] = (top + (bot - top) * wy).round().clamp(0.0, 255.0);
+                        }
+                        let (r, g, b, a) = (c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32);
+                        let pr = (r * a + 127) / 255;
+                        let pg = (g * a + 127) / 255;
+                        let pb = (b * a + 127) / 255;
+                        px[(y as usize) * target_w as usize + x as usize] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                    }
+                }
+                Some(RasterGlyph { w: target_w as usize, h: target_h as usize, left: 0, top: -(self.baseline), cov: Vec::new(), color: Some(px) })
+            });
+            let rg = if let Some(rg) = color_rg {
+                rg
+            } else {
+            match face.and_then(|f| f.font.outline_glyph(glyph)) {
                 Some(outlined) => {
                     let b = outlined.px_bounds();
                     let w = b.width() as usize;
@@ -299,10 +379,11 @@ impl FontSet {
                                 cov[y * w + x] = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                             }
                         });
-                        RasterGlyph { w, h, left, top, cov }
+                        RasterGlyph { w, h, left, top, cov, color: None }
                     }
                 }
                 None => RasterGlyph::empty(),
+            }
             };
             if self.cache.len() >= 4096 {
                 self.cache.clear();
@@ -366,12 +447,159 @@ fn all_font_files() -> Vec<String> {
     out
 }
 
+#[derive(Clone)]
+pub struct FontChoice {
+    pub name: String,
+    pub path: String,
+}
+
+pub fn font_label(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+    let base = stem.split('-').next().unwrap_or(stem);
+    let chars: Vec<char> = base.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).map(|n| n.is_lowercase()).unwrap_or(false);
+            if prev.is_lowercase() || prev.is_ascii_digit() || next_lower {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn has_mono_hint(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    [
+        "mono", "code", "fixed", "console", "courier", "hack", "iosevka", "terminus",
+        "inconsolata", "pragmata", "menlo", "consolas", "cascadia", "caskaydia", "anonymous",
+        "andale", "typewriter",
+    ]
+    .iter()
+    .any(|k| name.contains(k))
+}
+
+fn is_monospace(path: &str) -> bool {
+    if !has_mono_hint(path) {
+        return false;
+    }
+    let Some(map) = Mapping::open(path) else { return false };
+    let bytes = map.slice();
+    let Ok(font) = FontRef::try_from_slice(bytes) else { return false };
+    let scaled = font.as_scaled(PxScale::from(32.0));
+    let mut min = f32::MAX;
+    let mut max = 0.0f32;
+    let mut n = 0;
+    for ch in ['i', 'M', 'W', 'm', '0', '@', '.', '1'] {
+        let gid = scaled.glyph_id(ch);
+        if gid.0 == 0 {
+            continue;
+        }
+        let a = scaled.h_advance(gid);
+        if a > 0.0 {
+            min = min.min(a);
+            max = max.max(a);
+            n += 1;
+        }
+    }
+    n >= 4 && max > 0.0 && max - min <= 0.5
+}
+
+fn is_regular_face(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let styles = [
+        "bold", "italic", "oblique", "light", "thin", "medium", "semibold", "extrabold",
+        "black", "heavy", "condensed", "expanded",
+    ];
+    !styles.iter().any(|s| file.contains(s))
+}
+
+pub fn mono_fonts() -> &'static [FontChoice] {
+    static CACHE: OnceLock<Vec<FontChoice>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map: HashMap<String, (bool, FontChoice)> = HashMap::new();
+        for path in all_font_files() {
+            if !is_monospace(&path) {
+                continue;
+            }
+            let name = font_label(&path);
+            if name.is_empty() {
+                continue;
+            }
+            let regular = is_regular_face(&path);
+            let key = name.to_ascii_lowercase();
+            let replace = match map.get(&key) {
+                Some((was_regular, _)) => regular && !*was_regular,
+                None => true,
+            };
+            if replace {
+                map.insert(key, (regular, FontChoice { name, path }));
+            }
+        }
+        let mut out: Vec<FontChoice> = map.into_values().map(|(_, c)| c).collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        out
+    })
+}
+
+fn decode_png_rgba(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    use png::{ColorType, Transformations};
+    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
+    dec.set_transformations(Transformations::normalize_to_color8());
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let (w, h) = (info.width as usize, info.height as usize);
+    let mut out = vec![0u8; w * h * 4];
+    match info.color_type {
+        ColorType::Rgba => out.copy_from_slice(bytes),
+        ColorType::Rgb => {
+            for i in 0..w * h {
+                out[i * 4] = bytes[i * 3];
+                out[i * 4 + 1] = bytes[i * 3 + 1];
+                out[i * 4 + 2] = bytes[i * 3 + 2];
+                out[i * 4 + 3] = 255;
+            }
+        }
+        ColorType::GrayscaleAlpha => {
+            for i in 0..w * h {
+                let g = bytes[i * 2];
+                out[i * 4] = g;
+                out[i * 4 + 1] = g;
+                out[i * 4 + 2] = g;
+                out[i * 4 + 3] = bytes[i * 2 + 1];
+            }
+        }
+        ColorType::Grayscale => {
+            for i in 0..w * h {
+                let g = bytes[i];
+                out[i * 4] = g;
+                out[i * 4 + 1] = g;
+                out[i * 4 + 2] = g;
+                out[i * 4 + 3] = 255;
+            }
+        }
+        _ => return None,
+    }
+    Some((w, h, out))
+}
+
 fn resolve_fallbacks(primary: &[Option<String>; 4]) -> Vec<String> {
     let prim = primary[0].as_deref().unwrap_or("");
     let files = all_font_files();
     let mut candidates: Vec<String> = Vec::new();
     let needles = [
-        "notosanssymbols2", "notosanssymbols", "caskaydiacoven", "notosanscjk", "notosansmonocjk",
+        "notocoloremoji", "notosanssymbols2", "notosanssymbols", "caskaydiacoven", "notosanscjk", "notosansmonocjk",
         "notosanssc", "notosanstc", "notosansjp", "notosanskr", "droidsansfallback",
         "wqy-zenhei", "wqy-microhei", "unifont", "notosans-", "dejavusansmono", "liberationmono",
     ];
@@ -410,6 +638,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn font_label_strips_style_and_spaces_camel() {
+        assert_eq!(font_label("/x/DejaVuSansMono-Oblique.ttf"), "Deja Vu Sans Mono");
+        assert_eq!(font_label("/x/JetBrainsMono-Regular.ttf"), "Jet Brains Mono");
+        assert_eq!(font_label("/x/Hack-Regular.ttf"), "Hack");
+    }
+
+    #[test]
+    fn mono_font_listing_is_sorted_and_existing() {
+        let choices = mono_fonts();
+        for pair in choices.windows(2) {
+            assert!(pair[0].name.to_ascii_lowercase() <= pair[1].name.to_ascii_lowercase());
+        }
+        for c in choices {
+            assert!(!c.name.is_empty());
+            assert!(std::path::Path::new(&c.path).exists());
+        }
+    }
+
+    #[test]
+    fn color_emoji_if_installed() {
+        let Some(mut fs) = FontSet::new(15.5, 1.0, None) else { return };
+        if !fs.fallback_paths.iter().any(|p| p.to_ascii_lowercase().contains("coloremoji")) {
+            return;
+        }
+        let (fk, gid) = fs.resolve(STYLE_REGULAR, '\u{1F600}');
+        if gid == 0 {
+            return;
+        }
+        let has_color = fs.glyph(fk, gid).color.is_some();
+        assert!(has_color, "color emoji glyph should decode to bitmap");
+    }
+
+    #[test]
     fn symbol_fallback_if_installed() {
         let Some(mut fs) = FontSet::new(15.5, 1.0, None) else { return };
         let has_symbols2 = fs.fallback_paths.iter().any(|p| p.contains("NotoSansSymbols2"));
@@ -428,7 +689,6 @@ mod tests {
 }
 
 fn find_in_dir_for_family(files: &[String], family: &str) -> [Option<String>; 4] {
-    let styles = ["regular", "bold", "italic", "bolditalic"];
     let mut found: [Option<String>; 4] = [None, None, None, None];
     for f in files {
         let name = f.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
@@ -457,7 +717,6 @@ fn find_in_dir_for_family(files: &[String], family: &str) -> [Option<String>; 4]
             }
         }
     }
-    let _ = styles;
     found
 }
 
@@ -538,7 +797,7 @@ impl FontSet {
             }
         }
         let mut cache = HashMap::new();
-        cache.insert((0u8, 0u16), RasterGlyph { w, h, left: 0, top: -(h as i32) + 1, cov });
+        cache.insert((0u8, 0u16), RasterGlyph { w, h, left: 0, top: -(h as i32) + 1, cov, color: None });
         FontSet {
             px: 16.0,
             dpi: 1.0,

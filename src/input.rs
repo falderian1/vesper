@@ -11,6 +11,7 @@ use std::os::fd::AsRawFd;
 pub struct Keyboard {
     ctx: Context,
     state: Option<State>,
+    us_state: Option<State>,
     pending_keymap: Option<(OwnedFd, u32)>,
     pending_mods: Option<(u32, u32, u32, u32)>,
     raw_mods: u32,
@@ -24,6 +25,7 @@ pub struct Keyboard {
 #[derive(Clone, Debug, Default)]
 pub struct KeyEvent {
     pub keysym: u32,
+    pub base_keysym: u32,
     pub utf8: String,
     pub ctrl: bool,
     pub alt: bool,
@@ -37,6 +39,53 @@ pub struct KeyModes {
     pub newline_mode: bool,
     pub kitty_flags: u32,
     pub app_keypad: bool,
+    pub modify_other_keys: u8,
+}
+
+fn build_us_state() -> Option<State> {
+    // `self.ctx` disables default XKB includes for lazy loading; compiling a
+    // keymap by name needs a regular context.
+    let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
+    Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+        .map(|km| State::new(&km))
+}
+
+#[cfg(test)]
+pub(crate) fn test_keyboard(layout: &str) -> Option<Keyboard> {
+    let ctx = Context::new(xkb::CONTEXT_NO_FLAGS);
+    let km = Keymap::new_from_names(&ctx, "evdev", "pc105", layout, "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)?;
+    Some(Keyboard {
+        ctx,
+        state: Some(State::new(&km)),
+        us_state: build_us_state(),
+        pending_keymap: None,
+        pending_mods: None,
+        raw_mods: 0,
+        dead: None,
+        locale: "C.UTF-8".into(),
+        compose: None,
+        rate: 25,
+        delay: 600,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_us_keycode_for(keysym: u32) -> Option<u32> {
+    static MAP: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let Some(us) = build_us_state() else { return Vec::new() };
+        (0u32..=255)
+            .filter_map(|ev| {
+                let sym = us.key_get_one_sym(xkb::Keycode::new(ev + 8)).raw();
+                (sym != 0).then_some((sym, ev))
+            })
+            .collect()
+    });
+    let lower = |k: u32| if (0x41..=0x5a).contains(&k) { k + 32 } else { k };
+    let want = lower(keysym);
+    map.iter()
+        .find(|(sym, _)| lower(*sym) == want)
+        .map(|(_, ev)| *ev)
 }
 
 impl Keyboard {
@@ -53,6 +102,7 @@ impl Keyboard {
         Keyboard {
             ctx,
             state: None,
+            us_state: None,
             pending_keymap: None,
             pending_mods: None,
             raw_mods: 0,
@@ -114,6 +164,9 @@ impl Keyboard {
                 st.update_mask(d, l, lo, 0, 0, g);
             }
             self.state = Some(st);
+            // US layout state used only as a layout-independent fallback for
+            // shortcuts (Ctrl/Alt+key keeps working when the active group differs).
+            self.us_state = build_us_state();
         }
     }
 
@@ -149,10 +202,17 @@ impl Keyboard {
         let keycode = xkb::Keycode::new(evdev_key + 8);
         let Some(state) = self.state.as_mut() else { return KeyEvent::default() };
         let ks = state.key_get_one_sym(keycode).raw();
+        let base_ks = self
+            .us_state
+            .as_ref()
+            .map(|us| us.key_get_one_sym(keycode).raw())
+            .filter(|k| *k != 0)
+            .unwrap_or(ks);
         let raw_utf8 = if pressed { state.key_get_utf8(keycode) } else { String::new() };
         let active = |n: &str| state.mod_name_is_active(n, STATE_MODS_EFFECTIVE);
         let mut ev = KeyEvent {
             keysym: ks,
+            base_keysym: base_ks,
             utf8: raw_utf8.clone(),
             ctrl: active("Control") || active("Ctrl"),
             alt: active("Alt") || active("Mod1"),
@@ -169,8 +229,14 @@ impl Keyboard {
                 ev.utf8.clear();
                 return ev;
             }
-            if let Some(d) = self.dead.take() {
+            if let Some(d) = self.dead {
                 let base = raw_utf8.chars().next();
+                // Modifier-only presses or Ctrl/Alt chords don't consume a pending
+                // dead key: keep it armed for the next printable key.
+                if is_modifier_keysym(ks) || (base.is_none() && (ev.ctrl || ev.alt)) {
+                    return ev;
+                }
+                self.dead = None;
                 let mut composed = None;
                 if let Some(cs) = self.ensure_compose() {
                     cs.reset();
@@ -199,6 +265,11 @@ impl Keyboard {
                         ev.keysym = accent as u32;
                         ev.utf8 = format!("{}{}", accent, base);
                     }
+                } else {
+                    // Non-composable non-modifier key: emit the spacing accent.
+                    let accent = dead_spacing(d).unwrap_or(' ');
+                    ev.keysym = accent as u32;
+                    ev.utf8 = accent.to_string();
                 }
                 return ev;
             }
@@ -251,6 +322,10 @@ fn dead_spacing(dead: u32) -> Option<char> {
         x if x == KEY_dead_horn => Some('̛'),
         _ => None,
     }
+}
+
+fn is_modifier_keysym(ks: u32) -> bool {
+    (0xffe1..=0xffee).contains(&ks) || ks == KEY_ISO_Level3_Shift || ks == KEY_Mode_switch
 }
 
 fn is_dead_key(ks: u32) -> bool {
@@ -453,9 +528,32 @@ pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
     if let Some(seq) = encode_kitty(ev, modes) {
         return seq;
     }
-    let cursor = |normal: &[u8], app: &[u8]| -> Vec<u8> {
-        if modes.app_cursor { app.to_vec() } else { normal.to_vec() }
+    let mod_num = 1 + ev.shift as u32 + 2 * ev.alt as u32 + 4 * ev.ctrl as u32;
+    let cursor = |ch: char| -> Vec<u8> {
+        if mod_num > 1 {
+            format!("\x1b[1;{}{}", mod_num, ch).into_bytes()
+        } else if modes.app_cursor {
+            format!("\x1bO{}", ch).into_bytes()
+        } else {
+            format!("\x1b[{}", ch).into_bytes()
+        }
     };
+    let tilde = |code: u32| -> Vec<u8> {
+        if mod_num > 1 {
+            format!("\x1b[{};{}~", code, mod_num).into_bytes()
+        } else {
+            format!("\x1b[{}~", code).into_bytes()
+        }
+    };
+    // xterm modifyOtherKeys format 2: CSI 27 ; mods ; codepoint ~ for modified keys.
+    if modes.modify_other_keys != 0 && (ev.ctrl || ev.alt) && !ev.utf8.is_empty() {
+        if let Some(ch) = ev.utf8.chars().next() {
+            if !ch.is_control() {
+                let mods = 1 + ev.shift as u32 + 2 * ev.alt as u32 + 4 * ev.ctrl as u32;
+                return format!("\x1b[27;{};{}~", mods, ch as u32).into_bytes();
+            }
+        }
+    }
     // Application keypad mode (DECPAM/DECKPAM): numeric keypad transmits SS3 sequences.
     if modes.app_keypad && !ev.ctrl && !ev.alt && !ev.shift {
         let kp = match ks {
@@ -463,7 +561,7 @@ pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
             KEY_KP_3 => Some(b's'), KEY_KP_4 => Some(b't'), KEY_KP_5 => Some(b'u'),
             KEY_KP_6 => Some(b'v'), KEY_KP_7 => Some(b'w'), KEY_KP_8 => Some(b'x'),
             KEY_KP_9 => Some(b'y'),
-            KEY_KP_Decimal => Some(b'n'), KEY_KP_Separator => Some(b'o'),
+            KEY_KP_Decimal => Some(b'n'), KEY_KP_Separator => Some(b'l'),
             KEY_KP_Add => Some(b'k'), KEY_KP_Subtract => Some(b'm'),
             KEY_KP_Multiply => Some(b'j'), KEY_KP_Divide => Some(b'o'),
             KEY_KP_Enter => Some(b'M'),
@@ -474,37 +572,37 @@ pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
         }
     }
     let mut seq: Vec<u8> = if is(ks, KEY_Up) {
-        cursor(b"\x1b[A", b"\x1bOA")
+        cursor('A')
     } else if is(ks, KEY_Down) {
-        cursor(b"\x1b[B", b"\x1bOB")
+        cursor('B')
     } else if is(ks, KEY_Right) {
-        cursor(b"\x1b[C", b"\x1bOC")
+        cursor('C')
     } else if is(ks, KEY_Left) {
-        cursor(b"\x1b[D", b"\x1bOD")
+        cursor('D')
     } else if is(ks, KEY_Home) {
-        cursor(b"\x1b[H", b"\x1bOH")
+        cursor('H')
     } else if is(ks, KEY_End) {
-        cursor(b"\x1b[F", b"\x1bOF")
+        cursor('F')
     } else if is(ks, KEY_Page_Up) || is(ks, KEY_KP_Page_Up) {
-        b"\x1b[5~".to_vec()
+        tilde(5)
     } else if is(ks, KEY_Page_Down) || is(ks, KEY_KP_Page_Down) {
-        b"\x1b[6~".to_vec()
+        tilde(6)
     } else if is(ks, KEY_Insert) || is(ks, KEY_KP_Insert) {
-        b"\x1b[2~".to_vec()
+        tilde(2)
     } else if is(ks, KEY_Delete) || is(ks, KEY_KP_Delete) {
-        b"\x1b[3~".to_vec()
+        tilde(3)
     } else if is(ks, KEY_KP_Up) {
-        cursor(b"\x1b[A", b"\x1bOA")
+        cursor('A')
     } else if is(ks, KEY_KP_Down) {
-        cursor(b"\x1b[B", b"\x1bOB")
+        cursor('B')
     } else if is(ks, KEY_KP_Right) {
-        cursor(b"\x1b[C", b"\x1bOC")
+        cursor('C')
     } else if is(ks, KEY_KP_Left) {
-        cursor(b"\x1b[D", b"\x1bOD")
+        cursor('D')
     } else if is(ks, KEY_KP_Home) {
-        cursor(b"\x1b[H", b"\x1bOH")
+        cursor('H')
     } else if is(ks, KEY_KP_End) {
-        cursor(b"\x1b[F", b"\x1bOF")
+        cursor('F')
     } else if is(ks, KEY_BackSpace) {
         if ev.ctrl {
             vec![0x08]
@@ -641,6 +739,7 @@ mod tests {
         Keyboard {
             ctx,
             state: Some(State::new(&km)),
+            us_state: build_us_state(),
             pending_keymap: None,
             pending_mods: None,
             raw_mods: 0,
@@ -652,7 +751,11 @@ mod tests {
         }
     }
 
-    const MODES: KeyModes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0, app_keypad: false };
+    fn layout_keyboard(layout: &str) -> Option<Keyboard> {
+        test_keyboard(layout)
+    }
+
+    const MODES: KeyModes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0, app_keypad: false, modify_other_keys: 0 };
 
     #[test]
     fn typing_and_modifiers() {
@@ -685,6 +788,31 @@ mod tests {
     }
 
     #[test]
+    fn us_layout_fallback_compiles_without_default_includes() {
+        let Some(us) = build_us_state() else { return };
+        let sym = us.key_get_one_sym(xkb::Keycode::new(20 + 8)).raw();
+        assert!(sym == 't' as u32 || sym == 'T' as u32, "sym {:x}", sym);
+    }
+
+    #[test]
+    fn ru_layout_ctrl_shift_v_keeps_us_base_keysym() {
+        let Some(mut kb) = layout_keyboard("us,ru") else { return };
+        // Shift+Ctrl held, active group switched to Russian (group 1).
+        kb.update_mods(5, 0, 0, 1);
+        let ev = kb.key_event(47, true); // physical KEY_V
+        assert!(ev.ctrl && ev.shift);
+        assert_ne!(ev.keysym, 'v' as u32, "keysym unexpectedly US");
+        assert_eq!(ev.base_keysym, 'v' as u32);
+    }
+
+    #[test]
+    fn modify_other_keys_encoding() {
+        let ev = KeyEvent { keysym: 'a' as u32, base_keysym: 'a' as u32, utf8: "a".into(), ctrl: true, ..Default::default() };
+        let modes = KeyModes { modify_other_keys: 2, ..MODES };
+        assert_eq!(encode_key(&ev, modes), b"\x1b[27;5;97~");
+    }
+
+    #[test]
     fn mouse_encodings() {
         assert_eq!(encode_mouse_sgr(0, 5, 3, false), b"\x1b[<0;5;3M");
         assert_eq!(encode_mouse_sgr(0, 5, 3, true), b"\x1b[<0;5;3m");
@@ -702,7 +830,7 @@ mod tests {
     #[test]
     fn kitty_keyboard_encoding() {
         let mut kb = us_keyboard();
-        let kitty = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 1, app_keypad: false };
+        let kitty = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 1, app_keypad: false, ..MODES };
         kb.update_mods(5, 0, 0, 0);
         let c = kb.key_event(46, true);
         assert_eq!(encode_key(&c, kitty), b"\x1b[99;6u");
@@ -759,13 +887,13 @@ mod tests {
 
     #[test]
     fn kitty_events_alt_and_app_keypad() {
-        let events = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 2, app_keypad: false };
+        let events = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 2, app_keypad: false, ..MODES };
         let press = KeyEvent { keysym: 'a' as u32, utf8: "a".into(), ..Default::default() };
         assert_eq!(encode_key(&press, events), b"\x1b[97;1:1u");
         let release = KeyEvent { keysym: 'a' as u32, utf8: "a".into(), release: true, ..Default::default() };
         assert_eq!(encode_key(&release, events), b"\x1b[97;1:3u");
 
-        let alt_modes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 4, app_keypad: false };
+        let alt_modes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 4, app_keypad: false, ..MODES };
         let shifted = KeyEvent { keysym: 'a' as u32, utf8: "A".into(), shift: true, ..Default::default() };
         assert_eq!(encode_key(&shifted, alt_modes), b"\x1b[97:65;2u");
 

@@ -3,53 +3,10 @@
 Wayland-only terminal emulator in Rust, resource footprint first. Companion to
 `README.md`; this file records the architecture and the numbers actually measured.
 
-## Scope delivered
+## Scope
 
-- PTY + `$SHELL`, resize, 256/truecolor, SGR attrs, wide chars, alt screen, scrollback
-  byte-capped at 1 MB by default (configurable up to 64 MB), bracketed paste, DSR/DA1/DA2
-  replies, OSC 0/2/4/7/10/11/12/52/104/112, DEC 2026 synchronized output (per-pane
-  gating with 1.5 s timeout, reset on focus/tab switch), application keypad mode.
-- Regular / bold / italic / bold-italic faces, lazily loaded, ligatures via shaping;
-  synthetic bold/italic fallback when a style file is missing; recursive font discovery
-  under XDG/user/system dirs.
-- Premultiplied ARGB8888 background alpha (default 0.92); theme modes `auto` (default,
-  follows `org.freedesktop.portal.Settings` `org.freedesktop.appearance/color-scheme`
-  over raw D-Bus on the session bus, live `SettingChanged` updates, dark fallback),
-  forced `dark` / `light`, and color schemes `default`, `flexoki`, `vscode`, `kanso`
-  (dark/light palettes; `Ctrl+Shift+L` manual toggle, `Ctrl+Shift+A` auto, palette/config
-  `scheme`/`WISP_SCHEME`). Inner grid padding default 8 px, configurable via
-  `WISP_PADDING`.
-- Tabs, binary split tree, per-pane PTY and grid, focus border, tab strip (always in CSD,
-  only when >1 tab with server-side decorations), per-tab zoom, CSD minimize/maximize/
-  close buttons, title fallback (title → cwd basename → wisp), display-width tab
-  truncation/shrink. New tab on `Ctrl+Shift+T`; `Ctrl+Tab`/`Ctrl+Shift+Tab` and
-  `Alt+1..9` switch tabs; `Ctrl+Shift+PageUp/PageDown` also cycle tabs.
-  `Ctrl+Shift+Arrows` moves focus directionally. Non-ASCII whitespace is skipped like
-  ASCII space when rendering.
-- Selection (drag, double-click smart token across soft wraps, triple-click line),
-  clipboard via `wl_data_device_manager` v3 (plain copy/paste, no prompt layer),
-  primary selection via `zwp_primary_selection_device_manager_v1`
-  and middle-click paste. Search is Unicode case-insensitive across soft wraps with wide
-  cell mapping and optional all-pane/all-tab scope. Copy mode handles logical `$` ends
-  and scrolls the cursor into view; selection and scroll offset stay anchored across
-  scrollback eviction.
-- `xdg-decoration` server-side mode requested; compositor may choose client-side.
-- `wp_fractional_scale_v1` + `wp_viewporter` for fractional HiDPI (buffer at
-  `round(logical * scale)`, destination set to logical size, `buffer_scale = 1`);
-  per-output integer `wl_output.scale` tracking (surface enter/leave, output scale,
-  hotplug) fallback without fractional manager; fractional requests without viewporter
-  round to integer buffer scale. `WISP_SCALE` overrides; `alpha=255` sets opaque region.
-- Mouse reporting modes 1000/1002/1003 + SGR 1006 / legacy X10; Shift bypasses reporting;
-  wheel in alternate screen sends arrow keys when not reported.
-- Cursor shapes (`wp_cursor_shape_v1`, serial from wl_pointer.enter) and CSD edge resize
-  (`xdg_toplevel.resize` with edge bitmask).
-- Reflow: resize merges soft-wrapped rows (scrollback + main) into logical lines, re-splits
-  at the new width with wide-char boundary handling, remaps cursor, splits overflow back
-  into scrollback; alt screen is clipped, not reflowed.
-- Single thread, `poll` over Wayland fd, timerfd, optional portal D-Bus socket and one
-  PTY master per pane. The portal client in `src/syscolor.rs` speaks the D-Bus wire
-  protocol directly (SASL EXTERNAL auth, `Hello`, `AddMatch`, `Settings.Read`, parses
-  `SettingChanged`), nonblocking with decoded replies handled in the main loop.
+See `README.md` Features for the delivered scope. The sections below record the
+architecture and the numbers actually measured.
 
 ## Budget vs measured
 
@@ -87,8 +44,9 @@ Memory techniques that hold the number down:
   cached.
 - Cell = 12 bytes (`ch_attrs`, `fg`, `bg` packed colors/attrs).
 - Scrollback stored lazily as scrolled-off rows under a byte cap (evict oldest).
-- Glyph raster cache per (style, gid), capped at 4096 entries; shaping LRU capped at 256
+- Glyph raster cache per (style, gid), capped at 4096 entries; shaping cache capped at 256
   entries (cleared when full, cleared on font size change).
+- Per-row 64-bit hashes replace a full-frame shadow buffer for damage detection.
 
 ## Crates (8 direct)
 
@@ -178,9 +136,10 @@ release (no idle busy-loop). Compositors such as KWin hold the current buffer un
 next commit replaces it, so the pool rotates two live buffers (allocate another when
 the only one is busy) instead of waiting for a release before committing; the second
 buffer is trimmed after ~250 ms idle to keep idle RSS at one buffer. Stale-size buffers
-are destroyed on release. Only rows whose cells changed are repainted (per-pane dirty
-row snapshots); damage_buffer covers the changed row range, falling back to the full
-frame when layout/theme changed or damage tracking is disabled. Panes with DEC 2026
+are destroyed on release. The active frame is rasterized into a shm buffer and compared
+row-by-row against per-row hashes of the previous committed frame; damage_buffer covers
+the changed row spans, falling back to the full frame on first draw/resize. No full-frame
+shadow copy is retained. Panes with DEC 2026
 synchronized output skip their content updates for up to 1.5 s (other panes/UI keep
 drawing), then force a draw and clear the mode; focus/tab changes reset it. URL hint mode
 underlines detected URLs and draws single-cell hint badges on top (capped at 36; status
@@ -196,7 +155,7 @@ inverted glyph inside the block. Underline/strike are rects; dim scales fg by 2/
 Characters missing from the primary face resolve through
 lazy outline fallbacks (Noto Sans Symbols 2, Noto Sans Symbols, Nerd Font Mono) in wide,
 single-cell, reverse/cursor and UI paths; fallback cells break shaping runs. Uncovered
-glyphs render glyph 0 (tofu); color bitmap emoji are not supported.
+glyphs render glyph 0 (tofu); color bitmap emoji use Noto Color Emoji PNG strikes when installed.
 
 ## Event loop
 
@@ -239,7 +198,7 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
 
 ## Tests & verification
 
-- `cargo test`: 76 tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
+- `cargo test`: 100 unit + 3 CLI integration tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
   wide chars and wide-pair edit invariants (1-col insert, overwrite, ICH/DCH/ECH),
   resize/cap, reflow widening/narrowing/scrollback/cursor mapping, selection
   text/block columns and last-line trim, OSC title/52/7/10/11/4/104 palette & color
@@ -273,11 +232,12 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
 1. Fullscreen 1080p trimmed idle RSS is 11.4-11.7 MiB in the headless 1920x1080 mock
    (target <= 12 MiB met); cursor blink/active frames still transiently rotate a second
    shm buffer (HWM ~23.9 MiB), and fractional scale multiplies the buffer cost.
-2. Per-output scale tracking/transforms ignored; single `wl_output` scale used as fallback.
-3. No color/bitmap emoji, sixel/kitty graphics, or full grapheme clusters (combining
-   marks compose common pairs; ZWJ emoji sequences not stored per cell); alt screen is
-   clipped instead of reflowed. IME uses text-input-v3 when offered, preedit in status
-   bar.
+2. Per-output transform is applied via surface buffer transform; single logical scale is shared.
+3. Color bitmap emoji (Noto Color Emoji), sixel/basic kitty PNG graphics, and grapheme
+   clusters (combining/ZWJ/emoji modifiers/regional indicators) are supported; arbitrary
+   Unicode segmentation edge cases remain approximate; alt screen is clipped instead of
+   reflowed. IME uses text-input-v3 when offered, inline preedit at cursor.
+4. Config palette edits persist back to the active config file (comments preserved).
 4. Scrollback fills the 1 MB cap -> RSS grows up to +1 MiB over the idle numbers.
 5. Tab detach forks the process and runs a fresh Wayland window on the inherited panes
    (running PTYs survive), closing the old connection fd in the child rather than using

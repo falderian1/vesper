@@ -114,6 +114,44 @@ pub fn find_urls(term: &Terminal, scroll_offset: usize, rows: usize) -> Vec<UrlS
     out
 }
 
+/// Find OSC 8 hyperlink runs on the visible view.
+pub fn find_link_spans(term: &Terminal, scroll_offset: usize, rows: usize) -> Vec<UrlSpan> {
+    let sb = term.scrollback.len() as isize;
+    let off = (scroll_offset as isize).min(sb);
+    let base = sb - off;
+    let mut out = Vec::new();
+    for y in 0..rows {
+        let line = base + y as isize;
+        if line < 0 {
+            continue;
+        }
+        let Some(cells) = term.line_cells(line as usize) else { break };
+        let mut x = 0usize;
+        while x < cells.len() {
+            let id = cells[x].link;
+            if id == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x + 1 < cells.len() && cells[x + 1].link == id {
+                x += 1;
+            }
+            if let Some(uri) = term.link_uris.get(id as usize - 1) {
+                if !uri.is_empty() {
+                    out.push(UrlSpan {
+                        url: uri.clone(),
+                        start: (line as usize, start),
+                        end: (line as usize, x),
+                    });
+                }
+            }
+            x += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

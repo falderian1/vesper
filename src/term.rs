@@ -1,10 +1,10 @@
 //! Terminal state model: cell grid, VT parsing, scrollback. No I/O here.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
-// Cell layout: 12 bytes. Low 21 bits of ch_attrs hold the codepoint, upper bits attrs.
+// Cell layout: 20 bytes (5 x u32). Low 21 bits of ch_attrs hold the codepoint, upper bits attrs.
 pub const CH_MASK: u32 = 0x1F_FFFF;
 pub const A_BOLD: u32 = 1 << 21;
 pub const A_DIM: u32 = 1 << 22;
@@ -39,12 +39,14 @@ pub struct Cell {
     pub ch_attrs: u32,
     pub fg: u32,
     pub bg: u32,
+    pub link: u32,
+    pub cluster: u32,
 }
 
 impl Cell {
     #[inline]
     pub fn blank(bg: u32) -> Self {
-        Cell { ch_attrs: b' ' as u32, fg: C_DEFAULT, bg }
+        Cell { ch_attrs: b' ' as u32, fg: C_DEFAULT, bg, link: 0, cluster: 0 }
     }
     #[inline]
     pub fn ch(&self) -> char {
@@ -202,8 +204,54 @@ pub struct Terminal {
     pub title: String,
     pub replies: Vec<u8>,
     pub bell: bool,
-    pub dirty: bool,
+    /// Pending OSC 52 clipboard writes: (target, bytes). 'p' = primary, else clipboard.
+    pub clipboard_writes: Vec<(char, Vec<u8>)>,
+    /// Pending OSC 52 clipboard queries.
+    pub clipboard_queries: Vec<char>,
+    /// OSC 9 / OSC 777 desktop notifications: (title, body).
+    pub notifications: Vec<(String, String)>,
+    /// OSC 133 prompt marks (absolute history line indices).
+    pub prompt_marks: Vec<PromptMark>,
+    pub focus_report: bool,
+    pub blink_enabled: bool,
+    /// xterm modifyOtherKeys level (0 = off, 1/2 enabled).
+    pub modify_other_keys: u8,
+    /// OSC 8 hyperlink table (1-based ids stored in Cell.link).
+    pub link_uris: Vec<String>,
+    current_link: u32,
+    link_gc_at: usize,
+    /// Grapheme cluster strings referenced by Cell.cluster (1-based).
+    pub clusters: Vec<String>,
+    cluster_index: HashMap<String, u32>,
+    cluster_gc_at: usize,
+    /// wisp graphics protocol: placed images and decoded PNG payloads.
+    pub images: Vec<ImagePlacement>,
+    pub image_data: Vec<Vec<u8>>,
+    pub image_next_id: u32,
+    pub image_revision: u64,
+    dcs_kind: u8,
+    graphics_capture: Vec<u8>,
+    apc_sixel: Vec<u8>,
+    pending_esc: bool,
     last_printed: Option<Cell>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImagePlacement {
+    pub id: u32,
+    pub data_id: u32,
+    pub line: usize,
+    pub col: usize,
+    pub cell_w: usize,
+    pub cell_h: usize,
+    pub z: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PromptMark {
+    pub line: usize,
+    pub kind: char,
+    pub exit: Option<i32>,
 }
 
 impl Terminal {
@@ -244,7 +292,27 @@ impl Terminal {
             title: String::new(),
             replies: Vec::new(),
             bell: false,
-            dirty: true,
+            clipboard_writes: Vec::new(),
+            clipboard_queries: Vec::new(),
+            notifications: Vec::new(),
+            prompt_marks: Vec::new(),
+            focus_report: false,
+            blink_enabled: true,
+            modify_other_keys: 0,
+            link_uris: Vec::new(),
+            current_link: 0,
+            link_gc_at: 4096,
+            clusters: Vec::new(),
+            cluster_index: HashMap::new(),
+            cluster_gc_at: 4096,
+            images: Vec::new(),
+            image_data: Vec::new(),
+            image_next_id: 1,
+            image_revision: 0,
+            dcs_kind: 0,
+            graphics_capture: Vec::new(),
+            apc_sixel: Vec::new(),
+            pending_esc: false,
             last_printed: None,
         }
     }
@@ -280,7 +348,7 @@ impl Terminal {
     }
 
     pub fn cursor_blink(&self) -> bool {
-        matches!(self.cursor_style, 0 | 1 | 3 | 5)
+        self.blink_enabled && matches!(self.cursor_style, 0 | 1 | 3 | 5)
     }
 
     pub fn cursor_shape(&self) -> u8 {
@@ -305,7 +373,6 @@ impl Terminal {
             alt.scroll_top = 0;
             alt.scroll_bottom = alt.rows - 1;
         }
-        self.dirty = true;
     }
 
     /// Rebuild the main screen and scrollback at a new size, reflowing soft-wrapped lines.
@@ -381,6 +448,7 @@ impl Terminal {
         let cursor_source_row = sb_len + old_main.cy;
         let cursor_cx = old_main.cx;
         let cursor_active = !self.alt_active;
+        let mut row_origin: Vec<(usize, usize)> = vec![(0, 0); total_source_rows];
 
         // 1. Merge soft-wrapped rows into logical lines.
         let mut logicals: Vec<Vec<Cell>> = Vec::with_capacity(sb_len + 4);
@@ -402,6 +470,7 @@ impl Terminal {
                 }
             }
             let base = cur.len();
+            row_origin[idx] = (logicals.len(), base);
             for c in &row[..end] {
                 let mut c = *c;
                 c.ch_attrs &= !A_WRAPPED;
@@ -420,8 +489,11 @@ impl Terminal {
         // 2. Re-split logical lines at the new width.
         let mut out_rows: Vec<Vec<Cell>> = Vec::with_capacity(total_source_rows.max(new_rows));
         let mut new_cursor: Option<(usize, usize)> = None;
+        let mut logical_base: Vec<usize> = vec![0; logicals.len()];
+        let mut logical_chunks: Vec<usize> = vec![1; logicals.len()];
         for (li, line) in logicals.iter().enumerate() {
             let base_row = out_rows.len();
+            logical_base[li] = base_row;
             let mut chunk: Vec<Cell> = Vec::with_capacity(new_cols);
             let mut i = 0;
             while i < line.len() {
@@ -453,6 +525,7 @@ impl Terminal {
                 out_rows.push(chunk);
             }
             let nchunks = out_rows.len() - base_row;
+            logical_chunks[li] = nchunks.max(1);
             let wrapped_end = out_rows.len().saturating_sub(1);
             for ch in &mut out_rows[base_row..wrapped_end] {
                 if let Some(last) = ch.last_mut() {
@@ -474,6 +547,33 @@ impl Terminal {
         self.scrollback.clear();
         self.scrollback_bytes = 0;
         self.scrollback_evicted = 0;
+        // Remap prompt marks and images from old absolute rows to reflowed rows.
+        let mut row_map = vec![0usize; total_source_rows];
+        for (idx, &(li, off)) in row_origin.iter().enumerate() {
+            let base = logical_base.get(li).copied().unwrap_or(0);
+            let chunks = logical_chunks.get(li).copied().unwrap_or(1).max(1);
+            row_map[idx] = base + (off / new_cols).min(chunks - 1);
+        }
+        let mut new_marks = Vec::with_capacity(self.prompt_marks.len());
+        for mut m in self.prompt_marks.drain(..) {
+            if let Some(&nl) = row_map.get(m.line) {
+                if nl < total {
+                    m.line = nl;
+                    new_marks.push(m);
+                }
+            }
+        }
+        self.prompt_marks = new_marks;
+        let mut new_images = Vec::with_capacity(self.images.len());
+        for mut img in self.images.drain(..) {
+            if let Some(&nl) = row_map.get(img.line) {
+                if nl < total {
+                    img.line = nl;
+                    new_images.push(img);
+                }
+            }
+        }
+        self.images = new_images;
         let mut iter = out_rows.into_iter();
         for _ in 0..overflow {
             if let Some(row) = iter.next() {
@@ -529,13 +629,29 @@ impl Terminal {
 
     fn evict_scrollback(&mut self) {
         let cell = std::mem::size_of::<Cell>();
+        let mut dropped = 0usize;
         while self.scrollback_bytes > self.scrollback_cap {
             match self.scrollback.pop_front() {
                 Some(row) => {
                     self.scrollback_bytes = self.scrollback_bytes.saturating_sub(row.len() * cell);
                     self.scrollback_evicted = self.scrollback_evicted.saturating_add(1);
+                    dropped += 1;
                 }
                 None => break,
+            }
+        }
+        if dropped > 0 {
+            self.prompt_marks.retain(|m| m.line >= dropped);
+            for m in &mut self.prompt_marks {
+                m.line -= dropped;
+            }
+            let before = self.images.len();
+            self.images.retain(|img| img.line + img.cell_h > dropped);
+            for img in &mut self.images {
+                img.line = img.line.saturating_sub(dropped);
+            }
+            if self.images.len() != before {
+                self.image_revision = self.image_revision.wrapping_add(1);
             }
         }
     }
@@ -562,8 +678,159 @@ impl Terminal {
     }
 
     pub fn clear_scrollback(&mut self) {
+        let sb = self.scrollback.len();
         self.scrollback.clear();
         self.scrollback_bytes = 0;
+        if sb > 0 {
+            self.prompt_marks.retain(|m| m.line >= sb);
+            for m in &mut self.prompt_marks {
+                m.line -= sb;
+            }
+            let before = self.images.len();
+            self.images.retain(|img| img.line + img.cell_h > sb);
+            for img in &mut self.images {
+                img.line = img.line.saturating_sub(sb);
+            }
+            if self.images.len() != before {
+                self.image_revision = self.image_revision.wrapping_add(1);
+            }
+            let rows = self.rows();
+            self.prompt_sync_drop_below(rows);
+        }
+    }
+
+    /// Keep only prompt marks on visible rows after scrollback trimming.
+    fn prompt_sync_drop_below(&mut self, rows: usize) {
+        // Marks past the visible screen have no backing line; retain none beyond history+screen.
+        self.prompt_marks.retain(|m| m.line < rows);
+    }
+
+    pub fn reset_full(&mut self) {
+        let (cols, rows, cap) = (self.cols(), self.rows(), self.scrollback_cap);
+        *self = Terminal::new(cols, rows, cap);
+    }
+
+    pub fn cluster_text(&self, cell: &Cell) -> String {
+        if cell.cluster != 0 {
+            if let Some(s) = self.clusters.get(cell.cluster as usize - 1) {
+                return s.clone();
+            }
+        }
+        cell.ch().to_string()
+    }
+
+    pub fn link_at(&self, line: usize, col: usize) -> Option<&str> {
+        let cells = self.line_cells(line)?;
+        let id = cells.get(col)?.link;
+        if id == 0 { None } else { self.link_uris.get(id as usize - 1).map(|s| s.as_str()) }
+    }
+
+    fn cluster_id_for(&mut self, text: String) -> u32 {
+        if self.clusters.len() >= self.cluster_gc_at {
+            self.prune_clusters();
+            self.cluster_gc_at = (self.clusters.len() * 2).max(4096);
+        }
+        if let Some(&id) = self.cluster_index.get(&text) {
+            return id;
+        }
+        let id = self.clusters.len() as u32 + 1;
+        self.cluster_index.insert(text.clone(), id);
+        self.clusters.push(text);
+        id
+    }
+
+    fn prune_clusters(&mut self) {
+        let count = self.clusters.len();
+        if count == 0 {
+            return;
+        }
+        let mut map = vec![0u32; count + 1];
+        let mut new: Vec<String> = Vec::new();
+        let remap_cells = |cells: &mut [Cell], clusters: &mut Vec<String>, map: &mut [u32], new: &mut Vec<String>| {
+            for cell in cells {
+                let id = cell.cluster as usize;
+                if id == 0 || id > count {
+                    cell.cluster = 0;
+                    continue;
+                }
+                if map[id] == 0 {
+                    map[id] = new.len() as u32 + 1;
+                    new.push(std::mem::take(&mut clusters[id - 1]));
+                }
+                cell.cluster = map[id];
+            }
+        };
+        remap_cells(&mut self.main.cells, &mut self.clusters, &mut map, &mut new);
+        if let Some(alt) = self.alt.as_mut() {
+            remap_cells(&mut alt.cells, &mut self.clusters, &mut map, &mut new);
+        }
+        for row in self.scrollback.iter_mut() {
+            remap_cells(row, &mut self.clusters, &mut map, &mut new);
+        }
+        self.clusters = new;
+        self.cluster_index = self.clusters.iter().enumerate().map(|(i, s)| (s.clone(), i as u32 + 1)).collect();
+    }
+
+    fn prune_links(&mut self) {
+        let count = self.link_uris.len();
+        if count == 0 {
+            return;
+        }
+        let mut map = vec![0u32; count + 1];
+        let mut new: Vec<String> = Vec::new();
+        let remap_cells = |cells: &mut [Cell], links: &mut Vec<String>, map: &mut [u32], new: &mut Vec<String>| {
+            for cell in cells {
+                let id = cell.link as usize;
+                if id == 0 || id > count {
+                    cell.link = 0;
+                    continue;
+                }
+                if map[id] == 0 {
+                    map[id] = new.len() as u32 + 1;
+                    new.push(std::mem::take(&mut links[id - 1]));
+                }
+                cell.link = map[id];
+            }
+        };
+        remap_cells(&mut self.main.cells, &mut self.link_uris, &mut map, &mut new);
+        if let Some(alt) = self.alt.as_mut() {
+            remap_cells(&mut alt.cells, &mut self.link_uris, &mut map, &mut new);
+        }
+        for row in self.scrollback.iter_mut() {
+            remap_cells(row, &mut self.link_uris, &mut map, &mut new);
+        }
+        let cur = self.current_link as usize;
+        if cur > 0 && cur <= count {
+            if map[cur] == 0 {
+                map[cur] = new.len() as u32 + 1;
+                new.push(std::mem::take(&mut self.link_uris[cur - 1]));
+            }
+            self.current_link = map[cur];
+        } else {
+            self.current_link = 0;
+        }
+        self.link_uris = new;
+    }
+
+    fn append_cluster(&mut self, idx: usize, mark: char) -> bool {
+        let cell = { match self.line_cells_mut_cell(idx) { Some(c) => c, None => return false } };
+        let base = cell.ch().to_string();
+        let mut text = if cell.cluster != 0 {
+            self.clusters.get(cell.cluster as usize - 1).cloned().unwrap_or(base.clone())
+        } else {
+            base
+        };
+        text.push(mark);
+        let id = self.cluster_id_for(text);
+        let s = self.screen_mut();
+        if idx < s.cells.len() {
+            s.cells[idx].cluster = id;
+        }
+        true
+    }
+
+    fn line_cells_mut_cell(&self, idx: usize) -> Option<Cell> {
+        self.screen().cells.get(idx).copied()
     }
 
     // ---- screen helpers ----
@@ -626,30 +893,82 @@ impl Terminal {
     }
 
     fn attach_mark(&mut self, mark: char) {
-        let s = self.screen_mut();
-        let (mut cx, cy) = (s.cx.min(s.cols - 1), s.cy.min(s.rows - 1));
-        if s.wrap_pending {
-            // The base character sits in the last column of the current row.
-            cx = s.cols - 1;
-        } else if cx == 0 {
+        let idx = {
+            let s = self.screen_mut();
+            let (mut cx, cy) = (s.cx.min(s.cols - 1), s.cy.min(s.rows - 1));
+            if s.wrap_pending {
+                cx = s.cols - 1;
+            } else if cx == 0 {
+                return;
+            } else {
+                cx -= 1;
+            }
+            let mut idx = s.idx(cx, cy);
+            if s.cells[idx].is_widecont() && cx > 0 {
+                cx -= 1;
+                idx = s.idx(cx, cy);
+            }
+            idx
+        };
+        let cell = self.screen().cells[idx];
+        if cell.cluster != 0 {
+            self.append_cluster(idx, mark);
             return;
-        } else {
-            cx -= 1;
         }
-        // Attach to the wide lead cell, not its continuation cell.
+        let is_joiner = matches!(mark, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}');
+        if !is_joiner {
+            if let Some(ch) = compose_mark(cell.ch(), mark) {
+                self.screen_mut().cells[idx].ch_attrs = (cell.ch_attrs & !CH_MASK) | (ch as u32);
+                return;
+            }
+        }
+        let mut text = cell.ch().to_string();
+        text.push(mark);
+        let id = self.cluster_id_for(text);
+        self.screen_mut().cells[idx].cluster = id;
+    }
+
+    fn prev_cell_idx(&self) -> Option<usize> {
+        let s = self.screen();
+        if s.cx == 0 && !s.wrap_pending {
+            return None;
+        }
+        let (mut cx, cy) = if s.wrap_pending {
+            (s.cols - 1, s.cy)
+        } else {
+            (s.cx - 1, s.cy)
+        };
         let mut idx = s.idx(cx, cy);
         if s.cells[idx].is_widecont() && cx > 0 {
             cx -= 1;
             idx = s.idx(cx, cy);
         }
-        let base = s.cells[idx].ch();
-        if let Some(ch) = compose_mark(base, mark) {
-            s.cells[idx].ch_attrs = (s.cells[idx].ch_attrs & !CH_MASK) | (ch as u32);
-            self.dirty = true;
+        Some(idx)
+    }
+
+    fn prev_cluster(&self) -> Option<String> {
+        let idx = self.prev_cell_idx()?;
+        let cell = *self.screen().cells.get(idx)?;
+        if cell.cluster != 0 {
+            self.clusters.get(cell.cluster as usize - 1).cloned()
+        } else {
+            Some(cell.ch().to_string())
         }
     }
 
     fn puts(&mut self, c: char) {
+        // ZWJ sequence continuation: append to the previous cell's cluster.
+        if let Some(prev) = self.prev_cluster() {
+            let join = prev.ends_with('\u{200D}')
+                || matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
+                || (is_regional_indicator(c) && prev.chars().count() == 1 && prev.chars().next().map(is_regional_indicator).unwrap_or(false));
+            if join {
+                if let Some(idx) = self.prev_cell_idx() {
+                    self.append_cluster(idx, c);
+                    return;
+                }
+            }
+        }
         let w = c.width().unwrap_or(1);
         if w == 0 {
             self.attach_mark(c);
@@ -719,7 +1038,8 @@ impl Terminal {
             s.normalize_row(cy, bg);
         }
 
-        let mut cell = Cell { ch_attrs: c as u32 | attrs, fg, bg };
+        let link = self.current_link;
+        let mut cell = Cell { ch_attrs: c as u32 | attrs, fg, bg, link, cluster: 0 };
         if w == 2 {
             cell.ch_attrs |= A_WIDE;
         }
@@ -731,7 +1051,7 @@ impl Terminal {
         let i = s.idx(cx, cy);
         s.cells[i] = cell;
         if w == 2 && cx + 1 < s.cols {
-            let cont = Cell { ch_attrs: A_WIDECONT | (b' ' as u32) | attrs, fg, bg };
+            let cont = Cell { ch_attrs: A_WIDECONT | (b' ' as u32) | attrs, fg, bg, link, cluster: 0 };
             s.cells[i + 1] = cont;
         }
         self.last_printed = Some(cell);
@@ -743,7 +1063,6 @@ impl Terminal {
             s.cx = cx + w;
             s.wrap_pending = false;
         }
-        self.dirty = true;
     }
 
     fn carriage_return(&mut self) {
@@ -824,7 +1143,6 @@ impl Terminal {
             }
         }
         self.alt_active = true;
-        self.dirty = true;
     }
 
     fn leave_alt(&mut self, restore_cursor: bool) {
@@ -835,7 +1153,6 @@ impl Terminal {
         if restore_cursor {
             self.restore_cursor();
         }
-        self.dirty = true;
     }
 
     fn reset(&mut self) {
@@ -953,6 +1270,10 @@ impl Terminal {
                         self.leave_alt(true);
                     }
                 }
+                12 => {
+                    self.blink_enabled = enable;
+                }
+                1004 => self.focus_report = enable,
                 2004 => self.bracketed_paste = enable,
                 2026 => self.sync_output = enable,
                 1005 => self.mouse_utf8 = enable,
@@ -965,7 +1286,6 @@ impl Terminal {
                 _ => {}
             }
         }
-        self.dirty = true;
     }
 
     fn csi(&mut self, params: &Params, intermediates: &[u8], action: char) {
@@ -1000,8 +1320,20 @@ impl Terminal {
         if action == 'q' && intermediates == b" " {
             let style = n(0, 0) as u8;
             self.cursor_style = if style <= 6 { style } else { 0 };
-            self.dirty = true;
             return;
+        }
+        if action == 'm' && intermediates == b">" {
+            // xterm modifyOtherKeys: CSI > 4 ; 2 m enables format 2.
+            let code = slices.first().and_then(|s| s.first()).copied().unwrap_or(0);
+            if code == 4 {
+                let mode = slices.get(1).and_then(|s| s.first()).copied().unwrap_or(0);
+                self.modify_other_keys = match mode {
+                    0 => 0,
+                    1 => 1,
+                    _ => 2,
+                };
+                return;
+            }
         }
         if action == 'u' {
             let first = slices.first().and_then(|s| s.first()).copied().unwrap_or(0) as u32;
@@ -1009,7 +1341,6 @@ impl Terminal {
                 Some(b'>') => {
                     self.kitty_stack.push(self.kitty_flags);
                     self.kitty_flags = first;
-                    self.dirty = true;
                     return;
                 }
                 Some(b'<') => {
@@ -1019,7 +1350,6 @@ impl Terminal {
                             self.kitty_flags = f;
                         }
                     }
-                    self.dirty = true;
                     return;
                 }
                 Some(b'=') => {
@@ -1030,7 +1360,6 @@ impl Terminal {
                         3 => self.kitty_flags &= !first,
                         _ => {}
                     }
-                    self.dirty = true;
                     return;
                 }
                 _ => {}
@@ -1119,7 +1448,6 @@ impl Terminal {
                     3 => self.clear_scrollback(),
                     _ => {}
                 }
-                self.dirty = true;
             }
             'K' => {
                 let mode = n(0, 0);
@@ -1142,7 +1470,6 @@ impl Terminal {
                     _ => {}
                 }
                 s.normalize_row(cy, bg);
-                self.dirty = true;
             }
             'L' => {
                 let cnt = count(0);
@@ -1198,7 +1525,6 @@ impl Terminal {
                 }
                 s.normalize_row(cy, bg);
                 s.wrap_pending = false;
-                self.dirty = true;
             }
             '@' => {
                 let cnt = count(0).min(cols);
@@ -1216,7 +1542,6 @@ impl Terminal {
                 }
                 s.normalize_row(cy, bg);
                 s.wrap_pending = false;
-                self.dirty = true;
             }
             'X' => {
                 let cnt = count(0);
@@ -1228,7 +1553,6 @@ impl Terminal {
                     s.cells[start + x] = Cell::blank(bg);
                 }
                 s.normalize_row(cy, bg);
-                self.dirty = true;
             }
             'Z' => {
                 // Cursor backward tab.
@@ -1261,8 +1585,8 @@ impl Terminal {
                     s.wrap_pending = false;
                 }
             }
-            's' => self.save_cursor(),
-            'u' => self.restore_cursor(),
+            's' if intermediates.is_empty() => self.save_cursor(),
+            'u' if intermediates.is_empty() => self.restore_cursor(),
             'm' if intermediates.is_empty() => self.sgr(params),
             'h' => self.mode(params, private, true),
             'l' => self.mode(params, private, false),
@@ -1315,14 +1639,12 @@ impl Terminal {
             // Explicit CSI S scrolls do not add to scrollback.
             scroll_region(&mut self.main, n as isize, bg, true);
         }
-        self.dirty = true;
     }
 
     fn scroll_down_region_only(&mut self, n: usize) {
         let bg = self.bg;
         let s = if self.alt_active { self.alt.as_mut().unwrap() } else { &mut self.main };
         scroll_region(s, n as isize, bg, false);
-        self.dirty = true;
     }
 
     fn osc(&mut self, params: &[&[u8]]) {
@@ -1338,7 +1660,70 @@ impl Terminal {
                         s.push_str(&String::from_utf8_lossy(part));
                     }
                     self.title = s.chars().filter(|c| !c.is_control()).collect();
-                    self.dirty = true;
+                }
+            }
+            b"8" => {
+                // OSC 8 ; params ; URI ST
+                let uri = params.get(2).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+                if uri.is_empty() {
+                    self.current_link = 0;
+                } else {
+                    let filtered: String = uri.chars().filter(|c| !c.is_control()).collect();
+                    if self.link_uris.len() >= self.link_gc_at {
+                        self.prune_links();
+                        self.link_gc_at = (self.link_uris.len() * 2).max(4096);
+                    }
+                    let id = if let Some(i) = self.link_uris.iter().position(|s| *s == filtered) {
+                        (i + 1) as u32
+                    } else {
+                        self.link_uris.push(filtered);
+                        self.link_uris.len() as u32
+                    };
+                    self.current_link = id;
+                }
+            }
+            b"9" => {
+                let body = params[1..].iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(";");
+                let body: String = body.chars().filter(|c| !c.is_control()).collect();
+                if !body.is_empty() {
+                    self.notifications.push(("wisp".into(), body));
+                }
+            }
+            b"777" => {
+                let sub = params.get(1).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+                if sub == "notify" {
+                    let title = params.get(2).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_else(|| "wisp".into());
+                    let body = params.get(3).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+                    let clean = |x: String| x.chars().filter(|c| !c.is_control()).collect::<String>();
+                    self.notifications.push((clean(title), clean(body)));
+                }
+            }
+            b"52" => {
+                // OSC 52 ; target ; base64 payload (or ? query)
+                let target_raw = params.get(1).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
+                let target = if target_raw.starts_with('p') { 'p' } else { 'c' };
+                let payload = params.get(2).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
+                if payload == "?" {
+                    self.clipboard_queries.push(target);
+                } else if let Some(bytes) = base64_decode(&payload) {
+                    if bytes.len() <= 1024 * 1024 {
+                        self.clipboard_writes.push((target, bytes));
+                    }
+                }
+            }
+            b"133" => {
+                // FinalTerm / iTerm2 shell integration prompt marks.
+                let sub = params.get(1).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
+                if let Some(kind) = sub.chars().next() {
+                    if matches!(kind, 'A' | 'B' | 'C' | 'D') && !self.alt_active {
+                        let line = self.scrollback.len() + self.cursor().1;
+                        let mut exit = None;
+                        if kind == 'D' {
+                            let raw = params.get(2).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+                            exit = raw.trim().split(';').next().and_then(|v| v.parse::<i32>().ok());
+                        }
+                        self.prompt_marks.push(PromptMark { line, kind, exit });
+                    }
                 }
             }
             b"4" => {
@@ -1354,7 +1739,6 @@ impl Terminal {
                             self.replies.extend_from_slice(reply.as_bytes());
                         } else if let Some(rgb) = parse_osc_rgb(&spec) {
                             self.palette_override[idx] = Some(rgb);
-                            self.dirty = true;
                         }
                     }
                     i += 2;
@@ -1372,14 +1756,13 @@ impl Terminal {
                         }
                     }
                 }
-                self.dirty = true;
             }
             b"7" => {
                 if params.len() > 1 {
                     let s = String::from_utf8_lossy(params[1]);
                     if let Some(rest) = s.strip_prefix("file://") {
                         if let Some(i) = rest.find('/') {
-                            self.cwd = Some(percent_decode(&rest[i..]));
+                            self.cwd = Some(crate::util::percent_decode(&rest[i..]));
                         }
                     }
                 }
@@ -1391,7 +1774,7 @@ impl Terminal {
                     let is_bg = cmd == b"11";
                     if arg == "?" {
                         let rgb = if is_fg {
-                            if self.fg_explicit { self.query_fg } else { self.query_fg }
+                            self.query_fg
                         } else if is_bg {
                             self.query_bg
                         } else {
@@ -1412,13 +1795,11 @@ impl Terminal {
                         } else {
                             self.cursor_override = Some(rgb);
                         }
-                        self.dirty = true;
                     }
                 }
             }
             b"112" => {
                 self.cursor_override = None;
-                self.dirty = true;
             }
             _ => {}
         }
@@ -1602,20 +1983,285 @@ impl Perform for Terminal {
             b'>' => self.app_keypad = false,
             _ => {}
         }
-        self.dirty = true;
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
         self.osc(params);
     }
+
+    fn hook(&mut self, _params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        // DCS W : wisp PNG upload/place commands (base64 body).
+        // DCS w : kitty graphics-compatible PNG/raw passthrough (very small subset).
+        self.graphics_capture.clear();
+        if intermediates.is_empty() {
+            self.dcs_kind = match action {
+                'W' => b'W',
+                'q' => b'S',
+                _ => 0,
+            };
+        } else {
+            self.dcs_kind = 0;
+        }
+    }
+
+    fn put(&mut self, byte: u8) {
+        if self.dcs_kind != 0 && self.graphics_capture.len() < 16 * 1024 * 1024 {
+            self.graphics_capture.push(byte);
+        }
+    }
+
+    fn unhook(&mut self) {
+        let kind = self.dcs_kind;
+        self.dcs_kind = 0;
+        if kind == 0 || self.graphics_capture.is_empty() {
+            self.graphics_capture.clear();
+            return;
+        }
+        let body = String::from_utf8_lossy(&self.graphics_capture).into_owned();
+        self.graphics_capture.clear();
+        if kind == b'S' {
+            if let Some(bytes) = decode_sixel(body.as_bytes()) {
+                let (w, h) = decoded_png_dims(&bytes).unwrap_or((1, 1));
+                self.image_data.push(bytes);
+                self.image_revision = self.image_revision.wrapping_add(1);
+                let data_id = self.image_data.len() as u32;
+                let sb = self.scrollback.len();
+                let (cx, cy) = self.cursor();
+                self.images.push(ImagePlacement {
+                    id: self.image_next_id,
+                    data_id,
+                    line: sb + cy,
+                    col: cx,
+                    cell_w: (w / 8).max(1),
+                    cell_h: (h / 16).max(1),
+                    z: 0,
+                });
+                self.image_next_id += 1;
+            }
+            return;
+        }
+        let Some(bytes) = base64_decode(&body) else { return };
+        if kind == b'q' {
+            self.apply_kitty_graphics("", &bytes);
+            return;
+        }
+        if bytes.len() < 6 || bytes.len() > 8 * 1024 * 1024 || bytes[0] != b'w' {
+            return;
+        }
+        let cmd = bytes[1];
+        let a = u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+        let b = u16::from_le_bytes([bytes[4], bytes[5]]) as u32;
+        match cmd {
+            b'd' => {
+                let payload = bytes[6..].to_vec();
+                if a == 0 {
+                    self.image_data.push(payload);
+                } else {
+                    let idx = a as usize;
+                    if idx <= self.image_data.len() {
+                        self.image_data[idx - 1] = payload;
+                    } else {
+                        self.image_data.resize(idx - 1, Vec::new());
+                        self.image_data.push(payload);
+                    }
+                }
+                self.image_revision = self.image_revision.wrapping_add(1);
+            }
+            b'p' => {
+                if bytes.len() < 14 || self.image_data.is_empty() {
+                    return;
+                }
+                let img_id = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], 0]);
+                let col = u16::from_le_bytes([bytes[9], bytes[10]]) as usize;
+                let cw = u16::from_le_bytes([bytes[11], bytes[12]]) as usize;
+                let ch = u16::from_le_bytes([bytes[13], bytes[14.min(bytes.len() - 1)]]) as usize;
+                let sb = self.scrollback.len();
+                let line = if b & 0x8000 != 0 {
+                    sb + self.cursor().1 + (b & 0x7fff) as usize
+                } else {
+                    (b as usize).min(sb + self.rows().saturating_sub(1))
+                };
+                let data_id = a.max(1);
+                if (data_id as usize) > self.image_data.len() {
+                    return;
+                }
+                let id = if img_id == 0 {
+                    let v = self.image_next_id;
+                    self.image_next_id += 1;
+                    v
+                } else {
+                    img_id
+                };
+                self.images.retain(|p| p.id != id);
+                self.image_revision = self.image_revision.wrapping_add(1);
+                self.images.push(ImagePlacement {
+                    id,
+                    data_id,
+                    line,
+                    col,
+                    cell_w: cw.clamp(1, 4096),
+                    cell_h: ch.clamp(1, 4096),
+                    z: 0,
+                });
+            }
+            b'c' => {
+                if a == 0 {
+                    self.images.clear();
+                    if b == 1 {
+                        self.image_data.clear();
+                    }
+                } else {
+                    self.images.retain(|p| p.id != a);
+                    if b == 1 && (a as usize) <= self.image_data.len() {
+                        self.image_data[a as usize - 1].clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+
 }
 
 impl Terminal {
+    fn apply_kitty_graphics(&mut self, ctrl: &str, bytes: &[u8]) {
+        if self.image_data.len() > 256 {
+            return;
+        }
+        let mut action = 'T';
+        let mut id: u32 = 0;
+        let mut cols: usize = 0;
+        let mut rows: usize = 0;
+        let mut z: i32 = 0;
+        let mut fmt: u32 = 100;
+        for kv in ctrl.split(',') {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            match k {
+                "a" => action = v.chars().next().unwrap_or('T'),
+                "i" => id = v.parse().unwrap_or(0),
+                "c" => cols = v.parse().unwrap_or(0),
+                "r" => rows = v.parse().unwrap_or(0),
+                "z" => z = v.parse().unwrap_or(0),
+                "f" => fmt = v.parse().unwrap_or(100),
+                _ => {}
+            }
+        }
+        match action {
+            'q' => return,
+            'd' => {
+                if id == 0 {
+                    self.images.clear();
+                } else {
+                    self.images.retain(|p| p.id != id);
+                }
+                return;
+            }
+            't' | 'T' => {}
+            _ => return,
+        }
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            return;
+        }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || fmt != 100 {
+            return;
+        }
+        let Some((w, h)) = decoded_png_dims(bytes) else { return };
+        let data_id = self.image_data.len() as u32 + 1;
+        self.image_data.push(bytes.to_vec());
+        self.image_revision = self.image_revision.wrapping_add(1);
+        if action == 't' {
+            return;
+        }
+        let sb = self.scrollback.len();
+        let line = sb + self.cursor().1;
+        let col = self.cursor().0;
+        let img_id = if id != 0 {
+            id
+        } else {
+            let v = self.image_next_id;
+            self.image_next_id += 1;
+            v
+        };
+        self.images.retain(|p| p.id != img_id);
+        let cell_w = if cols > 0 { cols } else { (w / 8).max(1) };
+        let cell_h = if rows > 0 { rows } else { (h / 16).max(1) };
+        self.images.push(ImagePlacement {
+            id: img_id,
+            data_id,
+            line,
+            col,
+            cell_w: cell_w.clamp(1, 4096),
+            cell_h: cell_h.clamp(1, 4096),
+            z,
+        });
+    }
+
     /// Feed raw PTY bytes through the parser.
     pub fn feed(&mut self, parser: &mut vte::Parser, bytes: &[u8]) {
         for &b in bytes {
+            if !self.apc_sixel.is_empty() {
+                let prev_esc = self.apc_sixel.last() == Some(&0x1b);
+                if b == 0x9c || (b == b'\\' && prev_esc) {
+                    self.apc_sixel.push(b);
+                    self.parse_apc_sixel();
+                    continue;
+                }
+                if self.apc_sixel.len() > 16 * 1024 * 1024 {
+                    self.apc_sixel.clear();
+                } else {
+                    self.apc_sixel.push(b);
+                }
+                continue;
+            }
+            if self.pending_esc {
+                self.pending_esc = false;
+                if b == b'_' {
+                    self.apc_sixel.push(0x1b);
+                    self.apc_sixel.push(b'_');
+                    continue;
+                }
+                parser.advance(self, 0x1b);
+                // fall through to process b normally
+            }
+            if b == 0x1b {
+                self.pending_esc = true;
+                continue;
+            }
             parser.advance(self, b);
         }
+    }
+
+    fn parse_apc_sixel(&mut self) {
+        let data = std::mem::take(&mut self.apc_sixel);
+        if data.len() < 4 {
+            return;
+        }
+        // vte path uses APC (ESC _ ... ESC \) and DCS; handle escaped prefix first.
+        if data.starts_with(b"\x1b_") {
+            let inner_end = if data.ends_with(b"\x1b\\") { data.len() - 2 } else { data.len() };
+            let body = &data[2..inner_end];
+            // Kitty graphics: "G<control keys>;<base64 payload>".
+            if let Some(rest) = body.strip_prefix(b"G") {
+                let (ctrl, payload) = match rest.iter().position(|&x| x == b';') {
+                    Some(i) => (&rest[..i], &rest[i + 1..]),
+                    None => (rest, &[][..]),
+                };
+                let ctrl = String::from_utf8_lossy(ctrl).into_owned();
+                let payload = String::from_utf8_lossy(payload);
+                let bytes = base64_decode(&payload).unwrap_or_default();
+                self.apply_kitty_graphics(&ctrl, &bytes);
+                return;
+            }
+            if let Some(bytes) = base64_decode(&String::from_utf8_lossy(body)) {
+                self.apply_kitty_graphics("", &bytes);
+            }
+            return;
+        }
+        if data.starts_with(b"\x1bP") {
+            return;
+        }
+        self.apc_sixel = data;
     }
 
     /// Extract a rectangular/block selection (rows start..=end, columns min..=max).
@@ -1629,7 +2275,7 @@ impl Terminal {
             if c0 >= cells.len() { continue; }
             let b = (c1 + 1).min(cells.len());
             let mut tmp = String::new();
-            push_cells(&mut tmp, &cells[c0..b]);
+            push_cells(self, &mut tmp, &cells[c0..b]);
             out.push_str(tmp.trim_end_matches(' '));
             if line < l1 {
                 out.push('\n');
@@ -1648,12 +2294,12 @@ impl Terminal {
             let last_col = cells.len().saturating_sub(1);
             if line == end.0 {
                 let stop = end.1.min(last_col);
-                push_cells_trimmed(&mut out, &cells[col.min(cells.len())..=stop]);
+                push_cells_trimmed(self, &mut out, &cells[col.min(cells.len())..=stop]);
                 break;
             }
             let slice = if col < cells.len() { &cells[col..] } else { &cells[cells.len()..] };
             // trim trailing spaces on hard-wrapped-free lines
-            push_cells_trimmed(&mut out, slice);
+            push_cells_trimmed(self, &mut out, slice);
             if !slice.last().map(|c| c.is_wrapped()).unwrap_or(false) {
                 out.push('\n');
             }
@@ -1667,20 +2313,245 @@ impl Terminal {
     }
 }
 
-fn push_cells(out: &mut String, cells: &[Cell]) {
+fn decoded_png_dims(data: &[u8]) -> Option<(usize, usize)> {
+    let dec = png::Decoder::new(std::io::Cursor::new(data));
+    let reader = dec.read_info().ok()?;
+    let info = reader.info();
+    Some((info.width as usize, info.height as usize))
+}
+
+fn encode_png_rgba(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    Some(out)
+}
+
+fn hls_to_rgb(h: f32, l: f32, s: f32) -> (u8, u8, u8) {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = ((h % 360.0) + 360.0) % 360.0 / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match hp as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    (
+        ((r1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn decode_sixel(body: &[u8]) -> Option<Vec<u8>> {
+    const MAX_W: usize = 2048;
+    const MAX_H: usize = 2048;
+    let mut palette = [0xffffffu32; 256];
+    let base = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
+        0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    palette[..16].copy_from_slice(&base);
+    let mut canvas: Vec<u32> = Vec::new();
+    let mut w = 0usize;
+    let mut h = 0usize;
+    let set_px = |canvas: &mut Vec<u32>, w: &mut usize, h: &mut usize, x: usize, y: usize, c: u32| {
+        if x >= MAX_W || y >= MAX_H { return; }
+        let nw = (*w).max(x + 1);
+        let nh = (*h).max(y + 1);
+        if *w != nw || *h != nh {
+            let ow = *w;
+            let oh = *h;
+            let mut nc = vec![0u32; nw * nh];
+            for yy in 0..oh.min(nh) {
+                for xx in 0..ow.min(nw) {
+                    nc[yy * nw + xx] = canvas[yy * ow + xx];
+                }
+            }
+            *canvas = nc;
+        }
+        *w = nw;
+        *h = nh;
+        canvas[y * nw + x] = c;
+    };
+    let mut x = 0usize;
+    let mut y = 0usize;
+    let mut color = 0usize;
+    let mut i = 0usize;
+    let num = |i: &mut usize, b: &[u8]| -> Option<u32> {
+        let mut n = 0u32;
+        let mut any = false;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            n = n.saturating_mul(10).saturating_add((b[*i] - b'0') as u32);
+            *i += 1;
+            any = true;
+        }
+        if any { Some(n) } else { None }
+    };
+    while i < body.len() {
+        let b = body[i];
+        match b {
+            b'"' => {
+                i += 1;
+                while i < body.len() && (body[i].is_ascii_digit() || body[i] == b';') {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                i += 1;
+                let n = num(&mut i, body).unwrap_or(0).min(255) as usize;
+                color = n;
+                if i < body.len() && body[i] == b';' {
+                    i += 1;
+                    let kind = num(&mut i, body).unwrap_or(0);
+                    let mut vals = [0f32; 3];
+                    for v in &mut vals {
+                        if i < body.len() && body[i] == b';' {
+                            i += 1;
+                        }
+                        *v = num(&mut i, body).unwrap_or(0) as f32;
+                    }
+                    if kind == 2 {
+                        let r = (vals[0] * 255.0 / 100.0).clamp(0.0, 255.0) as u8;
+                        let g = (vals[1] * 255.0 / 100.0).clamp(0.0, 255.0) as u8;
+                        let bl = (vals[2] * 255.0 / 100.0).clamp(0.0, 255.0) as u8;
+                        palette[n] = ((r as u32) << 16) | ((g as u32) << 8) | bl as u32;
+                    } else if kind == 1 {
+                        let (r, g, bl) = hls_to_rgb(vals[0], vals[1] / 100.0, vals[2] / 100.0);
+                        palette[n] = ((r as u32) << 16) | ((g as u32) << 8) | bl as u32;
+                    }
+                }
+            }
+            b'!' => {
+                i += 1;
+                let cnt = num(&mut i, body).unwrap_or(1).max(1) as usize;
+                if i < body.len() {
+                    let ch = body[i];
+                    i += 1;
+                    if (0x3f..=0x7e).contains(&ch) {
+                        let bits = ch - 0x3f;
+                        for _ in 0..cnt.min(MAX_W) {
+                            for bit in 0..6 {
+                                if bits & (1 << bit) != 0 {
+                                    set_px(&mut canvas, &mut w, &mut h, x, y + bit as usize, palette[color]);
+                                }
+                            }
+                            x += 1;
+                        }
+                    }
+                }
+            }
+            b'$' => {
+                x = 0;
+                i += 1;
+            }
+            b'-' => {
+                x = 0;
+                y += 6;
+                i += 1;
+            }
+            b'?' | b'@'..=b'~' => {
+                let bits = b - 0x3f;
+                for bit in 0..6 {
+                    if bits & (1 << bit) != 0 {
+                        set_px(&mut canvas, &mut w, &mut h, x, y + bit as usize, palette[color]);
+                    }
+                }
+                x += 1;
+                i += 1;
+            }
+            b'\n' | b'\r' | b' ' | b'\t' => i += 1,
+            _ => i += 1,
+        }
+        if x >= MAX_W || y >= MAX_H {
+            break;
+        }
+    }
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut rgba = vec![0u8; w * h * 4];
+    // Fill transparent canvas properly and copy assigned pixels.
+    for yy in 0..h {
+        for xx in 0..w {
+            let c = canvas.get(yy * w + xx).copied().unwrap_or(0);
+            let off = (yy * w + xx) * 4;
+            rgba[off] = ((c >> 16) & 0xff) as u8;
+            rgba[off + 1] = ((c >> 8) & 0xff) as u8;
+            rgba[off + 2] = (c & 0xff) as u8;
+            rgba[off + 3] = 255;
+        }
+    }
+    encode_png_rgba(w, h, &rgba)
+}
+
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn push_cells(term: &Terminal, out: &mut String, cells: &[Cell]) {
     for c in cells {
         if c.is_widecont() {
             continue;
         }
-        out.push(c.ch());
+        out.push_str(&term.cluster_text(c));
     }
 }
 
-fn push_cells_trimmed(out: &mut String, cells: &[Cell]) {
+fn push_cells_trimmed(term: &Terminal, out: &mut String, cells: &[Cell]) {
     let mut tmp = String::new();
-    push_cells(&mut tmp, cells);
+    push_cells(term, &mut tmp, cells);
     let trimmed = tmp.trim_end_matches(' ');
     out.push_str(trimmed);
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
 fn compose_mark(base: char, mark: char) -> Option<char> {
@@ -1708,47 +2579,12 @@ fn compose_mark(base: char, mark: char) -> Option<char> {
     }
 }
 
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hv = |c: u8| match c {
-                b'0'..=b'9' => Some(c - b'0'),
-                b'a'..=b'f' => Some(c - b'a' + 10),
-                b'A'..=b'F' => Some(c - b'A' + 10),
-                _ => None,
-            };
-            if let (Some(h), Some(l)) = (hv(b[i + 1]), hv(b[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn parse_osc_rgb(s: &str) -> Option<u32> {
-    if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return u32::from_str_radix(hex, 16).ok();
-        }
-        return None;
+    if s.starts_with('#') || s.starts_with("rgb:") {
+        crate::config::parse_color(s)
+    } else {
+        None
     }
-    let rest = s.strip_prefix("rgb:")?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() != 3 { return None; }
-    let comp = |p: &str| -> Option<u32> {
-        if p.is_empty() || p.len() > 4 || !p.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        let v = u32::from_str_radix(p, 16).ok()?;
-        let max = (1u32 << (4 * p.len() as u32)) - 1;
-        Some((v * 255 + max / 2) / max)
-    };
-    Some((comp(parts[0])? << 16) | (comp(parts[1])? << 8) | comp(parts[2])?)
 }
 
 #[cfg(test)]
@@ -2131,6 +2967,106 @@ mod extra_tests {
         run(&mut t, &mut p, "ab   \r\ncd  ");
         assert_eq!(t.selection_text((0, 0), (1, 3)), "ab\ncd");
         assert_eq!(t.selection_text((0, 0), (0, 4)), "ab");
+    }
+
+    #[test]
+    fn osc52_clipboard_set_and_query() {
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(t.clipboard_writes.len(), 1);
+        assert_eq!(t.clipboard_writes[0].0, 'c');
+        assert_eq!(t.clipboard_writes[0].1, b"hello");
+        run(&mut t, &mut p, "\x1b]52;p;?\x07");
+        assert_eq!(t.clipboard_queries, vec!['p']);
+    }
+
+    #[test]
+    fn osc8_links_under_text() {
+        let (mut t, mut p) = term(20, 2);
+        run(&mut t, &mut p, "\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+        assert_eq!(t.link_at(0, 0), Some("https://example.com"));
+        assert_eq!(t.link_at(0, 3), Some("https://example.com"));
+        assert_eq!(t.link_at(0, 4), None);
+        let spans = crate::url::find_link_spans(&t, 0, 2);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].url, "https://example.com");
+    }
+
+    #[test]
+    fn osc133_prompt_marks_and_exit_status() {
+        let (mut t, mut p) = term(20, 4);
+        run(&mut t, &mut p, "\x1b]133;A\x07$ ls\r\n\x1b]133;D;1\x07");
+        assert!(t.prompt_marks.iter().any(|m| m.kind == 'A'));
+        assert!(t.prompt_marks.iter().any(|m| m.kind == 'D' && m.exit == Some(1)));
+        let before = t.prompt_marks.len();
+        t.clear_scrollback();
+        assert!(t.prompt_marks.len() <= before);
+    }
+
+    #[test]
+    fn focus_blink_modify_modes() {
+        let mut t = Terminal::new(10, 2, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"\x1b[?1004h\x1b[?12l");
+        assert!(t.focus_report);
+        assert!(!t.cursor_blink());
+        t.feed(&mut p, b"\x1b[?12h\x1b[>4;2m");
+        assert!(t.cursor_blink());
+        assert_eq!(t.modify_other_keys, 2);
+    }
+
+    #[test]
+    fn zwj_and_emoji_cluster_storage() {
+        let mut t = Terminal::new(10, 2, 4096);
+        let mut p = Parser::new();
+        let fam = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        t.feed(&mut p, fam.as_bytes());
+        let cell = t.screen().cells[0];
+        assert!(cell.cluster != 0);
+        assert_eq!(t.cluster_text(&cell), fam);
+        assert_eq!(t.cursor(), (2, 0));
+    }
+
+    #[test]
+    fn sixel_decodes_to_image_png() {
+        let mut t = Terminal::new(20, 10, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"\x1bPq#0;2;100;0;0#0~~~-\x1b\\");
+        assert_eq!(t.images.len(), 1);
+        let data = &t.image_data[0];
+        assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn utf8_continuation_byte_0x90_passes_through() {
+        let mut t = Terminal::new(20, 3, 4096);
+        let mut p = Parser::new();
+        // U+0410 CYRILLIC CAPITAL LETTER A is D0 90; 0x90 must not start APC capture.
+        t.feed(&mut p, "АB".as_bytes());
+        let row: String = (0..2).map(|x| t.screen().cell(x, 0).ch()).collect();
+        assert_eq!(row, "АB");
+    }
+
+    #[test]
+    fn apc_terminator_does_not_swallow_following_output() {
+        let mut t = Terminal::new(20, 3, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"A\x1b_G;hello\x1b\\B\r\nC");
+        let row0: String = (0..3).map(|x| t.screen().cell(x, 0).ch()).collect();
+        assert_eq!(&row0[..1], "A");
+        assert!(row0.contains('B'), "row0={:?}", row0);
+        let row1: String = (0..3).map(|x| t.screen().cell(x, 1).ch()).collect();
+        assert!(row1.starts_with('C'), "row1={:?}", row1);
+    }
+
+    #[test]
+    fn private_csi_u_does_not_restore_cursor() {
+        let mut t = Terminal::new(20, 5, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"prompt$ hx\r\n\x1b[?1049h\x1b[HALT\x1b[?1049l\x1b[?u");
+        assert_eq!(t.cursor(), (0, 1));
+        t.feed(&mut p, b"\x1b[?u\x1b[?1u");
+        assert_eq!(t.cursor(), (0, 1));
     }
 
     #[test]

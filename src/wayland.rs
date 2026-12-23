@@ -1,12 +1,13 @@
 //! Wayland client layer: window, buffers, input, tabs/splits, clipboard, event loop.
 
-use crate::config::{Config, Scheme, ThemePref};
+use crate::config::{Config, Scheme, ThemePref, expand_tilde, parse_color};
 use crate::input::{self, KeyEvent, KeyModes, Keyboard};
 use crate::pty::{self, Pty};
 use crate::render::{self, Rect, Renderer, Selection, View};
 use crate::smart::{self, TokenKind};
 use crate::syscolor::{self, ColorScheme};
 use crate::term::Terminal;
+use crate::util::{editor_available, proc_cwd, shell_quote, split_command_args, uri_to_path};
 use crate::url::UrlSpan;
 use std::collections::HashMap;
 use std::fs::File;
@@ -50,7 +51,18 @@ fn content_rect(rect: Rect, pad: i32) -> Rect {
     Rect::new(rect.x + p, rect.y + p, (rect.w - 2 * p).max(0), (rect.h - 2 * p).max(0))
 }
 
+fn pane_area_rect(bw: i32, bh: i32, tab_h: i32, status_h: i32, margin: i32) -> Rect {
+    let m = margin.max(0);
+    Rect::new(
+        m,
+        tab_h + m,
+        (bw - 2 * m).max(0),
+        (bh - tab_h - status_h - 2 * m).max(0),
+    )
+}
+
 struct ShmBuffer {
+    id: u64,
     buffer: wl_buffer::WlBuffer,
     _file: File,
     ptr: *mut u32,
@@ -92,8 +104,6 @@ struct Pane {
     sel_anchor: (usize, usize),
     cwd: Option<String>,
     title: String,
-    exited: bool,
-    exit_status: Option<i32>,
     sync_since: Option<u64>,
     evicted_since: usize,
     urgency: bool,
@@ -116,8 +126,6 @@ impl Pane {
             sel_anchor: (0, 0),
             cwd: cwd.map(|s| s.to_string()).or_else(|| std::env::var("HOME").ok()),
             title: String::new(),
-            exited: false,
-            exit_status: None,
             sync_since: None,
             evicted_since: 0,
             urgency: false,
@@ -304,9 +312,16 @@ enum Cmd {
     ConfigErrors,
     ReloadConfig,
     MergeTab,
+    PaneMoveTab,
     PaneToNextTab,
     PaneToPrevTab,
+    DetachPane,
     DetachTab,
+    SelectAll,
+    ClearScrollback,
+    ResetTerminal,
+    PromptPrev,
+    PromptNext,
     Quit,
 }
 
@@ -325,7 +340,7 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "split-tb", label: "Split pane top/bottom", key: "ctrl+shift+e", cmd: Cmd::SplitTb },
     CmdInfo { id: "split-auto", label: "Auto-split pane (alternating)", key: "ctrl+shift+return", cmd: Cmd::SplitAuto },
     CmdInfo { id: "next-pane", label: "Cycle to next pane", key: "ctrl+shift+n", cmd: Cmd::NextPane },
-    CmdInfo { id: "prev-pane", label: "Cycle to previous pane", key: "", cmd: Cmd::PrevPane },
+    CmdInfo { id: "prev-pane", label: "Cycle to previous pane", key: "ctrl+shift+b", cmd: Cmd::PrevPane },
     CmdInfo { id: "pane-zoom", label: "Toggle pane zoom (maximize pane)", key: "ctrl+shift+z", cmd: Cmd::PaneZoom },
     CmdInfo { id: "next-tab", label: "Next tab", key: "ctrl+shift+page_down", cmd: Cmd::NextTab },
     CmdInfo { id: "prev-tab", label: "Previous tab", key: "ctrl+shift+page_up", cmd: Cmd::PrevTab },
@@ -354,9 +369,16 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "config-errors", label: "Show config diagnostics", key: "", cmd: Cmd::ConfigErrors },
     CmdInfo { id: "reload-config", label: "Reload configuration", key: "", cmd: Cmd::ReloadConfig },
     CmdInfo { id: "merge-tab", label: "Merge tab into current", key: "", cmd: Cmd::MergeTab },
+    CmdInfo { id: "pane-move-tab", label: "Move focused pane to tab...", key: "", cmd: Cmd::PaneMoveTab },
     CmdInfo { id: "pane-next-tab", label: "Move pane to next tab", key: "", cmd: Cmd::PaneToNextTab },
     CmdInfo { id: "pane-prev-tab", label: "Move pane to previous tab", key: "", cmd: Cmd::PaneToPrevTab },
+    CmdInfo { id: "detach-pane", label: "Detach focused pane", key: "", cmd: Cmd::DetachPane },
     CmdInfo { id: "detach-tab", label: "Detach tab", key: "", cmd: Cmd::DetachTab },
+    CmdInfo { id: "select-all", label: "Select all", key: "", cmd: Cmd::SelectAll },
+    CmdInfo { id: "clear-scrollback", label: "Clear scrollback", key: "", cmd: Cmd::ClearScrollback },
+    CmdInfo { id: "reset-terminal", label: "Reset terminal", key: "", cmd: Cmd::ResetTerminal },
+    CmdInfo { id: "prompt-prev", label: "Jump to previous prompt", key: "", cmd: Cmd::PromptPrev },
+    CmdInfo { id: "prompt-next", label: "Jump to next prompt", key: "", cmd: Cmd::PromptNext },
     CmdInfo { id: "quit", label: "Quit wisp", key: "ctrl+shift+q", cmd: Cmd::Quit },
 ];
 
@@ -369,9 +391,158 @@ struct Binding {
     key: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteMode {
+    Commands,
+    Fonts,
+    Presets(SettingId),
+    MoveToTab,
+}
+
 struct PaletteState {
     query: String,
     selected: usize,
+    edit: Option<SettingEdit>,
+    edit_error: Option<String>,
+    mode: PaletteMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingId {
+    Theme,
+    Scheme,
+    SearchScope,
+    CursorBlink,
+    Bell,
+    Scrollbar,
+    ConfirmClose,
+    CopyOnSelect,
+    Fullscreen,
+    Alpha,
+    Padding,
+    PaneGap,
+    Margin,
+    Font,
+    FontSize,
+    KeyRepeatRate,
+    KeyRepeatDelay,
+    ScrollbackKb,
+    Shell,
+    Title,
+    ColorFg,
+    ColorBg,
+    ColorCursor,
+    ColorSelection,
+    ColorAnsi(u8),
+    KeyBinding(&'static str),
+}
+
+struct SettingEdit {
+    id: SettingId,
+    buffer: String,
+}
+
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    Cmd(Cmd),
+    Setting(SettingId),
+    Font(usize),
+    Preset(SettingId, i32),
+    Tab(usize),
+}
+
+struct PaletteEntry {
+    label: String,
+    key_hint: String,
+    action: PaletteAction,
+}
+
+fn setting_list() -> Vec<SettingId> {
+    let mut v = vec![
+        SettingId::Theme,
+        SettingId::Scheme,
+        SettingId::SearchScope,
+        SettingId::CursorBlink,
+        SettingId::Bell,
+        SettingId::Scrollbar,
+        SettingId::ConfirmClose,
+        SettingId::CopyOnSelect,
+        SettingId::Fullscreen,
+        SettingId::Alpha,
+        SettingId::Padding,
+        SettingId::PaneGap,
+        SettingId::Margin,
+        SettingId::Font,
+        SettingId::FontSize,
+        SettingId::KeyRepeatRate,
+        SettingId::KeyRepeatDelay,
+        SettingId::ScrollbackKb,
+        SettingId::Shell,
+        SettingId::Title,
+        SettingId::ColorFg,
+        SettingId::ColorBg,
+        SettingId::ColorCursor,
+        SettingId::ColorSelection,
+    ];
+    v.extend((0..16).map(SettingId::ColorAnsi));
+    v.extend(CMD_TABLE.iter().map(|c| SettingId::KeyBinding(c.id)));
+    v
+}
+
+const BOX_PRESETS: &[i32] = &[0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64];
+const GAP_PRESETS: &[i32] = &[0, 1, 2, 4, 8, 12, 16, 24, 32];
+
+fn preset_values(id: SettingId) -> Option<&'static [i32]> {
+    match id {
+        SettingId::Padding | SettingId::Margin => Some(BOX_PRESETS),
+        SettingId::PaneGap => Some(GAP_PRESETS),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct SettingMeta {
+    name: String,
+    prefix: &'static str,
+    alias: &'static str,
+    hint: &'static str,
+    cycles: bool,
+}
+
+impl SettingId {
+    fn meta(self) -> SettingMeta {
+        let (name, prefix, alias, hint, cycles): (String, &'static str, &'static str, &'static str, bool) = match self {
+            SettingId::Theme => ("theme".into(), "Setting", "", "cycle", true),
+            SettingId::Scheme => ("scheme".into(), "Setting", "", "cycle", true),
+            SettingId::SearchScope => ("search_scope".into(), "Setting", "", "cycle", true),
+            SettingId::CursorBlink => ("cursor_blink".into(), "Setting", "", "cycle", true),
+            SettingId::Bell => ("bell".into(), "Setting", "", "cycle", true),
+            SettingId::Scrollbar => ("scrollbar".into(), "Setting", "", "cycle", true),
+            SettingId::ConfirmClose => ("confirm_close".into(), "Setting", "", "cycle", true),
+            SettingId::CopyOnSelect => ("copy_on_select".into(), "Setting", "", "cycle", true),
+            SettingId::Fullscreen => ("fullscreen".into(), "Setting", "", "cycle", true),
+            SettingId::Alpha => ("alpha".into(), "Setting", "", "edit", false),
+            SettingId::Padding => ("padding".into(), "Setting", "inner padding space inset", "presets", false),
+            SettingId::PaneGap => ("pane_gap".into(), "Setting", "padding between panes gap spacing", "presets", false),
+            SettingId::Margin => ("margin".into(), "Setting", "outer margin panes edge spacing", "presets", false),
+            SettingId::Font => ("font".into(), "Setting", "typeface mono family", "pick", false),
+            SettingId::FontSize => ("font_size".into(), "Setting", "size zoom", "edit", false),
+            SettingId::KeyRepeatRate => ("key_repeat_rate".into(), "Setting", "", "edit", false),
+            SettingId::KeyRepeatDelay => ("key_repeat_delay".into(), "Setting", "", "edit", false),
+            SettingId::ScrollbackKb => ("scrollback_kb".into(), "Setting", "", "edit", false),
+            SettingId::Shell => ("shell".into(), "Setting", "", "edit", false),
+            SettingId::Title => ("title".into(), "Setting", "", "edit", false),
+            SettingId::ColorFg => ("color_fg".into(), "Setting", "", "edit", false),
+            SettingId::ColorBg => ("color_bg".into(), "Setting", "", "edit", false),
+            SettingId::ColorCursor => ("color_cursor".into(), "Setting", "", "edit", false),
+            SettingId::ColorSelection => ("color_selection".into(), "Setting", "", "edit", false),
+            SettingId::ColorAnsi(i) => (format!("color{}", i), "Setting", "", "edit", false),
+            SettingId::KeyBinding(id) => (format!("key_{}", id.replace('-', "_")), "Keybinding", "", "rebind", false),
+        };
+        SettingMeta { name, prefix, alias, hint, cycles }
+    }
+    fn name(self) -> String { self.meta().name }
+    fn cycles(self) -> bool { self.meta().cycles }
 }
 
 #[derive(Clone)]
@@ -428,41 +599,43 @@ fn remove_leaf(node: Node, id: u64) -> Option<Node> {
     }
 }
 
-fn layout_node(node: &Node, rect: Rect, out: &mut HashMap<u64, Rect>) {
+fn layout_node(node: &Node, rect: Rect, out: &mut HashMap<u64, Rect>, pane_gap: i32) {
     match node {
         Node::Leaf(id) => {
             out.insert(*id, rect);
         }
         Node::Split { axis, ratio, a, b } => {
-            let gap = 1;
             match axis {
                 Axis::LeftRight => {
+                    let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
                     let usable = (rect.w - gap).max(2);
                     let wa = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-                    layout_node(a, Rect::new(rect.x, rect.y, wa, rect.h), out);
-                    layout_node(b, Rect::new(rect.x + wa + gap, rect.y, usable - wa, rect.h), out);
+                    layout_node(a, Rect::new(rect.x, rect.y, wa, rect.h), out, pane_gap);
+                    layout_node(b, Rect::new(rect.x + wa + gap, rect.y, usable - wa, rect.h), out, pane_gap);
                 }
                 Axis::TopBottom => {
+                    let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
                     let usable = (rect.h - gap).max(2);
                     let ha = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-                    layout_node(a, Rect::new(rect.x, rect.y, rect.w, ha), out);
-                    layout_node(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, usable - ha), out);
+                    layout_node(a, Rect::new(rect.x, rect.y, rect.w, ha), out, pane_gap);
+                    layout_node(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, usable - ha), out, pane_gap);
                 }
             }
         }
     }
 }
 
-fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut Vec<bool>) -> Option<(Vec<bool>, Axis)> {
+fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut Vec<bool>, pane_gap: i32) -> Option<(Vec<bool>, Axis)> {
     let Node::Split { axis, ratio, a, b } = node else { return None };
-    let gap = 1i32;
     let (wa, ha) = match axis {
         Axis::LeftRight => {
+            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
             let usable = (rect.w - gap).max(2);
             let wa = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
             (wa, usable - wa)
         }
         Axis::TopBottom => {
+            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
             let usable = (rect.h - gap).max(2);
             let ha = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
             (usable - ha, ha)
@@ -470,33 +643,35 @@ fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut Vec
     };
     match axis {
         Axis::LeftRight => {
+            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
             let div = rect.x as f64 + wa as f64 + gap as f64 / 2.0;
             if (px - div).abs() <= tol && py >= rect.y as f64 && py < (rect.y + rect.h) as f64 {
                 return Some((path.clone(), Axis::LeftRight));
             }
             path.push(false);
-            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, wa, rect.h), px, py, tol, path) {
+            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, wa, rect.h), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
             path.push(true);
-            if let Some(h) = split_hit(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), px, py, tol, path) {
+            if let Some(h) = split_hit(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
         }
         Axis::TopBottom => {
+            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
             let div = rect.y as f64 + ha as f64 + gap as f64 / 2.0;
             if (py - div).abs() <= tol && px >= rect.x as f64 && px < (rect.x + rect.w) as f64 {
                 return Some((path.clone(), Axis::TopBottom));
             }
             path.push(false);
-            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, rect.w, ha), px, py, tol, path) {
+            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, rect.w, ha), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
             path.push(true);
-            if let Some(h) = split_hit(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), px, py, tol, path) {
+            if let Some(h) = split_hit(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
@@ -505,17 +680,24 @@ fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut Vec
     None
 }
 
-fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64) -> bool {
+fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64, pane_gap: i32) -> bool {
     let Node::Split { axis, ratio, a, b } = node else { return false };
-    let gap = 1i32;
     if path.is_empty() {
+        let usable = match axis {
+            Axis::LeftRight => {
+                let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
+                (rect.w - gap).max(2) as f32
+            }
+            Axis::TopBottom => {
+                let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
+                (rect.h - gap).max(2) as f32
+            }
+        };
         match axis {
             Axis::LeftRight => {
-                let usable = (rect.w - gap).max(2) as f32;
                 *ratio = ((px - rect.x as f64) as f32 / usable).clamp(0.1, 0.9);
             }
             Axis::TopBottom => {
-                let usable = (rect.h - gap).max(2) as f32;
                 *ratio = ((py - rect.y as f64) as f32 / usable).clamp(0.1, 0.9);
             }
         }
@@ -523,11 +705,13 @@ fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64
     }
     let (wa, ha) = match axis {
         Axis::LeftRight => {
+            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
             let usable = (rect.w - gap).max(2);
             let wa = ((usable as f32 * *ratio).round() as i32).clamp(1, usable - 1);
             (wa, usable - wa)
         }
         Axis::TopBottom => {
+            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
             let usable = (rect.h - gap).max(2);
             let ha = ((usable as f32 * *ratio).round() as i32).clamp(1, usable - 1);
             (usable - ha, ha)
@@ -537,17 +721,19 @@ fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64
     let rest = &path[1..];
     match axis {
         Axis::LeftRight => {
+            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
             if go_b {
-                apply_split_drag(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), rest, px, py)
+                apply_split_drag(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), rest, px, py, pane_gap)
             } else {
-                apply_split_drag(a, Rect::new(rect.x, rect.y, wa, rect.h), rest, px, py)
+                apply_split_drag(a, Rect::new(rect.x, rect.y, wa, rect.h), rest, px, py, pane_gap)
             }
         }
         Axis::TopBottom => {
+            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
             if go_b {
-                apply_split_drag(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), rest, px, py)
+                apply_split_drag(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), rest, px, py, pane_gap)
             } else {
-                apply_split_drag(a, Rect::new(rect.x, rect.y, rect.w, ha), rest, px, py)
+                apply_split_drag(a, Rect::new(rect.x, rect.y, rect.w, ha), rest, px, py, pane_gap)
             }
         }
     }
@@ -680,6 +866,10 @@ enum MenuAction {
     Edit,
     Insert,
     Run,
+    Paste,
+    SelectAll,
+    ClearScrollback,
+    ResetTerminal,
 }
 
 #[derive(Clone)]
@@ -706,6 +896,10 @@ impl ActionMenu {
             MenuAction::Edit => "Open in editor",
             MenuAction::Insert => "Insert",
             MenuAction::Run => "Run",
+            MenuAction::Paste => "Paste",
+            MenuAction::SelectAll => "Select all",
+            MenuAction::ClearScrollback => "Clear scrollback",
+            MenuAction::ResetTerminal => "Reset terminal",
         }
     }
 }
@@ -752,6 +946,9 @@ pub struct App {
     configured: bool,
     pending_size: Option<(i32, i32)>,
     buffers: Vec<ShmBuffer>,
+    next_buffer_id: u64,
+    last_committed: Option<u64>,
+    row_hashes: Vec<u64>,
     needs_render: bool,
     running: bool,
     // Seat
@@ -766,6 +963,15 @@ pub struct App {
     serial: u32,
     last_click: Option<(Instant, u32, usize, usize)>,
     click_count: u32,
+    last_title_click: Option<Instant>,
+    scrollbar_drag: Option<u64>,
+    dnd_offer: Option<wl_data_offer::WlDataOffer>,
+    dnd_mimes: Vec<String>,
+    dnd_pos: (f64, f64),
+    offer_mimes_map: HashMap<ObjectId, Vec<String>>,
+    output_transforms: HashMap<ObjectId, wl_output::Transform>,
+    current_output_transform: wl_output::Transform,
+    reported_focus: Option<u64>,
     // Clipboard
     ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -787,7 +993,6 @@ pub struct App {
     force_scale: Option<f32>,
     use_viewport_scale: bool,
     viewport: Option<wp_viewport::WpViewport>,
-    _output: Option<wl_output::WlOutput>,
     outputs: Vec<wl_output::WlOutput>,
     output_names: HashMap<u32, ObjectId>,
     output_scale: i32,
@@ -825,6 +1030,7 @@ pub struct App {
     search_pos: Option<(usize, usize)>,
     search_matches: usize,
     search_index: usize,
+    search_last: String,
     copy_mode: bool,
     copy_pos: (usize, usize),
     copy_anchor: (usize, usize),
@@ -841,7 +1047,6 @@ pub struct App {
     active_tab: usize,
     next_pane_id: u64,
     pane_rects: HashMap<u64, Rect>,
-    last_frame: Vec<u32>,
     tab_bar_h: i32,
     base_tab_h: i32,
     last_title: String,
@@ -853,6 +1058,8 @@ pub struct App {
     activation_token: Option<xdg_activation_token_v1::XdgActivationTokenV1>,
     pending_activation: Option<String>,
     activation_requested: bool,
+    launch_token_obj: Option<xdg_activation_token_v1::XdgActivationTokenV1>,
+    launch_token_value: Option<String>,
     buffer_trim_at: u64,
     idle_trim_at: u64,
     scroll_accum: f64,
@@ -865,6 +1072,8 @@ pub struct App {
 #[derive(Clone)]
 enum PendingConfirm {
     CloseWindow,
+    ClosePane(u64),
+    CloseTab(usize),
 }
 
 fn now_ms(start: Instant) -> u64 {
@@ -901,70 +1110,35 @@ fn fit_text(s: &str, max_cells: usize) -> String {
     out
 }
 
-/// Split a command line like a POSIX shell would for simple quoted arguments.
-fn split_command_args(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for c in s.chars() {
-        if escaped {
-            cur.push(c);
-            escaped = false;
-            continue;
-        }
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else if c == '\\' && q == '"' {
-                    escaped = true;
-                } else {
-                    cur.push(c);
-                }
-            }
-            None => {
-                if c == '\\' {
-                    escaped = true;
-                } else if c == '\'' || c == '"' {
-                    quote = Some(c);
-                } else if c.is_whitespace() {
-                    if !cur.is_empty() {
-                        out.push(std::mem::take(&mut cur));
-                    }
-                } else {
-                    cur.push(c);
-                }
-            }
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:+@%=".contains(c)) {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Read a Wayland data-offer pipe without blocking the event loop forever.
 /// Returns Ok(bytes) on EOF (capped at 1 MiB), Err on timeout.
 fn read_offer_timeout(rfile: &File, timeout_ms: u64) -> io::Result<Vec<u8>> {
     let fd = rfile.as_raw_fd();
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-    }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "clipboard read timeout"));
+        }
+        let wait = deadline - now;
+        let ms = (wait.as_millis().max(1)).min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(e);
+        }
+        if r == 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "clipboard read timeout"));
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 && pfd.revents & libc::POLLIN == 0 {
+            return Ok(buf);
+        }
         let n = unsafe { libc::read(fd, tmp.as_mut_ptr() as *mut _, tmp.len()) };
         if n > 0 {
             buf.extend_from_slice(&tmp[..n as usize]);
@@ -979,25 +1153,7 @@ fn read_offer_timeout(rfile: &File, timeout_ms: u64) -> io::Result<Vec<u8>> {
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EAGAIN) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "clipboard read timeout"));
-                }
-                let wait = (deadline - now).min(Duration::from_millis(50));
-                let ms = wait.as_millis().max(1) as i32;
-                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                let r = unsafe { libc::poll(&mut pfd, 1, ms) };
-                if r < 0 {
-                    let e = io::Error::last_os_error();
-                    if e.raw_os_error() != Some(libc::EINTR) {
-                        return Err(e);
-                    }
-                } else if r == 0 {
-                    continue;
-                }
-            }
+            Some(libc::EINTR) | Some(libc::EAGAIN) => continue,
             _ => return Err(err),
         }
     }
@@ -1075,6 +1231,28 @@ impl App {
         }
     }
 
+    fn sync_focus_report(&mut self) {
+        let current = if self.focused { Some(self.focus_id()) } else { None };
+        if self.reported_focus == current {
+            return;
+        }
+        if let Some(old) = self.reported_focus.take() {
+            if let Some(p) = self.panes.get_mut(&old) {
+                if p.term.focus_report {
+                    p.queue_write(b"\x1b[O");
+                }
+            }
+        }
+        if let Some(new) = current {
+            if let Some(p) = self.panes.get_mut(&new) {
+                if p.term.focus_report {
+                    p.queue_write(b"\x1b[I");
+                }
+            }
+        }
+        self.reported_focus = current;
+    }
+
     fn clear_urgency(&mut self, id: u64) {
         if let Some(p) = self.panes.get_mut(&id) {
             if p.urgency {
@@ -1126,7 +1304,13 @@ impl App {
         let mut spans: Vec<(u64, UrlSpan)> = Vec::new();
         for (id, _) in panes {
             let Some(p) = self.panes.get(&id) else { continue };
-            for span in crate::url::find_urls(&p.term, p.scroll_offset, p.term.rows()) {
+            let mut found = crate::url::find_urls(&p.term, p.scroll_offset, p.term.rows());
+            for l in crate::url::find_link_spans(&p.term, p.scroll_offset, p.term.rows()) {
+                if !found.iter().any(|f| f.start == l.start && f.end == l.end) {
+                    found.push(l);
+                }
+            }
+            for span in found {
                 spans.push((id, span));
             }
         }
@@ -1154,7 +1338,7 @@ impl App {
     fn pane_cwd(&self, id: u64) -> Option<String> {
         self.panes
             .get(&id)
-            .and_then(|p| p.cwd.clone())
+            .and_then(|p| proc_cwd(p.pty.pid).or_else(|| p.cwd.clone()))
             .or_else(|| self.tabs.iter().find(|t| node_contains(&t.root, id)).and_then(|t| t.cwd.clone()))
             .or_else(|| self.cfg.cwd.clone())
     }
@@ -1162,7 +1346,27 @@ impl App {
     fn set_status(&mut self, msg: String, ttl_ms: u64) {
         self.status_msg = Some((msg, now_ms(self.start) + ttl_ms));
         self.needs_render = true;
-        self.relayout();
+    }
+
+    fn fresh_activation_token(&mut self) -> Option<String> {
+        let act = self.activation.clone()?;
+        let tok = act.get_activation_token(&self.qh, ());
+        tok.set_surface(&self.surface);
+        let app_id = self.cfg.app_id.clone().unwrap_or_else(|| "wisp".into());
+        tok.set_app_id(app_id);
+        tok.commit();
+        self.launch_token_obj = Some(tok);
+        self.launch_token_value = None;
+        if self.conn.roundtrip().is_err() {
+            if let Some(t) = self.launch_token_obj.take() {
+                t.destroy();
+            }
+            return None;
+        }
+        if let Some(t) = self.launch_token_obj.take() {
+            t.destroy();
+        }
+        self.launch_token_value.take()
     }
 
     fn open_url(&mut self, url: &str, cwd: Option<&str>) {
@@ -1171,8 +1375,12 @@ impl App {
         } else {
             url.to_string()
         };
+        let token = self.fresh_activation_token();
         let mut cmd = Command::new("xdg-open");
         cmd.arg(&target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if let Some(tok) = token {
+            cmd.env("XDG_ACTIVATION_TOKEN", tok);
+        }
         if let Some(c) = cwd {
             if std::path::Path::new(c).is_dir() {
                 cmd.current_dir(c);
@@ -1192,7 +1400,7 @@ impl App {
             self.exit_url_mode();
             return;
         }
-        let Some(ch) = ev.utf8.chars().next() else { return };
+        let Some(ch) = layout_char(ev) else { return };
         let low = ch.to_ascii_lowercase();
         if let Some(t) = self.url_targets.iter().find(|t| t.hint == low) {
             let url = t.span.url.clone();
@@ -1334,7 +1542,7 @@ impl App {
         self.panes.get_mut(&id)
     }
 
-    fn make_buffer(&self, w: i32, h: i32) -> io::Result<ShmBuffer> {
+    fn make_buffer(&self, w: i32, h: i32, id: u64) -> io::Result<ShmBuffer> {
         if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid buffer dimensions"));
         }
@@ -1359,7 +1567,7 @@ impl App {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(ShmBuffer { buffer, _file: file, ptr: ptr as *mut u32, len: size, width: w, height: h, busy: false, retired: false })
+        Ok(ShmBuffer { id, buffer, _file: file, ptr: ptr as *mut u32, len: size, width: w, height: h, busy: false, retired: false })
     }
 
     fn px(&self, logical: i32) -> i32 {
@@ -1368,6 +1576,11 @@ impl App {
 
     fn pad_px(&self) -> i32 {
         self.px(self.cfg.padding)
+    }
+
+    fn pane_area(&self, bw: i32, bh: i32) -> Rect {
+        // Status bar is an overlay: transient messages never resize PTYs or reflow.
+        pane_area_rect(bw, bh, self.tab_bar_h, 0, self.px(self.cfg.margin))
     }
 
     fn buf_size(&self) -> (i32, i32) {
@@ -1453,6 +1666,8 @@ impl App {
         if let Some(c) = &self.pending_confirm {
             return Some(match c {
                 PendingConfirm::CloseWindow => "Close window? [y]es / [n]o".into(),
+                PendingConfirm::ClosePane(_) => "Close pane? [y]es / [n]o".into(),
+                PendingConfirm::CloseTab(_) => "Close tab? [y]es / [n]o".into(),
             });
         }
         if self.search_mode {
@@ -1470,9 +1685,6 @@ impl App {
             let p = self.copy_pos;
             return Some(format!("copy mode  {}:{}  [v] block  [y] copy  [q] quit", p.0, p.1));
         }
-        if !self.ime_preedit.is_empty() {
-            return Some(format!("IME: {}", self.ime_preedit));
-        }
         if let Some(dead) = self.kb.dead_pending() {
             return Some(format!("dead key: {}", dead));
         }
@@ -1484,29 +1696,21 @@ impl App {
         None
     }
 
-    fn status_bar_height(&self) -> i32 {
-        if self.status_bar_text().is_some() {
-            self.renderer.cell_h() as i32 + self.px(8)
-        } else {
-            0
-        }
-    }
-
     fn relayout(&mut self) {
         self.update_chrome();
         let (bw, bh) = self.buf_size();
-        let status_h = self.status_bar_height();
-        let area = Rect::new(0, self.tab_bar_h, bw.max(0), (bh - self.tab_bar_h - status_h).max(0));
+        let area = self.pane_area(bw, bh);
         let cw = self.renderer.cell_w() as usize;
         let ch = self.renderer.cell_h() as usize;
         let mut updates: Vec<(u64, usize, usize)> = Vec::new();
         let mut active_map: HashMap<u64, Rect> = HashMap::new();
+        let pane_gap = self.px(self.cfg.pane_gap);
         for (ti, tab) in self.tabs.iter().enumerate() {
             let mut map = HashMap::new();
             if tab.zoomed {
                 map.insert(tab.focus, area);
             } else {
-                layout_node(&tab.root, area, &mut map);
+                layout_node(&tab.root, area, &mut map, pane_gap);
             }
             if ti == self.active_tab {
                 active_map = map.clone();
@@ -1563,7 +1767,7 @@ impl App {
         let cw = self.renderer.cell_w() as usize;
         let ch = self.renderer.cell_h() as usize;
         let (bw, bh) = self.buf_size();
-        let area = Rect::new(0, self.tab_bar_h, bw, (bh - self.tab_bar_h - self.status_bar_height()).max(0));
+        let area = self.pane_area(bw, bh);
         let c = self.inner_rect(area);
         let cols = ((c.w.max(0) as usize) / cw.max(1)).max(1);
         let rows = ((c.h.max(0) as usize) / ch.max(1)).max(1);
@@ -1571,7 +1775,8 @@ impl App {
     }
 
     fn spawn_pane(&mut self) -> Option<u64> {
-        let cwd = self.focus_pane().and_then(|p| p.cwd.clone())
+        let cwd = self.focus_pane()
+            .and_then(|p| proc_cwd(p.pty.pid).or_else(|| p.cwd.clone()))
             .or_else(|| self.tabs.get(self.active_tab).and_then(|t| t.cwd.clone()))
             .or_else(|| self.cfg.cwd.clone());
         self.spawn_pane_with(cwd.as_deref(), None)
@@ -1643,10 +1848,10 @@ impl App {
     fn divider_at(&self, px: f64, py: f64) -> Option<(Vec<bool>, Axis)> {
         let tab = self.tabs.get(self.active_tab)?;
         let (bw, bh) = self.buf_size();
-        let area = Rect::new(0, self.tab_bar_h, bw.max(0), (bh - self.tab_bar_h).max(0));
+        let area = self.pane_area(bw, bh);
         let tol = self.px(6).max(5) as f64;
         let mut path = Vec::new();
-        split_hit(&tab.root, area, px, py, tol, &mut path)
+        split_hit(&tab.root, area, px, py, tol, &mut path, self.px(self.cfg.pane_gap))
     }
 
     fn dock_pane(&mut self, src: u64, target: u64, zone: DropZone) {
@@ -1671,10 +1876,111 @@ impl App {
         let Some(d) = self.split_drag.as_ref() else { return };
         let path = d.path.clone();
         let (bw, bh) = self.buf_size();
-        let area = Rect::new(0, self.tab_bar_h, bw.max(0), (bh - self.tab_bar_h).max(0));
+        let area = self.pane_area(bw, bh);
+        let gap = self.px(self.cfg.pane_gap);
         let Some(tab) = self.tabs.get_mut(self.active_tab) else { return };
-        if apply_split_drag(&mut tab.root, area, &path, px, py) {
+        if apply_split_drag(&mut tab.root, area, &path, px, py, gap) {
             self.relayout();
+        }
+    }
+
+    fn execute_pending_confirm(&mut self, pc: PendingConfirm) {
+        match pc {
+            PendingConfirm::CloseWindow => self.running = false,
+            PendingConfirm::ClosePane(id) => self.close_pane(id),
+            PendingConfirm::CloseTab(idx) => self.close_tab(idx),
+        }
+        self.relayout();
+        self.needs_render = true;
+    }
+
+    fn request_close_pane(&mut self, id: u64) {
+        if self.cfg.confirm_close {
+            self.pending_confirm = Some(PendingConfirm::ClosePane(id));
+            self.relayout();
+            self.needs_render = true;
+        } else {
+            self.close_pane(id);
+        }
+    }
+
+    fn request_close_tab(&mut self, idx: usize) {
+        if self.cfg.confirm_close {
+            self.pending_confirm = Some(PendingConfirm::CloseTab(idx));
+            self.relayout();
+            self.needs_render = true;
+        } else {
+            self.close_tab(idx);
+        }
+    }
+
+    fn select_all(&mut self) {
+        let Some(p) = self.focus_pane_mut() else { return };
+        let sb = p.term.scrollback.len();
+        let rows = p.term.rows();
+        let cols = p.term.cols();
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let start = (0, 0);
+        let end = (sb + rows - 1, cols - 1);
+        p.selection = Some(Selection::ordered(start, end));
+        p.select_block = false;
+        p.selecting = false;
+        p.scroll_offset = 0;
+        self.selection_committed();
+        if self.cfg.copy_on_select {
+            let p = self.focus_pane().unwrap();
+            if let Some(sel) = p.selection {
+                let text = p.selected_text(sel);
+                if !text.is_empty() {
+                    self.set_clipboard(text.into_bytes());
+                }
+            }
+        }
+        self.needs_render = true;
+    }
+
+    fn clear_scrollback(&mut self) {
+        let Some(p) = self.focus_pane_mut() else { return };
+        p.term.clear_scrollback();
+        p.scroll_offset = 0;
+        p.selection = None;
+        p.selecting = false;
+        self.needs_render = true;
+    }
+
+    fn reset_terminal(&mut self) {
+        let Some(p) = self.focus_pane_mut() else { return };
+        p.term.reset_full();
+        p.parser = vte::Parser::new();
+        p.scroll_offset = 0;
+        p.selection = None;
+        p.selecting = false;
+        p.title.clear();
+        self.relayout();
+        self.needs_render = true;
+    }
+
+    fn jump_prompt(&mut self, forward: bool) {
+        let id = self.focus_id();
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let sb = p.term.scrollback.len();
+        let view_top = sb.saturating_sub(p.scroll_offset.min(sb));
+        let mut marks: Vec<usize> = p.term.prompt_marks.iter().filter(|m| m.kind == 'A').map(|m| m.line).collect();
+        if marks.is_empty() {
+            marks = p.term.prompt_marks.iter().map(|m| m.line).collect();
+        }
+        marks.sort_unstable();
+        marks.dedup();
+        let target = if forward {
+            marks.iter().find(|&&l| l > view_top).copied()
+        } else {
+            marks.iter().rev().find(|&&l| l < view_top).copied()
+        };
+        if let Some(line) = target {
+            p.scroll_offset = sb.saturating_sub(line);
+            self.needs_render = true;
         }
     }
 
@@ -1745,6 +2051,105 @@ impl App {
         self.relayout();
     }
 
+    fn fork_detached_window(
+        &mut self,
+        det_panes: HashMap<u64, Pane>,
+        detached_tab: Tab,
+        next_pane_id: u64,
+    ) -> Result<(), (HashMap<u64, Pane>, Tab)> {
+        let cfg = self.cfg.clone();
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let old_fd = self.conn.as_fd().as_raw_fd();
+            unsafe {
+                libc::close(old_fd);
+            }
+            self.panes.clear();
+            self.tabs.clear();
+            self.portal = None;
+            let initial = DetachedWindow { panes: det_panes, tabs: vec![detached_tab], next_pane_id };
+            if let Err(e) = run_window(cfg, Some(initial), None) {
+                eprintln!("wisp: detached window: {}", e);
+            }
+            unsafe {
+                libc::_exit(0);
+            }
+        }
+        if pid > 0 {
+            Ok(())
+        } else {
+            Err((det_panes, detached_tab))
+        }
+    }
+
+    fn detach_pane(&mut self) {
+        let id = self.focus_id();
+        if id == 0 || !self.panes.contains_key(&id) {
+            return;
+        }
+        let tab_idx = self.active_tab;
+        let Some(tab) = self.tabs.get(tab_idx).cloned() else { return };
+        let mut leaves = Vec::new();
+        leaves_of(&tab.root, &mut leaves);
+        if self.tabs.len() <= 1 && leaves.len() <= 1 {
+            return;
+        }
+        let orig_active = self.active_tab;
+        let Some(pane) = self.panes.remove(&id) else { return };
+        let mut det_panes = HashMap::new();
+        det_panes.insert(id, pane);
+        let detached_tab = Tab {
+            root: Node::Leaf(id),
+            focus: id,
+            cwd: tab.cwd.clone().or_else(|| det_panes.get(&id).and_then(|p| p.cwd.clone())),
+            zoomed: false,
+        };
+        let root = std::mem::replace(&mut self.tabs[tab_idx].root, Node::Leaf(0));
+        match remove_leaf(root, id) {
+            None => {
+                self.tabs.remove(tab_idx);
+                if self.tabs.is_empty() {
+                    // No panes left in this window: put it back and refuse.
+                    self.tabs.insert(tab_idx, tab);
+                    self.panes.insert(id, det_panes.remove(&id).unwrap());
+                    self.active_tab = orig_active;
+                    return;
+                }
+                if tab_idx < self.active_tab {
+                    self.active_tab -= 1;
+                }
+                if self.active_tab >= self.tabs.len() {
+                    self.active_tab = self.tabs.len().saturating_sub(1);
+                }
+            }
+            Some(r) => {
+                let t = &mut self.tabs[tab_idx];
+                t.root = r;
+                t.zoomed = false;
+                if t.focus == id || !self.panes.contains_key(&t.focus) {
+                    let mut rest = Vec::new();
+                    leaves_of(&t.root, &mut rest);
+                    t.focus = rest.first().copied().unwrap_or(0);
+                }
+            }
+        }
+        self.reset_modal();
+        self.relayout();
+        self.needs_render = true;
+        let _ = self.conn.flush();
+        let next_pane_id = self.next_pane_id;
+        match self.fork_detached_window(det_panes, detached_tab, next_pane_id) {
+            Ok(()) => {}
+            Err((mut det_panes, _)) => {
+                self.panes.insert(id, det_panes.remove(&id).unwrap());
+                self.tabs[tab_idx] = tab;
+                self.active_tab = orig_active;
+                self.relayout();
+                eprintln!("wisp: fork failed for pane detach");
+            }
+        }
+    }
+
     fn detach_tab(&mut self, idx: usize) {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() { return; }
         let tab = self.tabs.remove(idx);
@@ -1766,34 +2171,18 @@ impl App {
         self.relayout();
         self.needs_render = true;
         let _ = self.conn.flush();
-        let cfg = self.cfg.clone();
         let next_pane_id = self.next_pane_id;
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            let old_fd = self.conn.as_fd().as_raw_fd();
-            unsafe {
-                libc::close(old_fd);
+        match self.fork_detached_window(det_panes, tab, next_pane_id) {
+            Ok(()) => {}
+            Err((det_panes, tab)) => {
+                self.tabs.insert(idx, tab);
+                for (id, p) in det_panes {
+                    self.panes.insert(id, p);
+                }
+                self.active_tab = idx.min(self.tabs.len().saturating_sub(1));
+                self.relayout();
+                eprintln!("wisp: fork failed for tab detach");
             }
-            self.panes.clear();
-            self.tabs.clear();
-            self.portal = None;
-            let initial = DetachedWindow { panes: det_panes, tabs: vec![tab], next_pane_id };
-            if let Err(e) = run_window(cfg, Some(initial), None) {
-                eprintln!("wisp: detached window: {}", e);
-            }
-            unsafe {
-                libc::_exit(0);
-            }
-        } else if pid > 0 {
-            drop(det_panes);
-        } else {
-            self.tabs.insert(idx, tab);
-            for (id, p) in det_panes {
-                self.panes.insert(id, p);
-            }
-            self.active_tab = idx.min(self.tabs.len().saturating_sub(1));
-            self.relayout();
-            eprintln!("wisp: fork failed for tab detach");
         }
     }
 
@@ -1852,25 +2241,24 @@ impl App {
         if len < 2 {
             return;
         }
+        let target = (self.active_tab as i32 + delta).rem_euclid(len as i32) as usize;
+        self.move_pane_to_tab_idx(target);
+    }
+
+    fn move_pane_to_tab_idx(&mut self, mut target: usize) {
+        let len = self.tabs.len();
+        if len < 2 || target >= len || target == self.active_tab {
+            return;
+        }
         let id = self.focus_id();
         if id == 0 || !self.panes.contains_key(&id) {
             return;
         }
         let src = self.active_tab;
-        let mut target = (src as i32 + delta).rem_euclid(len as i32) as usize;
-        if target == src {
-            return;
-        }
         let root = std::mem::replace(&mut self.tabs[src].root, Node::Leaf(0));
         match remove_leaf(root, id) {
             None => {
                 self.tabs.remove(src);
-                if src < self.active_tab {
-                    self.active_tab -= 1;
-                }
-                if self.active_tab >= self.tabs.len() {
-                    self.active_tab = self.tabs.len().saturating_sub(1);
-                }
                 if src < target {
                     target -= 1;
                 }
@@ -1927,40 +2315,14 @@ impl App {
 
     fn tab_menu_layout(&self, bw: i32, bh: i32) -> Option<(Rect, Vec<(Rect, TabAction, String)>)> {
         let m = self.tab_menu.as_ref()?;
-        let cw = self.renderer.cell_w().max(1) as i32;
-        let ch = self.renderer.cell_h().max(1) as i32;
-        let pad_x = self.px(8).max(4);
-        let pad_y = self.px(4).max(2);
         let labels: Vec<String> = m
             .items
             .iter()
             .enumerate()
             .map(|(i, a)| format!("{}. {}", i + 1, m.label(*a)))
             .collect();
-        let max_chars = labels.iter().map(|s| display_width(s) as i32).max().unwrap_or(8);
-        let w = (max_chars * cw + pad_x * 2).max(self.px(110));
-        let row_h = ch + pad_y * 2;
-        let h = row_h * m.items.len() as i32 + pad_y * 2;
-        let mut x = m.x.round() as i32;
-        let mut y = m.y.round() as i32;
-        if x + w > bw {
-            x = (bw - w).max(0);
-        }
-        if x < 0 {
-            x = 0;
-        }
-        if y + h > bh {
-            y = (bh - h).max(0);
-        }
-        if y < 0 {
-            y = 0;
-        }
-        let menu = Rect::new(x, y, w, h);
-        let mut rows = Vec::new();
-        for (i, (a, label)) in m.items.iter().zip(labels).enumerate() {
-            let ry = menu.y + pad_y + i as i32 * row_h;
-            rows.push((Rect::new(menu.x + pad_x, ry, (menu.w - 2 * pad_x).max(1), row_h), *a, label));
-        }
+        let (menu, rects) = self.layout_popup(bw, bh, m.x as f32, m.y as f32, &labels, self.px(110));
+        let rows = rects.into_iter().zip(m.items.iter().copied().zip(labels)).map(|(r, (a, label))| (r, a, label)).collect();
         Some((menu, rows))
     }
 
@@ -1976,21 +2338,51 @@ impl App {
         None
     }
 
-    fn draw_tab_menu(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
-        let Some((menu, rows)) = self.tab_menu_layout(bw as i32, bh as i32) else { return };
-        let full = Rect::new(0, 0, bw as i32, bh as i32);
+    fn draw_popup_frame(&mut self, pixels: &mut [u32], bw: usize, bh: usize, full: Rect, menu: Rect) {
         let bg = self.renderer.theme.ui_active_bg;
-        let fg = self.renderer.theme.ui_active_fg;
         let border = self.renderer.theme.border;
         let sh = self.px(2).max(1);
         render::blend_rect(pixels, bw, bh, full, Rect::new(menu.x + sh, menu.y + sh, menu.w, menu.h), 0x000000, 120);
         render::fill_rect_opaque(pixels, bw, bh, full, menu, bg);
         render::draw_border(pixels, bw, bh, full, menu, border, self.px(1).max(1));
+    }
+
+    fn draw_popup_text(&mut self, pixels: &mut [u32], bw: usize, bh: usize, row: Rect, text: &str) {
+        let fg = self.renderer.theme.ui_active_fg;
         let ch = self.renderer.fonts.cell_h as i32;
         let baseline_off = self.renderer.fonts.baseline;
+        let base = row.y + (row.h - ch) / 2 + baseline_off;
+        self.renderer.draw_ui_text(pixels, bw, bh, row, row.x, base, text, 0, fg);
+    }
+
+    fn layout_popup(&self, bw: i32, bh: i32, x: f32, y: f32, labels: &[String], min_w: i32) -> (Rect, Vec<Rect>) {
+        let cw = self.renderer.cell_w().max(1) as i32;
+        let ch = self.renderer.cell_h().max(1) as i32;
+        let pad_x = self.px(8).max(4);
+        let pad_y = self.px(4).max(2);
+        let max_chars = labels.iter().map(|s| display_width(s) as i32).max().unwrap_or(8);
+        let w = (max_chars * cw + pad_x * 2).max(min_w);
+        let row_h = ch + pad_y * 2;
+        let h = row_h * labels.len() as i32 + pad_y * 2;
+        let mut mx = x.round() as i32;
+        let mut my = y.round() as i32;
+        if mx + w > bw { mx = (bw - w).max(0); }
+        if mx < 0 { mx = 0; }
+        if my + h > bh { my = (bh - h).max(0); }
+        if my < 0 { my = 0; }
+        let menu = Rect::new(mx, my, w, h);
+        let rows = (0..labels.len())
+            .map(|i| Rect::new(menu.x + pad_x, menu.y + pad_y + i as i32 * row_h, (menu.w - 2 * pad_x).max(1), row_h))
+            .collect();
+        (menu, rows)
+    }
+
+    fn draw_tab_menu(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
+        let Some((menu, rows)) = self.tab_menu_layout(bw as i32, bh as i32) else { return };
+        let full = Rect::new(0, 0, bw as i32, bh as i32);
+        self.draw_popup_frame(pixels, bw, bh, full, menu);
         for (r, _a, label) in rows {
-            let base = r.y + (r.h - ch) / 2 + baseline_off;
-            self.renderer.draw_ui_text(pixels, bw, bh, r, r.x, base, &label, 0, fg);
+            self.draw_popup_text(pixels, bw, bh, r, &label);
         }
     }
 
@@ -1999,11 +2391,7 @@ impl App {
             self.close_tab_menu();
             return;
         }
-        let choose = if ev.keysym == KEY_Return || ev.keysym == KEY_KP_Enter {
-            Some(0usize)
-        } else {
-            ev.utf8.chars().next().and_then(|c| c.to_digit(10)).and_then(|d| if d >= 1 { Some(d as usize - 1) } else { None })
-        };
+        let choose = menu_choice(ev);
         if let Some(i) = choose {
             if let Some(menu) = self.tab_menu.take() {
                 if let Some(a) = menu.items.get(i).copied() {
@@ -2022,7 +2410,7 @@ impl App {
         match action {
             TabAction::Merge => self.merge_tab_into_current(tab),
             TabAction::Detach => self.detach_tab(tab),
-            TabAction::Close => self.close_tab(tab),
+            TabAction::Close => self.request_close_tab(tab),
         }
         self.tab_menu = None;
         self.needs_render = true;
@@ -2161,6 +2549,20 @@ impl App {
                 .unwrap_or(self.output_scale)
         };
         self.set_scale(scale.max(1) as f32);
+        self.update_output_transform();
+    }
+
+    fn update_output_transform(&mut self) {
+        let t = self
+            .entered_outputs
+            .iter()
+            .find_map(|id| self.output_transforms.get(id).copied())
+            .unwrap_or(wl_output::Transform::Normal);
+        if self.current_output_transform != t {
+            self.current_output_transform = t;
+            self.surface.set_buffer_transform(t);
+            self.needs_render = true;
+        }
     }
 
     fn zoom_pane_scroll(&mut self, id: u64, delta: i32) {
@@ -2174,6 +2576,49 @@ impl App {
         if new != cur {
             p.scroll_offset = new as usize;
             self.needs_render = true;
+        }
+    }
+
+    fn scrollbar_metrics(&self, id: u64) -> Option<(i32, i32, i32, i32, i32, usize, usize)> {
+        if !self.cfg.scrollbar {
+            return None;
+        }
+        let p = self.panes.get(&id)?;
+        let rect = *self.pane_rects.get(&id)?;
+        let inner = self.inner_rect(rect);
+        let sb = p.term.scrollback.len();
+        let rows = p.term.rows();
+        if sb == 0 || rows == 0 || inner.h <= 4 || inner.w <= 4 {
+            return None;
+        }
+        let content = content_rect(rect, self.pad_px());
+        let sw = self.px(3).max(2);
+        let sx = (content.x + content.w - sw).max(inner.x + inner.w);
+        let track_h = inner.h;
+        let total = (sb + rows) as i64;
+        let thumb_h = ((track_h as i64 * rows as i64) / total).max(4).min(track_h as i64) as i32;
+        Some((sx, sx + sw, inner.y, track_h, thumb_h, sb, rows))
+    }
+
+    fn scrollbar_hit(&self, id: u64, px: f64, py: f64) -> bool {
+        let Some((x0, x1, top, h, _, _, _)) = self.scrollbar_metrics(id) else { return false };
+        px >= x0 as f64 - 4.0 && px <= x1 as f64 + 4.0 && py >= top as f64 && py <= (top + h) as f64
+    }
+
+    fn scrollbar_set_from_y(&mut self, id: u64, py: f64) {
+        let Some((_, _, top, track_h, thumb_h, sb, _)) = self.scrollbar_metrics(id) else { return };
+        let max_top = (track_h - thumb_h).max(0) as f64;
+        if max_top <= 0.0 || sb == 0 {
+            return;
+        }
+        let frac = ((py - top as f64 - thumb_h as f64 / 2.0) / max_top).clamp(0.0, 1.0);
+        let view_start = (frac * sb as f64).round() as usize;
+        let off = sb.saturating_sub(view_start).min(sb);
+        if let Some(p) = self.panes.get_mut(&id) {
+            if p.scroll_offset != off {
+                p.scroll_offset = off;
+                self.needs_render = true;
+            }
         }
     }
 
@@ -2251,17 +2696,13 @@ impl App {
     }
 
     fn draw_palette(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
-        let list: Vec<CmdInfo> = self.palette_filtered();
+        let list = self.palette_entries();
         let Some(state) = self.palette.as_ref() else { return };
         let cw = self.renderer.cell_w().max(1) as i32;
         let ch = self.renderer.cell_h().max(1) as i32;
         let pad = self.px(8);
         let row_h = ch + self.px(6);
         let w = self.px(560).min(bw as i32 - self.px(20)).max(self.px(220));
-        let max_rows = 12usize.min(list.len().max(1));
-        let h = pad * 2 + row_h * (max_rows as i32 + 1) + ch;
-        let x = ((bw as i32 - w) / 2).max(0);
-        let y = (self.px(28)).max(self.tab_bar_h / 2).min((bh as i32 - h).max(0));
         let full = Rect::new(0, 0, bw as i32, bh as i32);
         let bg = self.renderer.theme.ui_active_bg;
         let fg = self.renderer.theme.ui_active_fg;
@@ -2269,22 +2710,53 @@ impl App {
         let sel_bg = self.renderer.theme.selection;
         let pad_x = self.px(8);
         let sh = self.px(2).max(1);
+        let baseline_off = self.renderer.fonts.baseline;
+        if let Some(edit) = state.edit.as_ref() {
+            let err = state.edit_error.as_ref();
+            let h = pad * 2 + ch + if err.is_some() { ch + self.px(4) } else { 0 };
+            let x = ((bw as i32 - w) / 2).max(0);
+            let y = (self.px(28)).max(self.tab_bar_h / 2).min((bh as i32 - h).max(0));
+            render::blend_rect(pixels, bw, bh, full, Rect::new(x + sh, y + sh, w, h), 0x000000, 120);
+            render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(x, y, w, h), bg);
+            render::draw_border(pixels, bw, bh, full, Rect::new(x, y, w, h), border, self.px(1).max(1));
+            let base0 = y + pad + baseline_off;
+            let line = format!("> {} = {}_", edit.id.name(), edit.buffer);
+            self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base0, &line, 0, fg);
+            if let Some(e) = err {
+                let maxc = ((w - 2 * pad_x).max(1) / cw) as usize;
+                let msg = fit_text(e, maxc);
+                let base1 = base0 + ch + self.px(4);
+                self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base1, &msg, 0, border);
+            }
+            return;
+        }
+        let max_rows = 12usize.min(list.len().max(1));
+        let h = pad * 2 + row_h * (max_rows as i32 + 1) + ch;
+        let x = ((bw as i32 - w) / 2).max(0);
+        let y = (self.px(28)).max(self.tab_bar_h / 2).min((bh as i32 - h).max(0));
         render::blend_rect(pixels, bw, bh, full, Rect::new(x + sh, y + sh, w, h), 0x000000, 120);
         render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(x, y, w, h), bg);
         render::draw_border(pixels, bw, bh, full, Rect::new(x, y, w, h), border, self.px(1).max(1));
-        let base0 = y + pad + self.renderer.fonts.baseline;
-        let query = format!("> {}", state.query);
+        let base0 = y + pad + baseline_off;
+        let query = match state.mode {
+            PaletteMode::Commands => format!("> {}", state.query),
+            PaletteMode::Fonts => format!("> font: {}", state.query),
+            PaletteMode::Presets(id) => format!("> {}: {}", id.name(), state.query),
+            PaletteMode::MoveToTab => format!("> move pane to tab: {}", state.query),
+        };
         self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base0, &query, 0, fg);
-        let baseline_off = self.renderer.fonts.baseline;
         let scroll = if state.selected >= max_rows { state.selected + 1 - max_rows } else { 0 };
-        for (row, info) in list.iter().enumerate().skip(scroll).take(max_rows) {
+        for (row, entry) in list.iter().enumerate().skip(scroll).take(max_rows) {
             let ry = y + pad + row_h * (1 + (row - scroll) as i32);
             let r = Rect::new(x + pad_x, ry, w - 2 * pad_x, row_h);
             if row == state.selected {
                 render::fill_rect_opaque(pixels, bw, bh, full, r, sel_bg);
             }
-            let key = self.binding_text(info.cmd);
-            let text = if key.is_empty() { info.label.to_string() } else { format!("{}   [{}]", info.label, key) };
+            let text = if entry.key_hint.is_empty() {
+                entry.label.clone()
+            } else {
+                format!("{}   [{}]", entry.label, entry.key_hint)
+            };
             let base = ry + (row_h - ch) / 2 + baseline_off;
             let maxc = ((r.w / cw).max(1)) as usize;
             let short = fit_text(&text, maxc);
@@ -2384,7 +2856,9 @@ impl App {
                 if live >= 2 {
                     return;
                 }
-                match self.make_buffer(bw, bh) {
+                let id = self.next_buffer_id;
+                self.next_buffer_id = self.next_buffer_id.wrapping_add(1);
+                match self.make_buffer(bw, bh, id) {
                     Ok(b) => b,
                     Err(e) => {
                         eprintln!("wisp: shm buffer: {}", e);
@@ -2422,30 +2896,52 @@ impl App {
         let theme_bg = self.renderer.theme.bg;
         let base_bg = render::premult(theme_bg, theme_alpha);
         let rects: Vec<(u64, Rect)> = self.pane_rects.iter().map(|(k, v)| (*k, *v)).collect();
-        {
-            let pixels = buf.pixels();
-            pixels.fill(base_bg);
-            // Preserve the last rendered pixels of panes holding DEC 2026 sync so
-            // updates to other panes don't blank them during the sync window.
-            if self.last_frame.len() == pixels.len() {
-                let synced: Vec<Rect> = rects
-                    .iter()
-                    .filter_map(|(id, r)| {
-                        self.panes.get(id).filter(|p| p.term.sync_output).map(|_| *r)
-                    })
-                    .collect();
-                let bw_i = bw as i32;
-                let bh_i = bh as i32;
-                for r in synced {
-                    let c = r.intersect(&Rect::new(0, 0, bw_i, bh_i));
+        let synced_rects: Vec<Rect> = rects
+            .iter()
+            .filter_map(|(id, r)| self.panes.get(id).filter(|p| p.term.sync_output).map(|_| *r))
+            .collect();
+        let mut sync_snaps: Vec<(Rect, Vec<u32>)> = Vec::new();
+        if !synced_rects.is_empty() {
+            let prev_pixels = self
+                .last_committed
+                .and_then(|id| {
+                    self.buffers
+                        .iter()
+                        .find(|b| b.id == id && b.width == bw as i32 && b.height == bh as i32 && !b.retired)
+                })
+                .map(|b| b.pixels_ref());
+            let src: Option<&[u32]> = prev_pixels.or_else(|| {
+                if Some(buf.id) == self.last_committed { Some(buf.pixels_ref()) } else { None }
+            });
+            if let Some(src) = src {
+                let bounds = Rect::new(0, 0, bw as i32, bh as i32);
+                for r in &synced_rects {
+                    let c = r.intersect(&bounds);
                     if c.w <= 0 || c.h <= 0 {
                         continue;
                     }
+                    let mut data = Vec::with_capacity((c.w as usize) * (c.h as usize));
                     for y in c.y..c.y + c.h {
                         let a = y as usize * bw + c.x as usize;
-                        let b = a + c.w as usize;
-                        pixels[a..b].copy_from_slice(&self.last_frame[a..b]);
+                        data.extend_from_slice(&src[a..a + c.w as usize]);
                     }
+                    sync_snaps.push((c, data));
+                }
+            }
+        }
+        let have_sync_snap = sync_snaps.len() == synced_rects.len();
+        {
+            let pixels = buf.pixels();
+            pixels.fill(base_bg);
+            // Preserve the last rendered pixels of panes holding DEC sync so updates
+            // to other panes don't blank them during the sync window.
+            for (c, data) in &sync_snaps {
+                let row_w = c.w as usize;
+                let mut di = 0usize;
+                for y in c.y..c.y + c.h {
+                    let a = y as usize * bw + c.x as usize;
+                    pixels[a..a + row_w].copy_from_slice(&data[di..di + row_w]);
+                    di += row_w;
                 }
             }
             // Tab bar / CSD title strip.
@@ -2505,9 +3001,9 @@ impl App {
             let bell_flash = now_ms(self.start) < self.bell_flash_at;
             for (id, rect) in rects.iter() {
                 let Some(p) = self.panes.get(id) else { continue };
-                // DEC 2026 synchronized output: skip this pane until it flushes or
-                // the timeout expires; other tabs/panes stay live.
-                if p.term.sync_output {
+                // DEC synchronized output: skip this pane until it flushes or the
+                // timeout expires; other tabs/panes stay live.
+                if p.term.sync_output && have_sync_snap {
                     continue;
                 }
                 let view = View {
@@ -2520,24 +3016,50 @@ impl App {
                 let inner = self.inner_rect(*rect);
                 self.renderer.render_pane(pixels, bw, bh, inner, &p.term, &view);
                 let sb = p.term.scrollback.len();
-                if self.cfg.scrollbar && sb > 0 && inner.h > 4 && inner.w > 4 {
-                    let rows = p.term.rows();
-                    if rows > 0 {
-                        let content = content_rect(*rect, self.pad_px());
-                        let total = (sb + rows) as i64;
-                        let track_h = inner.h;
-                        let thumb_h = ((track_h as i64 * rows as i64) / total).max(4).min(track_h as i64) as i32;
-                        let max_top = (track_h - thumb_h).max(0);
-                        let view_start = (sb - p.scroll_offset.min(sb)) as i64;
-                        let denom = (total - rows as i64).max(1);
-                        let ty = inner.y + (max_top as i64 * view_start / denom) as i32;
-                        let sw = self.px(3).max(2);
-                        let sx = (content.x + content.w - sw).max(inner.x + inner.w);
-                        let track = self.renderer.theme.split;
-                        let thumb = self.renderer.theme.cursor;
-                        render::blend_rect(pixels, bw, bh, full, Rect::new(sx, inner.y, sw, inner.h), track, 150);
-                        render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(sx, ty, sw, thumb_h), thumb);
+                if let Some((sx, x1, top, track_h, thumb_h, metric_sb, rows)) = self.scrollbar_metrics(*id) {
+                    let total = (metric_sb + rows) as i64;
+                    let max_top = (track_h - thumb_h).max(0);
+                    let view_start = (metric_sb - p.scroll_offset.min(metric_sb)) as i64;
+                    let denom = (total - rows as i64).max(1);
+                    let ty = top + (max_top as i64 * view_start / denom) as i32;
+                    let sw = (x1 - sx).max(1);
+                    let track = self.renderer.theme.split;
+                    let thumb = self.renderer.theme.cursor;
+                    render::blend_rect(pixels, bw, bh, full, Rect::new(sx, top, sw, track_h), track, 150);
+                    render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(sx, ty, sw, thumb_h), thumb);
+                }
+                let chh = self.renderer.cell_h() as i32;
+                let rows = p.term.rows();
+                if rows > 0 && !p.term.prompt_marks.is_empty() {
+                    let view_top = sb.saturating_sub(p.scroll_offset.min(sb));
+                    for mark in &p.term.prompt_marks {
+                        if let Some(code) = mark.exit {
+                            if mark.line >= view_top && mark.line < view_top + rows {
+                                let y = inner.y + (mark.line - view_top) as i32 * chh;
+                                let col = if code != 0 { 0xe06c75 } else { self.renderer.theme.split };
+                                render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(inner.x, y, self.px(2).max(2), chh), col);
+                            }
+                        }
                     }
+                }
+            }
+            // Inline IME preedit at the focused cursor cell.
+            if !self.ime_preedit.is_empty() {
+                if let (Some(rect), Some(p)) = (self.pane_rects.get(&focus).copied(), self.panes.get(&focus)) {
+                    let inner = self.inner_rect(rect);
+                    let cw = self.renderer.cell_w() as i32;
+                    let ch = self.renderer.cell_h() as i32;
+                    let sb = p.term.scrollback.len() as isize;
+                    let (cx, cy) = p.term.cursor();
+                    let row = ((sb + cy as isize) - (sb - p.scroll_offset.min(p.term.scrollback.len()) as isize) as isize).max(0) as i32;
+                    let x = inner.x + cx as i32 * cw;
+                    let y = inner.y + row * ch;
+                    let w = (display_width(&self.ime_preedit) as i32 * cw).max(cw).min((inner.x + inner.w - x).max(cw));
+                    let bg = self.renderer.theme.ui_active_bg;
+                    let fg = self.renderer.theme.ui_active_fg;
+                    render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(x, y, w, ch), bg);
+                    let base = y + self.renderer.fonts.baseline;
+                    self.renderer.draw_ui_text(pixels, bw, bh, inner, x, base, &self.ime_preedit, 0, fg);
                 }
             }
             if bell_flash {
@@ -2564,6 +3086,15 @@ impl App {
             if self.tab_menu.is_some() {
                 self.draw_tab_menu(pixels, bw, bh);
             }
+            if self.dnd_offer.is_some() {
+                if let Some(id) = self.pane_at(self.dnd_pos.0, self.dnd_pos.1) {
+                    if let Some(rect) = self.pane_rects.get(&id).copied() {
+                        let accent = self.renderer.theme.border;
+                        render::blend_rect(pixels, bw, bh, full, rect, accent, 35);
+                        render::draw_border(pixels, bw, bh, full, rect, accent, self.px(2).max(2));
+                    }
+                }
+            }
             if let Some(d) = &self.pane_drag {
                 if let Some(drop) = d.target {
                     if let Some(rect) = self.pane_rects.get(&drop.target).copied() {
@@ -2589,37 +3120,45 @@ impl App {
                 self.draw_palette(pixels, bw, bh);
             }
         }
-        // Damage only rows that changed since the previous frame (full frame on
-        // first draw or after a buffer size change).
+        // Damage only rows that changed since the previous committed frame. We keep
+        // one 64-bit hash per row instead of a full-frame shadow buffer.
         let mut spans: Vec<(i32, i32)> = Vec::new();
         {
             let cur = buf.pixels_ref();
             let bw_u = buf.width as usize;
-            if self.last_frame.len() == cur.len() && cur.len() == bw_u * buf.height as usize {
-                let mut y = 0usize;
-                while y < buf.height as usize {
-                    let start = y * bw_u;
-                    if cur[start..start + bw_u] != self.last_frame[start..start + bw_u] {
-                        let y0 = y;
-                        y += 1;
-                        while y < buf.height as usize {
-                            let s = y * bw_u;
-                            if cur[s..s + bw_u] == self.last_frame[s..s + bw_u] {
-                                break;
-                            }
-                            y += 1;
-                        }
-                        spans.push((y0 as i32, (y - y0) as i32));
-                    } else {
-                        y += 1;
+            let rows = buf.height as usize;
+            let first_frame = self.row_hashes.len() != rows;
+            if first_frame {
+                self.row_hashes.clear();
+            }
+            let mut in_span = false;
+            let mut span_start = 0i32;
+            for y in 0..rows {
+                let row = &cur[y * bw_u..(y + 1) * bw_u];
+                let mut h: u64 = 0xcbf29ce484222325;
+                for &p in row {
+                    h ^= p as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                let changed = first_frame || self.row_hashes[y] != h;
+                if first_frame {
+                    self.row_hashes.push(h);
+                } else {
+                    self.row_hashes[y] = h;
+                }
+                if changed {
+                    if !in_span {
+                        in_span = true;
+                        span_start = y as i32;
                     }
+                } else if in_span {
+                    in_span = false;
+                    spans.push((span_start, y as i32 - span_start));
                 }
             }
-            if spans.is_empty() && cur.len() != self.last_frame.len() {
-                spans.push((0, buf.height));
+            if in_span {
+                spans.push((span_start, rows as i32 - span_start));
             }
-            self.last_frame.clear();
-            self.last_frame.extend_from_slice(cur);
         }
         let surface = &self.surface;
         surface.attach(Some(&buf.buffer), 0, 0);
@@ -2627,6 +3166,7 @@ impl App {
             surface.damage_buffer(0, *y0, buf.width, *h);
         }
         buf.busy = true;
+        self.last_committed = Some(buf.id);
         self.needs_render = false;
         surface.commit();
         self.buffers.push(buf);
@@ -2662,9 +3202,7 @@ impl App {
             if accept || cancel {
                 if let Some(pc) = self.pending_confirm.take() {
                     if accept {
-                        match pc {
-                            PendingConfirm::CloseWindow => self.running = false,
-                        }
+                        self.execute_pending_confirm(pc);
                     }
                 }
                 self.relayout();
@@ -2676,8 +3214,13 @@ impl App {
             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
             if !clean.is_empty() {
                 if let Some(st) = self.palette.as_mut() {
-                    st.query.push_str(&clean);
-                    st.selected = 0;
+                    if let Some(e) = st.edit.as_mut() {
+                        e.buffer.push_str(&clean);
+                    } else {
+                        st.query.push_str(&clean);
+                        st.selected = 0;
+                    }
+                    st.edit_error = None;
                 }
                 self.needs_render = true;
             }
@@ -2708,18 +3251,21 @@ impl App {
     /// consumed by a modal (so the PTY must not receive backspaces).
     fn delete_ime_surrounding(&mut self, before: u32, after: u32) -> bool {
         if let Some(st) = self.palette.as_mut() {
-            for _ in 0..before.min(4096) {
-                st.query.pop();
+            for _ in 0..before.saturating_add(after).min(4096) {
+                if let Some(e) = st.edit.as_mut() {
+                    e.buffer.pop();
+                } else {
+                    st.query.pop();
+                }
             }
             st.selected = 0;
             self.needs_render = true;
             return true;
         }
         if self.search_mode {
-            for _ in 0..before.min(4096) {
+            for _ in 0..before.saturating_add(after).min(4096) {
                 self.search_query.pop();
             }
-            let _ = after;
             self.search_query_changed();
             return true;
         }
@@ -2734,11 +3280,7 @@ impl App {
             self.close_action_menu();
             return;
         }
-        let choose = if ev.keysym == KEY_Return || ev.keysym == KEY_KP_Enter {
-            Some(0usize)
-        } else {
-            ev.utf8.chars().next().and_then(|c| c.to_digit(10)).and_then(|d| if d >= 1 { Some(d as usize - 1) } else { None })
-        };
+        let choose = menu_choice(ev);
         if let Some(i) = choose {
             if let Some(menu) = self.action_menu.take() {
                 if let Some(a) = menu.items.get(i).copied() {
@@ -2789,6 +3331,7 @@ impl App {
 
     fn handle_search_key(&mut self, ev: &KeyEvent) {
         match ev.keysym {
+            KEY_F3 => self.search_step(!ev.shift),
             KEY_Escape => self.exit_search(),
             KEY_Return | KEY_KP_Enter => self.search_step(true),
             KEY_Down => self.search_step(true),
@@ -2798,7 +3341,7 @@ impl App {
                 self.search_query_changed();
             }
             _ => {
-                if ev.ctrl && ev.utf8.eq_ignore_ascii_case("v") {
+                if ev.ctrl && key_is_letter(ev, 'v') {
                     let text = String::from_utf8_lossy(&self.clipboard_data).into_owned();
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
@@ -2818,8 +3361,27 @@ impl App {
         }
     }
 
+    fn repeat_search(&mut self, forward: bool) {
+        if self.search_last.is_empty() {
+            return;
+        }
+        if !self.search_mode {
+            self.search_mode = true;
+            self.search_query = self.search_last.clone();
+            self.search_pos = None;
+            self.search_matches = 0;
+            self.search_index = 0;
+            self.relayout();
+        }
+        self.search_step(forward);
+        self.needs_render = true;
+    }
+
     fn search_step(&mut self, forward: bool) {
         let query = self.search_query.clone();
+        if !query.is_empty() {
+            self.search_last = query.clone();
+        }
         let mut results: Vec<(usize, u64, usize, usize, usize, usize)> = Vec::new();
         if self.cfg.search_all {
             for (ti, tab) in self.tabs.iter().enumerate() {
@@ -3005,7 +3567,7 @@ impl App {
             }
             KEY_Return | KEY_KP_Enter => self.copy_mode_yank(),
             _ => {
-                let Some(ch) = ev.utf8.chars().next() else { return };
+                let Some(ch) = layout_char(ev) else { return };
                 let (line, col) = self.copy_pos;
                 match ch {
                     'h' => self.copy_mode_move(0, -1),
@@ -3035,20 +3597,539 @@ impl App {
     }
 
     fn open_palette(&mut self) {
-        self.palette = Some(PaletteState { query: String::new(), selected: 0 });
+        self.palette = Some(PaletteState {
+            query: String::new(),
+            selected: 0,
+            edit: None,
+            edit_error: None,
+            mode: PaletteMode::Commands,
+        });
         self.needs_render = true;
     }
 
-    fn palette_filtered(&self) -> Vec<CmdInfo> {
-        let q = self.palette.as_ref().map(|p| p.query.clone()).unwrap_or_default();
-        filter_commands(&q)
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let q = self.palette.as_ref().map(|p| p.query.to_lowercase()).unwrap_or_default();
+        let mode = self.palette.as_ref().map(|p| p.mode).unwrap_or(PaletteMode::Commands);
+        if mode == PaletteMode::MoveToTab {
+            let cur = self.active_tab;
+            let mut out = Vec::new();
+            for i in 0..self.tabs.len() {
+                if i == cur {
+                    continue;
+                }
+                let title = self.tab_title(i);
+                let label = format!("{}: {}", i + 1, title);
+                if q.is_empty()
+                    || label.to_lowercase().contains(&q)
+                    || (i + 1).to_string().contains(&q)
+                {
+                    out.push(PaletteEntry {
+                        label,
+                        key_hint: "move".into(),
+                        action: PaletteAction::Tab(i),
+                    });
+                }
+            }
+            return out;
+        }
+        if mode == PaletteMode::Fonts {
+            let current = self.renderer.fonts.primary_path();
+            return crate::font::mono_fonts()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    q.is_empty()
+                        || f.name.to_lowercase().contains(&q)
+                        || f.path.to_lowercase().contains(&q)
+                })
+                .map(|(i, f)| PaletteEntry {
+                    label: f.name.clone(),
+                    key_hint: if current == Some(f.path.as_str()) { "current".into() } else { String::new() },
+                    action: PaletteAction::Font(i),
+                })
+                .collect();
+        }
+        if let PaletteMode::Presets(id) = mode {
+            let current = self.numeric_setting_value(id);
+            return preset_values(id)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|v| q.is_empty() || v.to_string().contains(&q))
+                .map(|v| PaletteEntry {
+                    label: format!("{}: {}", id.name(), v),
+                    key_hint: if Some(*v) == current { "current".into() } else { String::new() },
+                    action: PaletteAction::Preset(id, *v),
+                })
+                .collect();
+        }
+        let mut out: Vec<PaletteEntry> = filter_commands(&q)
+            .into_iter()
+            .map(|c| PaletteEntry {
+                label: c.label.to_string(),
+                key_hint: self.binding_text(c.cmd),
+                action: PaletteAction::Cmd(c.cmd),
+            })
+            .collect();
+        for id in setting_list() {
+            let meta = id.meta();
+            let name = meta.name;
+            let env_key = format!("WISP_{}", name.to_uppercase());
+            let env_override = self.cfg.env_overrides.iter().any(|k| k.eq_ignore_ascii_case(&env_key));
+            let env_tail = if env_override { " [env]" } else { "" };
+            let label = format!("{}: {} = {}{}", meta.prefix, name, self.setting_value(id), env_tail);
+            if q.is_empty()
+                || label.to_lowercase().contains(&q)
+                || name.to_lowercase().contains(&q)
+                || meta.alias.contains(&q)
+            {
+                let hint = if env_override { format!("{} env", meta.hint) } else { meta.hint.to_string() };
+                out.push(PaletteEntry {
+                    label,
+                    key_hint: hint,
+                    action: PaletteAction::Setting(id),
+                });
+            }
+        }
+        out
+    }
+
+    fn color_text(v: Option<u32>) -> String {
+        v.map(|c| format!("#{:06x}", c)).unwrap_or_else(|| "(theme)".into())
+    }
+
+    fn setting_value(&self, id: SettingId) -> String {
+        match id {
+            SettingId::Theme => match self.cfg.theme {
+                ThemePref::Auto => "auto",
+                ThemePref::Dark => "dark",
+                ThemePref::Light => "light",
+            }
+            .into(),
+            SettingId::Scheme => match self.cfg.scheme {
+                Scheme::Default => "default",
+                Scheme::Flexoki => "flexoki",
+                Scheme::Vscode => "vscode",
+                Scheme::Kanso => "kanso",
+            }
+            .into(),
+            SettingId::SearchScope => if self.cfg.search_all { "all" } else { "pane" }.into(),
+            SettingId::CursorBlink => self.cfg.cursor_blink.to_string(),
+            SettingId::Bell => self.cfg.bell.to_string(),
+            SettingId::Scrollbar => self.cfg.scrollbar.to_string(),
+            SettingId::ConfirmClose => self.cfg.confirm_close.to_string(),
+            SettingId::CopyOnSelect => self.cfg.copy_on_select.to_string(),
+            SettingId::Fullscreen => self.is_fullscreen.to_string(),
+            SettingId::Alpha => format!("{:.2}", self.cfg.alpha as f32 / 255.0),
+            SettingId::Padding => self.cfg.padding.to_string(),
+            SettingId::PaneGap => self.cfg.pane_gap.to_string(),
+            SettingId::Margin => self.cfg.margin.to_string(),
+            SettingId::Font => self.renderer.fonts.primary_path()
+                .map(crate::font::font_label)
+                .unwrap_or_else(|| "(none)".into()),
+            SettingId::FontSize => format!("{:.1}", self.renderer.fonts.px),
+            SettingId::KeyRepeatRate => self.kb.rate.to_string(),
+            SettingId::KeyRepeatDelay => self.kb.delay.to_string(),
+            SettingId::ScrollbackKb => (self.cfg.scrollback_cap / 1024).to_string(),
+            SettingId::Shell => self.cfg.shell.clone().unwrap_or_else(|| "(none)".into()),
+            SettingId::Title => self.cfg.title.clone().unwrap_or_else(|| "(auto)".into()),
+            SettingId::ColorFg => Self::color_text(self.cfg.color_fg),
+            SettingId::ColorBg => Self::color_text(self.cfg.color_bg),
+            SettingId::ColorCursor => Self::color_text(self.cfg.color_cursor),
+            SettingId::ColorSelection => Self::color_text(self.cfg.color_selection),
+            SettingId::ColorAnsi(i) => Self::color_text(self.cfg.color_ansi[i as usize]),
+            SettingId::KeyBinding(id) => match CMD_TABLE.iter().find(|c| c.id == id) {
+                Some(c) => {
+                    let b = self.binding_text(c.cmd);
+                    if b.is_empty() { "none".into() } else { b }
+                }
+                None => "none".into(),
+            },
+        }
+    }
+
+    fn setting_edit_value(&self, id: SettingId) -> String {
+        match id {
+            SettingId::Shell => self.cfg.shell.clone().unwrap_or_default(),
+            SettingId::Title => self.cfg.title.clone().unwrap_or_default(),
+            SettingId::ColorFg => self.cfg.color_fg.map(|c| format!("#{:06x}", c)).unwrap_or_default(),
+            SettingId::ColorBg => self.cfg.color_bg.map(|c| format!("#{:06x}", c)).unwrap_or_default(),
+            SettingId::ColorCursor => self.cfg.color_cursor.map(|c| format!("#{:06x}", c)).unwrap_or_default(),
+            SettingId::ColorSelection => self.cfg.color_selection.map(|c| format!("#{:06x}", c)).unwrap_or_default(),
+            SettingId::ColorAnsi(i) => self.cfg.color_ansi[i as usize].map(|c| format!("#{:06x}", c)).unwrap_or_default(),
+            SettingId::KeyBinding(id) => match CMD_TABLE.iter().find(|c| c.id == id) {
+                Some(c) => self.binding_text(c.cmd),
+                None => String::new(),
+            },
+            _ => self.setting_value(id),
+        }
+    }
+
+    fn cycle_setting(&mut self, id: SettingId) -> Result<(), String> {
+        match id {
+            SettingId::Theme => {
+                let next = match self.cfg.theme {
+                    ThemePref::Auto => ThemePref::Dark,
+                    ThemePref::Dark => ThemePref::Light,
+                    ThemePref::Light => ThemePref::Auto,
+                };
+                self.cfg.theme = next;
+                match next {
+                    ThemePref::Auto => self.enable_auto_theme(),
+                    ThemePref::Dark => {
+                        self.follow_system = false;
+                        self.renderer.set_dark(true);
+                    }
+                    ThemePref::Light => {
+                        self.follow_system = false;
+                        self.renderer.set_dark(false);
+                    }
+                }
+            }
+            SettingId::Scheme => {
+                let next = match self.cfg.scheme {
+                    Scheme::Default => Scheme::Flexoki,
+                    Scheme::Flexoki => Scheme::Vscode,
+                    Scheme::Vscode => Scheme::Kanso,
+                    Scheme::Kanso => Scheme::Default,
+                };
+                self.cfg.scheme = next;
+                self.renderer.set_scheme(next);
+            }
+            SettingId::SearchScope => self.cfg.search_all = !self.cfg.search_all,
+            SettingId::CursorBlink => self.cfg.cursor_blink = !self.cfg.cursor_blink,
+            SettingId::Bell => self.cfg.bell = !self.cfg.bell,
+            SettingId::Scrollbar => {
+                self.cfg.scrollbar = !self.cfg.scrollbar;
+                self.relayout();
+            }
+            SettingId::ConfirmClose => self.cfg.confirm_close = !self.cfg.confirm_close,
+            SettingId::CopyOnSelect => self.cfg.copy_on_select = !self.cfg.copy_on_select,
+            SettingId::Fullscreen => {
+                self.run_command(Cmd::Fullscreen);
+                self.cfg.fullscreen = self.is_fullscreen;
+            }
+            _ => return Err(format!("{} is edited as text", id.name())),
+        }
+        let key = id.name();
+        let value = self.setting_value(id);
+        self.persist_setting(&key, &value);
+        Ok(())
+    }
+
+    fn apply_setting(&mut self, id: SettingId, raw: &str) -> Result<(), String> {
+        let v = raw.trim();
+        match id {
+            SettingId::Alpha => {
+                let f = v.parse::<f32>().map_err(|_| format!("invalid alpha `{}`", v))?;
+                if !f.is_finite() {
+                    return Err(format!("invalid alpha `{}`", v));
+                }
+                let a = (f.clamp(0.1, 1.0) * 255.0).round() as u8;
+                self.cfg.alpha = a;
+                self.renderer.theme.alpha = a;
+                self.renderer.refresh_theme();
+                self.rebuild_buffer();
+            }
+            SettingId::Padding => {
+                let n = v.parse::<i32>().map_err(|_| format!("invalid padding `{}`", v))?;
+                self.cfg.padding = n.clamp(0, 64);
+                self.relayout();
+            }
+            SettingId::PaneGap => {
+                let n = v.parse::<i32>().map_err(|_| format!("invalid pane_gap `{}`", v))?;
+                self.cfg.pane_gap = n.clamp(0, 64);
+                self.relayout();
+            }
+            SettingId::Margin => {
+                let n = v.parse::<i32>().map_err(|_| format!("invalid margin `{}`", v))?;
+                self.cfg.margin = n.clamp(0, 64);
+                self.relayout();
+            }
+            SettingId::FontSize => {
+                let f = v.parse::<f32>().map_err(|_| format!("invalid font_size `{}`", v))?;
+                if !f.is_finite() {
+                    return Err(format!("invalid font_size `{}`", v));
+                }
+                let px = f.clamp(crate::font::MIN_FONT_PX, crate::font::MAX_FONT_PX);
+                self.cfg.font_px = px;
+                self.renderer.set_px(px, self.scale);
+                self.relayout();
+            }
+            SettingId::KeyRepeatRate => {
+                let n = v.parse::<i32>().map_err(|_| format!("invalid key_repeat_rate `{}`", v))?;
+                if n < 0 {
+                    return Err("key_repeat_rate must be >= 0".into());
+                }
+                self.cfg.key_repeat_rate = Some(n);
+                self.kb.rate = n;
+            }
+            SettingId::KeyRepeatDelay => {
+                let n = v.parse::<i32>().map_err(|_| format!("invalid key_repeat_delay `{}`", v))?;
+                if n < 0 {
+                    return Err("key_repeat_delay must be >= 0".into());
+                }
+                self.cfg.key_repeat_delay = Some(n);
+                self.kb.delay = n;
+            }
+            SettingId::ScrollbackKb => {
+                let kb = v.parse::<usize>().map_err(|_| format!("invalid scrollback_kb `{}`", v))?;
+                if kb > 65536 {
+                    return Err("scrollback_kb max is 65536".into());
+                }
+                let cap = kb.saturating_mul(1024);
+                self.cfg.scrollback_cap = cap;
+                for p in self.panes.values_mut() {
+                    p.term.scrollback_cap = cap;
+                }
+            }
+            SettingId::Shell => {
+                self.cfg.shell = if v.is_empty() { None } else { Some(expand_tilde(v)) };
+            }
+            SettingId::Title => {
+                self.cfg.title = if v.is_empty() { None } else { Some(v.to_string()) };
+                self.last_title.clear();
+            }
+            SettingId::ColorFg => {
+                let c = Self::parse_optional_color(v)?;
+                self.cfg.color_fg = c;
+                self.renderer.overrides.fg = c;
+                self.renderer.refresh_theme();
+            }
+            SettingId::ColorBg => {
+                let c = Self::parse_optional_color(v)?;
+                self.cfg.color_bg = c;
+                self.renderer.overrides.bg = c;
+                self.renderer.refresh_theme();
+            }
+            SettingId::ColorCursor => {
+                let c = Self::parse_optional_color(v)?;
+                self.cfg.color_cursor = c;
+                self.renderer.overrides.cursor = c;
+                self.renderer.refresh_theme();
+            }
+            SettingId::ColorSelection => {
+                let c = Self::parse_optional_color(v)?;
+                self.cfg.color_selection = c;
+                self.renderer.overrides.selection = c;
+                self.renderer.refresh_theme();
+            }
+            SettingId::ColorAnsi(i) => {
+                let idx = i as usize;
+                if idx >= 16 {
+                    return Err("invalid ANSI color index".into());
+                }
+                let c = Self::parse_optional_color(v)?;
+                self.cfg.color_ansi[idx] = c;
+                self.renderer.overrides.ansi[idx] = c;
+                self.renderer.refresh_theme();
+            }
+            SettingId::KeyBinding(id) => {
+                let Some(info) = CMD_TABLE.iter().find(|c| c.id == id) else {
+                    return Err(format!("unknown command `{}`", id));
+                };
+                let val = v.to_ascii_lowercase();
+                if !val.is_empty() && val != "none" && parse_binding(&val, info.cmd).is_none() {
+                    return Err(format!("invalid chord `{}`", v));
+                }
+                let cfg_id = id.replace('-', "_");
+                self.cfg.key_bindings.retain(|(k, _)| k.to_ascii_lowercase().replace('-', "_") != cfg_id);
+                let stored = if val.is_empty() { "none".to_string() } else { val };
+                self.cfg.key_bindings.push((cfg_id.clone(), stored.clone()));
+                self.bindings = build_bindings(&self.cfg.key_bindings);
+                self.persist_setting(&format!("key_{}", cfg_id), &stored);
+                return Ok(());
+            }
+            _ => return Err(format!("{} is toggled with Enter", id.name())),
+        }
+        let key = id.name();
+        let value = if matches!(id, SettingId::ColorFg | SettingId::ColorBg | SettingId::ColorCursor | SettingId::ColorSelection | SettingId::ColorAnsi(_) | SettingId::Shell | SettingId::Title) {
+            v.to_string()
+        } else {
+            self.setting_value(id)
+        };
+        self.persist_setting(&key, &value);
+        Ok(())
+    }
+
+    fn numeric_setting_value(&self, id: SettingId) -> Option<i32> {
+        match id {
+            SettingId::Padding => Some(self.cfg.padding),
+            SettingId::PaneGap => Some(self.cfg.pane_gap),
+            SettingId::Margin => Some(self.cfg.margin),
+            _ => None,
+        }
+    }
+
+    fn apply_font_choice(&mut self, idx: usize) {
+        let Some(choice) = crate::font::mono_fonts().get(idx) else { return };
+        let path = choice.path.clone();
+        if !std::path::Path::new(&path).exists() {
+            self.set_status(format!("font: missing {}", path), 3000);
+            return;
+        }
+        self.cfg.font = Some(path.clone());
+        self.cfg.font_bold = None;
+        self.cfg.font_italic = None;
+        self.cfg.font_bold_italic = None;
+        let dark = self.renderer.theme.dark;
+        match Renderer::new_with_config(&self.cfg, dark) {
+            Some(mut r) => {
+                let px = self.renderer.fonts.px;
+                let dpi = self.force_scale.unwrap_or(self.scale);
+                r.set_px(px, dpi);
+                self.renderer = r;
+                self.relayout();
+                self.needs_render = true;
+                self.set_status(format!("font: {}", crate::font::font_label(&path)), 2000);
+                self.persist_setting("font", &path);
+                self.persist_remove_setting("font_bold");
+                self.persist_remove_setting("font_italic");
+                self.persist_remove_setting("font_bold_italic");
+            }
+            None => self.set_status(format!("font: cannot load {}", path), 3000),
+        }
+    }
+
+    fn persist_setting(&mut self, key: &str, value: &str) {
+        let Some(path) = self.cfg.config_file.clone() else {
+            self.set_status("config file disabled: setting not saved".into(), 2500);
+            return;
+        };
+        match crate::config::save_setting(&path, key, value) {
+            Ok(()) => {
+                if !value.is_empty() {
+                    self.set_status(format!("saved {} -> {}", key, path.display()), 1400);
+                }
+            }
+            Err(e) => {
+                let msg = format!("config save: {}: {}", path.display(), e);
+                eprintln!("wisp: {}", msg);
+                self.set_status(msg, 3500);
+            }
+        }
+    }
+
+    fn persist_remove_setting(&mut self, key: &str) {
+        let Some(path) = self.cfg.config_file.clone() else { return };
+        if let Err(e) = crate::config::remove_setting(&path, key) {
+            let msg = format!("config save: {}: {}", path.display(), e);
+            eprintln!("wisp: {}", msg);
+            self.set_status(msg, 3500);
+        }
+    }
+
+    fn reset_setting(&mut self, id: SettingId) {
+        let name = id.name();
+        let Some(path) = self.cfg.config_file.clone() else {
+            self.set_status("reset failed: no config file".into(), 2500);
+            return;
+        };
+        let mut keys = vec![name.clone()];
+        if matches!(id, SettingId::Font) {
+            keys.extend(["font_bold".into(), "font_italic".into(), "font_bold_italic".into()]);
+        }
+        for key in keys {
+            if let Err(e) = crate::config::remove_setting(&path, &key) {
+                let msg = format!("config reset: {}: {}", path.display(), e);
+                eprintln!("wisp: {}", msg);
+                self.set_status(msg, 3500);
+                return;
+            }
+        }
+        self.reload_config();
+        self.palette = None;
+        self.set_status(format!("reset {} to default", name), 2000);
+    }
+
+    fn parse_optional_color(v: &str) -> Result<Option<u32>, String> {
+        if v.is_empty() {
+            Ok(None)
+        } else {
+            parse_color(v).map(Some).ok_or_else(|| format!("invalid color `{}`", v))
+        }
     }
 
     fn handle_palette_key(&mut self, ev: &KeyEvent) {
         if self.palette.is_none() { return; }
+        if self.palette.as_ref().and_then(|p| p.edit.as_ref()).is_some() {
+            match ev.keysym {
+                KEY_Escape => {
+                    if let Some(st) = self.palette.as_mut() {
+                        st.edit = None;
+                        st.edit_error = None;
+                    }
+                }
+                KEY_Return | KEY_KP_Enter => {
+                    let (id, buf) = {
+                        let Some(st) = self.palette.as_ref() else { return };
+                        let Some(e) = st.edit.as_ref() else { return };
+                        (e.id, e.buffer.clone())
+                    };
+                    match self.apply_setting(id, &buf) {
+                        Ok(()) => self.palette = None,
+                        Err(e) => {
+                            if let Some(st) = self.palette.as_mut() {
+                                st.edit_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                KEY_BackSpace => {
+                    if let Some(st) = self.palette.as_mut() {
+                        if let Some(e) = st.edit.as_mut() {
+                            e.buffer.pop();
+                        }
+                        st.edit_error = None;
+                    }
+                }
+                _ => {
+                    if ev.ctrl && key_is_letter(ev, 'u') {
+                        if let Some(st) = self.palette.as_mut() {
+                            if let Some(e) = st.edit.as_mut() {
+                                e.buffer.clear();
+                            }
+                            st.edit_error = None;
+                        }
+                    } else if ev.ctrl && key_is_letter(ev, 'v') {
+                        let text = String::from_utf8_lossy(&self.clipboard_data).into_owned();
+                        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            if let Some(st) = self.palette.as_mut() {
+                                if let Some(e) = st.edit.as_mut() {
+                                    e.buffer.push_str(&clean);
+                                }
+                                st.edit_error = None;
+                            }
+                        }
+                    } else if !ev.ctrl && !ev.alt {
+                        let clean: String = ev.utf8.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            if let Some(st) = self.palette.as_mut() {
+                                if let Some(e) = st.edit.as_mut() {
+                                    e.buffer.push_str(&clean);
+                                }
+                                st.edit_error = None;
+                            }
+                        }
+                    }
+                }
+            }
+            self.needs_render = true;
+            return;
+        }
         match ev.keysym {
             KEY_Escape => {
-                self.palette = None;
+                let sub = self.palette.as_ref().map(|p| p.mode != PaletteMode::Commands).unwrap_or(false);
+                if sub {
+                    if let Some(st) = self.palette.as_mut() {
+                        st.mode = PaletteMode::Commands;
+                        st.query.clear();
+                        st.selected = 0;
+                        st.edit_error = None;
+                    }
+                } else {
+                    self.palette = None;
+                }
                 self.needs_render = true;
             }
             KEY_BackSpace => {
@@ -3059,18 +4140,72 @@ impl App {
                 self.needs_render = true;
             }
             KEY_Return | KEY_KP_Enter => {
-                let cmd = {
+                let action = {
                     let Some(st) = self.palette.as_ref() else { return };
-                    self.palette_filtered().get(st.selected).map(|i| i.cmd)
+                    self.palette_entries().get(st.selected).map(|i| i.action)
                 };
-                self.palette = None;
-                if let Some(c) = cmd {
-                    self.run_command(c);
+                match action {
+                    Some(PaletteAction::Cmd(c)) => {
+                        self.palette = None;
+                        self.run_command(c);
+                    }
+                    Some(PaletteAction::Setting(id)) => {
+                        if id == SettingId::Font {
+                            let current = self.renderer.fonts.primary_path().map(|s| s.to_string());
+                            let choices = crate::font::mono_fonts();
+                            let sel = current
+                                .and_then(|c| choices.iter().position(|f| f.path == c))
+                                .unwrap_or(0);
+                            if let Some(st) = self.palette.as_mut() {
+                                st.mode = PaletteMode::Fonts;
+                                st.query.clear();
+                                st.selected = sel;
+                                st.edit_error = None;
+                            }
+                        } else if let Some(values) = preset_values(id) {
+                            let sel = self
+                                .numeric_setting_value(id)
+                                .and_then(|c| values.iter().position(|v| *v == c))
+                                .unwrap_or(0);
+                            if let Some(st) = self.palette.as_mut() {
+                                st.mode = PaletteMode::Presets(id);
+                                st.query.clear();
+                                st.selected = sel;
+                                st.edit_error = None;
+                            }
+                        } else if id.cycles() {
+                            let res = self.cycle_setting(id);
+                            if let Some(st) = self.palette.as_mut() {
+                                st.edit_error = res.err();
+                            }
+                        } else {
+                            let initial = self.setting_edit_value(id);
+                            if let Some(st) = self.palette.as_mut() {
+                                st.edit = Some(SettingEdit { id, buffer: initial });
+                                st.edit_error = None;
+                            }
+                        }
+                    }
+                    Some(PaletteAction::Font(idx)) => {
+                        self.palette = None;
+                        self.apply_font_choice(idx);
+                    }
+                    Some(PaletteAction::Preset(id, v)) => {
+                        self.palette = None;
+                        if let Err(e) = self.apply_setting(id, &v.to_string()) {
+                            self.set_status(e, 3000);
+                        }
+                    }
+                    Some(PaletteAction::Tab(idx)) => {
+                        self.palette = None;
+                        self.move_pane_to_tab_idx(idx);
+                    }
+                    None => self.palette = None,
                 }
                 self.needs_render = true;
             }
             KEY_Up => {
-                let n = self.palette_filtered().len();
+                let n = self.palette_entries().len();
                 if let Some(st) = self.palette.as_mut() {
                     if n > 0 {
                         st.selected = if st.selected == 0 { n - 1 } else { st.selected - 1 };
@@ -3079,7 +4214,7 @@ impl App {
                 self.needs_render = true;
             }
             KEY_Down => {
-                let n = self.palette_filtered().len();
+                let n = self.palette_entries().len();
                 if let Some(st) = self.palette.as_mut() {
                     if n > 0 {
                         st.selected = (st.selected + 1) % n;
@@ -3088,7 +4223,18 @@ impl App {
                 self.needs_render = true;
             }
             _ => {
-                if ev.ctrl && ev.utf8.eq_ignore_ascii_case("v") {
+                if ev.ctrl && key_is_letter(ev, 'r') {
+                    let action = {
+                        let Some(st) = self.palette.as_ref() else { return };
+                        self.palette_entries().get(st.selected).map(|e| e.action)
+                    };
+                    if let Some(PaletteAction::Setting(id)) = action {
+                        self.reset_setting(id);
+                        self.needs_render = true;
+                        return;
+                    }
+                }
+                if ev.ctrl && key_is_letter(ev, 'v') {
                     let text = String::from_utf8_lossy(&self.clipboard_data).into_owned();
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
@@ -3121,14 +4267,11 @@ impl App {
         let dead_before = self.kb.dead_pending().is_some();
         let ev = self.kb.key_event(evdev, true);
         if let Some(pc) = self.pending_confirm.take() {
-            let accept = ev.keysym == KEY_Return || ev.keysym == KEY_KP_Enter || ev.utf8.eq_ignore_ascii_case("y");
-            let cancel = ev.keysym == KEY_Escape || ev.utf8.eq_ignore_ascii_case("n");
+            let letter = layout_char(&ev).map(|c| c.to_ascii_lowercase());
+            let accept = ev.keysym == KEY_Return || ev.keysym == KEY_KP_Enter || letter == Some('y');
+            let cancel = ev.keysym == KEY_Escape || letter == Some('n');
             if accept {
-                match pc {
-                    PendingConfirm::CloseWindow => {
-                        self.running = false;
-                    }
-                }
+                self.execute_pending_confirm(pc);
                 self.needs_render = true;
             } else if cancel {
                 self.relayout();
@@ -3188,6 +4331,7 @@ impl App {
                 newline_mode: false,
                 kitty_flags: p.term.kitty_flags,
                 app_keypad: p.term.app_keypad,
+                modify_other_keys: p.term.modify_other_keys,
             },
             None => return,
         };
@@ -3220,19 +4364,30 @@ impl App {
 
     fn handle_shortcut(&mut self, ev: &KeyEvent) -> bool {
         let ks = ev.keysym;
+        if ks == KEY_F3 && !ev.ctrl && !ev.alt {
+            self.repeat_search(!ev.shift);
+            return true;
+        }
+        if ev.shift && !ev.ctrl && !ev.alt {
+            match ks {
+                KEY_Page_Up | KEY_Page_Down => {
+                    let id = self.focus_id();
+                    let rows = self.focus_pane().map(|p| p.term.rows() as i32).unwrap_or(1).max(1);
+                    let step = (rows - 1).max(1);
+                    let delta = if ks == KEY_Page_Up { step } else { -step };
+                    self.zoom_pane_scroll(id, delta);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if ev.ctrl && (ks == KEY_Tab || ks == KEY_ISO_Left_Tab) {
             let back = ev.shift || ks == KEY_ISO_Left_Tab;
             self.cycle_tab(if back { -1 } else { 1 });
             return true;
         }
         if ev.alt && !ev.ctrl && !ev.shift {
-            let idx = match ks {
-                KEY_1 => Some(0), KEY_2 => Some(1), KEY_3 => Some(2), KEY_4 => Some(3),
-                KEY_5 => Some(4), KEY_6 => Some(5), KEY_7 => Some(6), KEY_8 => Some(7),
-                KEY_9 => Some(8), KEY_KP_1 => Some(0), KEY_KP_2 => Some(1), KEY_KP_3 => Some(2),
-                KEY_KP_4 => Some(3), KEY_KP_5 => Some(4), KEY_KP_6 => Some(5), KEY_KP_7 => Some(6),
-                KEY_KP_8 => Some(7), KEY_KP_9 => Some(8), _ => None,
-            };
+            let idx = digit_tab_index(ks).or_else(|| digit_tab_index(ev.base_keysym));
             if let Some(idx) = idx {
                 if idx < self.tabs.len() {
                     self.select_tab(idx);
@@ -3276,7 +4431,7 @@ impl App {
     fn run_command(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::NewTab => self.new_tab(),
-            Cmd::ClosePane => { let id = self.focus_id(); self.close_pane(id); }
+            Cmd::ClosePane => { let id = self.focus_id(); self.request_close_pane(id); }
             Cmd::SplitLr => self.split_focused(Axis::LeftRight),
             Cmd::SplitTb => self.split_focused(Axis::TopBottom),
             Cmd::SplitAuto => self.split_auto(),
@@ -3294,23 +4449,34 @@ impl App {
             Cmd::ToggleTheme => {
                 self.follow_system = false;
                 self.renderer.toggle_theme();
+                self.cfg.theme = if self.renderer.theme.dark { ThemePref::Dark } else { ThemePref::Light };
+                let v = self.setting_value(SettingId::Theme);
+                self.persist_setting("theme", &v);
                 self.needs_render = true;
             }
             Cmd::DarkTheme => {
                 self.follow_system = false;
                 self.renderer.set_dark(true);
+                self.cfg.theme = ThemePref::Dark;
+                self.persist_setting("theme", "dark");
                 self.needs_render = true;
             }
             Cmd::LightTheme => {
                 self.follow_system = false;
                 self.renderer.set_dark(false);
+                self.cfg.theme = ThemePref::Light;
+                self.persist_setting("theme", "light");
                 self.needs_render = true;
             }
-            Cmd::AutoTheme => self.enable_auto_theme(),
-            Cmd::SchemeDefault => { self.renderer.set_scheme(Scheme::Default); self.needs_render = true; }
-            Cmd::SchemeFlexoki => { self.renderer.set_scheme(Scheme::Flexoki); self.needs_render = true; }
-            Cmd::SchemeVscode => { self.renderer.set_scheme(Scheme::Vscode); self.needs_render = true; }
-            Cmd::SchemeKanso => { self.renderer.set_scheme(Scheme::Kanso); self.needs_render = true; }
+            Cmd::AutoTheme => {
+                self.cfg.theme = ThemePref::Auto;
+                self.enable_auto_theme();
+                self.persist_setting("theme", "auto");
+            }
+            Cmd::SchemeDefault => { self.cfg.scheme = Scheme::Default; self.renderer.set_scheme(Scheme::Default); self.persist_setting("scheme", "default"); self.needs_render = true; }
+            Cmd::SchemeFlexoki => { self.cfg.scheme = Scheme::Flexoki; self.renderer.set_scheme(Scheme::Flexoki); self.persist_setting("scheme", "flexoki"); self.needs_render = true; }
+            Cmd::SchemeVscode => { self.cfg.scheme = Scheme::Vscode; self.renderer.set_scheme(Scheme::Vscode); self.persist_setting("scheme", "vscode"); self.needs_render = true; }
+            Cmd::SchemeKanso => { self.cfg.scheme = Scheme::Kanso; self.renderer.set_scheme(Scheme::Kanso); self.persist_setting("scheme", "kanso"); self.needs_render = true; }
             Cmd::UrlHints => self.enter_url_mode(),
             Cmd::SmartSelect => self.extend_selection_keyboard(),
             Cmd::ActionMenu => self.open_action_menu_at_cursor(),
@@ -3324,6 +4490,7 @@ impl App {
             Cmd::Palette => self.open_palette(),
             Cmd::Fullscreen => {
                 self.is_fullscreen = !self.is_fullscreen;
+                self.cfg.fullscreen = self.is_fullscreen;
                 if self.is_fullscreen {
                     self.toplevel.set_fullscreen(None);
                 } else {
@@ -3367,9 +4534,25 @@ impl App {
                     self.merge_tab_into_current(src);
                 }
             }
+            Cmd::PaneMoveTab => {
+                if self.tabs.len() < 2 {
+                    self.set_status("no other tab".into(), 2000);
+                } else {
+                    self.open_palette();
+                    if let Some(st) = self.palette.as_mut() {
+                        st.mode = PaletteMode::MoveToTab;
+                    }
+                }
+            }
             Cmd::PaneToNextTab => self.move_pane_to_tab(1),
             Cmd::PaneToPrevTab => self.move_pane_to_tab(-1),
+            Cmd::DetachPane => self.detach_pane(),
             Cmd::DetachTab => self.detach_tab(self.active_tab),
+            Cmd::SelectAll => self.select_all(),
+            Cmd::ClearScrollback => self.clear_scrollback(),
+            Cmd::ResetTerminal => self.reset_terminal(),
+            Cmd::PromptPrev => self.jump_prompt(false),
+            Cmd::PromptNext => self.jump_prompt(true),
             Cmd::Quit => {
                 if self.cfg.confirm_close {
                     self.pending_confirm = Some(PendingConfirm::CloseWindow);
@@ -3443,6 +4626,7 @@ impl App {
                 newline_mode: false,
                 kitty_flags: p.term.kitty_flags,
                 app_keypad: p.term.app_keypad,
+                modify_other_keys: p.term.modify_other_keys,
             },
             None => return,
         };
@@ -3536,7 +4720,7 @@ impl App {
         }
         self.needs_render = true;
         if bounds.is_some() {
-            self.update_primary_from_selection();
+            self.selection_committed();
         }
     }
 
@@ -3544,7 +4728,7 @@ impl App {
         let id = self.focus_id();
         let Some(p) = self.panes.get(&id) else { return };
         let (cx, cy) = p.term.cursor();
-        let row = cy + p.scroll_offset;
+        let row = (cy + p.scroll_offset).min(p.term.rows().saturating_sub(1));
         let Some(rect) = self.pane_rects.get(&id).copied() else { return };
         let inner = self.inner_rect(rect);
         let cw = self.renderer.cell_w() as f64;
@@ -3555,43 +4739,75 @@ impl App {
     }
 
     fn open_action_menu(&mut self, id: u64, px: f64, py: f64) {
-        let Some((line, col)) = self.pixel_to_cell(id, px, py) else { return };
         self.exit_url_mode();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if tab.focus != id {
+                tab.focus = id;
+                self.needs_render = true;
+            }
+        }
+        let cell = self.pixel_to_cell(id, px, py);
         let (token, kind) = {
             let Some(p) = self.panes.get(&id) else { return };
-            let sel_token = p
-                .selection
-                .filter(|s| s.contains(line, col))
-                .map(|s| p.selected_text(s).trim().to_string())
-                .filter(|s| !s.is_empty());
-            let token = match sel_token {
-                Some(t) => t,
-                None => match smart::token_at(&p.term, line, col) {
-                    Some(t) if !t.text.trim().is_empty() => t.text,
-                    _ => return,
-                },
+            if let Some((line, col)) = cell {
+                if let Some(uri) = p.term.link_at(line, col) {
+                    let token = uri.to_string();
+                    let kind = smart::classify(&token);
+                    let mut items = vec![MenuAction::Open, MenuAction::Copy];
+                    items.push(MenuAction::Paste);
+                    items.push(MenuAction::SelectAll);
+                    self.action_menu = Some(ActionMenu { pane: id, x: px, y: py, token, kind, items });
+                    self.needs_render = true;
+                    return;
+                }
+            }
+            let sel_token = match cell {
+                Some((line, col)) => p
+                    .selection
+                    .filter(|s| s.contains(line, col))
+                    .map(|s| p.selected_text(s).trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                None => None,
             };
-            let kind = smart::classify(&token);
-            (token, kind)
+            let smart_token = match cell {
+                Some((line, col)) => match smart::token_at(&p.term, line, col) {
+                    Some(t) if !t.text.trim().is_empty() => Some(t.text),
+                    _ => None,
+                },
+                None => None,
+            };
+            match sel_token.or(smart_token) {
+                Some(token) => { let kind = smart::classify(&token); (token, kind) },
+                None => (String::new(), TokenKind::Word),
+            }
         };
         let mut items = Vec::new();
-        match kind {
-            TokenKind::Url | TokenKind::Email => {
-                items.push(MenuAction::Open);
-                items.push(MenuAction::Copy);
-            }
-            TokenKind::Path | TokenKind::FilePos => {
-                items.push(MenuAction::Open);
-                if editor_available() {
-                    items.push(MenuAction::Edit);
+        if token.trim().is_empty() {
+            items.push(MenuAction::Paste);
+            items.push(MenuAction::SelectAll);
+            items.push(MenuAction::ClearScrollback);
+            items.push(MenuAction::ResetTerminal);
+        } else {
+            match kind {
+                TokenKind::Url | TokenKind::Email => {
+                    items.push(MenuAction::Open);
+                    items.push(MenuAction::Copy);
                 }
-                items.push(MenuAction::Copy);
+                TokenKind::Path | TokenKind::FilePos => {
+                    items.push(MenuAction::Open);
+                    if editor_available() {
+                        items.push(MenuAction::Edit);
+                    }
+                    items.push(MenuAction::Copy);
+                }
+                _ => {
+                    items.push(MenuAction::Copy);
+                    items.push(MenuAction::Insert);
+                    items.push(MenuAction::Run);
+                }
             }
-            _ => {
-                items.push(MenuAction::Copy);
-                items.push(MenuAction::Insert);
-                items.push(MenuAction::Run);
-            }
+            items.push(MenuAction::Paste);
+            items.push(MenuAction::SelectAll);
         }
         self.action_menu = Some(ActionMenu { pane: id, x: px, y: py, token, kind, items });
         self.needs_render = true;
@@ -3605,27 +4821,9 @@ impl App {
 
     fn menu_layout(&self, bw: i32, bh: i32) -> Option<(Rect, Vec<(Rect, MenuAction, String)>)> {
         let m = self.action_menu.as_ref()?;
-        let cw = self.renderer.cell_w().max(1) as i32;
-        let ch = self.renderer.cell_h().max(1) as i32;
-        let pad_x = self.px(8).max(4);
-        let pad_y = self.px(4).max(2);
         let labels: Vec<String> = m.items.iter().enumerate().map(|(i, a)| format!("{}. {}", i + 1, m.label(*a))).collect();
-        let max_chars = labels.iter().map(|s| display_width(s) as i32).max().unwrap_or(8);
-        let w = (max_chars * cw + pad_x * 2).max(self.px(90));
-        let row_h = ch + pad_y * 2;
-        let h = row_h * m.items.len() as i32 + pad_y * 2;
-        let mut x = m.x.round() as i32;
-        let mut y = m.y.round() as i32;
-        if x + w > bw { x = (bw - w).max(0); }
-        if x < 0 { x = 0; }
-        if y + h > bh { y = (bh - h).max(0); }
-        if y < 0 { y = 0; }
-        let menu = Rect::new(x, y, w, h);
-        let mut rows = Vec::new();
-        for (i, (a, label)) in m.items.iter().zip(labels).enumerate() {
-            let ry = menu.y + pad_y + i as i32 * row_h;
-            rows.push((Rect::new(menu.x + pad_x, ry, (menu.w - 2 * pad_x).max(1), row_h), *a, label));
-        }
+        let (menu, rects) = self.layout_popup(bw, bh, m.x as f32, m.y as f32, &labels, self.px(90));
+        let rows = rects.into_iter().zip(m.items.iter().copied().zip(labels)).map(|(r, (a, label))| (r, a, label)).collect();
         Some((menu, rows))
     }
 
@@ -3644,18 +4842,9 @@ impl App {
     fn draw_action_menu(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
         let Some((menu, rows)) = self.menu_layout(bw as i32, bh as i32) else { return };
         let full = Rect::new(0, 0, bw as i32, bh as i32);
-        let bg = self.renderer.theme.ui_active_bg;
-        let fg = self.renderer.theme.ui_active_fg;
-        let border = self.renderer.theme.border;
-        let sh = self.px(2).max(1);
-        render::blend_rect(pixels, bw, bh, full, Rect::new(menu.x + sh, menu.y + sh, menu.w, menu.h), 0x000000, 120);
-        render::fill_rect_opaque(pixels, bw, bh, full, menu, bg);
-        render::draw_border(pixels, bw, bh, full, menu, border, self.px(1).max(1));
-        let ch = self.renderer.fonts.cell_h as i32;
-        let baseline_off = self.renderer.fonts.baseline;
+        self.draw_popup_frame(pixels, bw, bh, full, menu);
         for (r, _a, label) in rows {
-            let base = r.y + (r.h - ch) / 2 + baseline_off;
-            self.renderer.draw_ui_text(pixels, bw, bh, r, r.x, base, &label, 0, fg);
+            self.draw_popup_text(pixels, bw, bh, r, &label);
         }
     }
 
@@ -3694,6 +4883,10 @@ impl App {
                     p.queue_write(b"\r");
                 }
             }
+            MenuAction::Paste => self.paste_clipboard(),
+            MenuAction::SelectAll => self.select_all(),
+            MenuAction::ClearScrollback => self.clear_scrollback(),
+            MenuAction::ResetTerminal => self.reset_terminal(),
         }
         self.needs_render = true;
     }
@@ -3785,8 +4978,10 @@ impl App {
             let ln = base == "emacs" || base == "gedit" || base == "kate" || base == "gnome-text-editor" || base == "xed";
             if matches!(base.as_str(), "code" | "codium" | "cursor" | "subl" | "zed") {
                 cmd.arg("--goto");
-                let _ = col;
-                cmd.arg(format!("{}:{}", abs_s, l));
+                match col.filter(|c| *c > 0) {
+                    Some(c) => cmd.arg(format!("{}:{}:{}", abs_s, l, c)),
+                    None => cmd.arg(format!("{}:{}", abs_s, l)),
+                };
             } else if ln {
                 cmd.arg(format!("+{}", l));
                 cmd.arg(&abs_s);
@@ -3899,6 +5094,39 @@ impl App {
             } else {
                 p.sync_since = None;
             }
+        }
+        let (clip_ops, clip_queries, notifs) = if let Some(p) = self.panes.get_mut(&id) {
+            (
+                std::mem::take(&mut p.term.clipboard_writes),
+                std::mem::take(&mut p.term.clipboard_queries),
+                std::mem::take(&mut p.term.notifications),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        for (target, bytes) in clip_ops {
+            if !self.cfg.osc52_write {
+                continue;
+            }
+            if target == 'p' {
+                self.set_primary(bytes);
+            } else {
+                self.set_clipboard(bytes);
+            }
+        }
+        for target in clip_queries {
+            let data = if target == 'p' { &self.primary_data } else { &self.clipboard_data };
+            let b64 = crate::term::base64_encode(data);
+            let reply = format!("\x1b]52;{};{}\x07", target, b64);
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.queue_write(reply.as_bytes());
+            }
+        }
+        for (title, body) in notifs {
+            let _ = Command::new("notify-send")
+                .arg("-a").arg("wisp").arg("--").arg(&title).arg(&body)
+                .stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn();
         }
         if let Some(c) = cwd_change {
             if let Some(ti) = self.tabs.iter().position(|t| node_contains(&t.root, id)) {
@@ -4027,7 +5255,6 @@ impl App {
         if let Some((_, until)) = &self.status_msg {
             if now >= *until {
                 self.status_msg = None;
-                self.relayout();
                 self.needs_render = true;
             }
         }
@@ -4043,8 +5270,9 @@ impl App {
                         newline_mode: false,
                         kitty_flags: p.term.kitty_flags,
                         app_keypad: p.term.app_keypad,
+                        modify_other_keys: p.term.modify_other_keys,
                     },
-                    None => KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0, app_keypad: false },
+                    None => KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0, app_keypad: false, modify_other_keys: 0 },
                 };
                 let bytes = input::encode_key(&h.ev, modes);
                 let interval = (1000 / self.kb.rate.max(1) as u64).max(10);
@@ -4095,8 +5323,7 @@ impl App {
                 }
             }
         }
-        // Idle-only memory trimming: never walk /proc/self/maps or call
-        // malloc_trim/madvise on every event-loop iteration while active.
+        // Idle-only memory trimming.
         if self.idle_trim_at != 0
             && now >= self.idle_trim_at
             && !self.needs_render
@@ -4107,7 +5334,6 @@ impl App {
                 libc::malloc_trim(0);
             }
             self.renderer.drop_font_pages();
-            drop_library_pages();
         }
     }
 
@@ -4286,8 +5512,8 @@ impl App {
         }
         if alt {
             let keysym = if dir > 0 { KEY_Down } else { KEY_Up };
-            let ev = KeyEvent { keysym, utf8: String::new(), ctrl: false, alt: false, shift: false, release: false };
-            let bytes = input::encode_key(&ev, KeyModes { app_cursor, newline_mode: false, kitty_flags, app_keypad: false });
+            let ev = KeyEvent { keysym, base_keysym: keysym, utf8: String::new(), ctrl: false, alt: false, shift: false, release: false };
+            let bytes = input::encode_key(&ev, KeyModes { app_cursor, newline_mode: false, kitty_flags, app_keypad: false, modify_other_keys: 0 });
             if let Some(p) = self.panes.get_mut(&id) {
                 for _ in 0..dir.abs() {
                     p.queue_write(&bytes);
@@ -4361,6 +5587,72 @@ impl App {
         let text = p.selected_text(sel);
         if !text.is_empty() {
             self.set_primary(text.into_bytes());
+        }
+    }
+
+    fn selection_committed(&mut self) {
+        self.update_primary_from_selection();
+        if !self.cfg.copy_on_select {
+            return;
+        }
+        let Some(p) = self.focus_pane() else { return };
+        let Some(sel) = p.selection else { return };
+        if sel.start == sel.end {
+            return;
+        }
+        let text = p.selected_text(sel);
+        if !text.is_empty() {
+            self.set_clipboard(text.into_bytes());
+        }
+    }
+
+    fn finish_drop(&mut self) {
+        let Some(offer) = self.dnd_offer.take() else { return };
+        let mimes = std::mem::take(&mut self.dnd_mimes);
+        let mime = if mimes.iter().any(|m| m == "text/uri-list") {
+            Some("text/uri-list".to_string())
+        } else {
+            Self::pick_mime(&mimes)
+        };
+        let Some(mime) = mime else {
+            offer.destroy();
+            return;
+        };
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            offer.destroy();
+            return;
+        }
+        let rfile = unsafe { File::from_raw_fd(fds[0]) };
+        let wfile = unsafe { File::from_raw_fd(fds[1]) };
+        offer.receive(mime.clone(), wfile.as_fd());
+        drop(wfile);
+        let _ = self.conn.flush();
+        let data = read_offer_timeout(&rfile, 500).unwrap_or_default();
+        let text = String::from_utf8_lossy(&data).into_owned();
+        offer.finish();
+        offer.destroy();
+        let payload = if mime == "text/uri-list" {
+            let paths: Vec<String> = text
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter_map(uri_to_path)
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            paths.iter().map(|p| shell_quote(p)).collect::<Vec<_>>().join(" ")
+        } else {
+            text.replace('\0', "")
+        };
+        if payload.is_empty() {
+            return;
+        }
+        let target = self.pane_at(self.dnd_pos.0, self.dnd_pos.1).unwrap_or_else(|| self.focus_id());
+        if let Some(p) = self.panes.get_mut(&target) {
+            p.write_paste(&payload);
+            self.needs_render = true;
         }
     }
 
@@ -4574,10 +5866,12 @@ impl App {
                     }
                 }
             }
-            if let Some(e) = self.edge_hit(px, py) {
-                if let (Some(seat), Some(edge)) = (self.seat.clone(), edge_to_xdg(e)) {
-                    self.toplevel.resize(&seat, serial, edge);
-                    return;
+            if self.tab_bar_h == 0 || (py as i32) >= self.tab_bar_h {
+                if let Some(e) = self.edge_hit(px, py) {
+                    if let (Some(seat), Some(edge)) = (self.seat.clone(), edge_to_xdg(e)) {
+                        self.toplevel.resize(&seat, serial, edge);
+                        return;
+                    }
                 }
             }
         }
@@ -4607,7 +5901,7 @@ impl App {
                 let (hits, plus) = self.tab_layout();
                 for h in hits {
                     if h.close.contains(px, py) || (button == 274 && h.tab.contains(px, py)) {
-                        self.close_tab(h.idx);
+                        self.request_close_tab(h.idx);
                         return;
                     }
                     if h.tab.contains(px, py) {
@@ -4638,8 +5932,16 @@ impl App {
                     }
                     return;
                 }
-                // Empty tab strip area: start a window move (CSD).
+                // Empty tab strip area: double-click maximizes, drag moves (CSD).
                 if button == 272 {
+                    let now = Instant::now();
+                    let dbl = self.last_title_click.map(|t| now.duration_since(t) < Duration::from_millis(400)).unwrap_or(false);
+                    if dbl {
+                        self.last_title_click = None;
+                        self.run_command(Cmd::Maximize);
+                        return;
+                    }
+                    self.last_title_click = Some(now);
                     if let Some(seat) = self.seat.clone() {
                         self.toplevel._move(&seat, serial);
                     }
@@ -4663,12 +5965,23 @@ impl App {
                 p.term.sync_output = false;
                 p.sync_since = None;
             }
+            if button == 272 && pressed && self.scrollbar_hit(id, px, py) {
+                self.scrollbar_drag = Some(id);
+                self.scrollbar_set_from_y(id, py);
+                return;
+            }
             let shift = self.kb.mod_active("Shift");
             let alt = self.kb.mod_active("Alt") || self.kb.mod_active("Mod1");
             let ctrl = self.kb.mod_active("Control") || self.kb.mod_active("Ctrl");
             let tracking = self.panes.get(&id).map(|p| p.term.mouse_tracking()).unwrap_or(false);
             if ctrl && !shift && !tracking && button == 272 {
                 if let Some((line, col)) = self.pixel_to_cell(id, px, py) {
+                    let link_uri = self.panes.get(&id).and_then(|p| p.term.link_at(line, col)).map(|s| s.to_string());
+                    if let Some(uri) = link_uri {
+                        let cwd = self.pane_cwd(id);
+                        self.open_url(&uri, cwd.as_deref());
+                        return;
+                    }
                     let tok = self.panes.get(&id).and_then(|p| smart::token_at(&p.term, line, col));
                     if let Some(t) = tok {
                         if matches!(t.kind, TokenKind::Url | TokenKind::Path | TokenKind::FilePos | TokenKind::Email) {
@@ -4769,11 +6082,16 @@ impl App {
                 }
             }
             if count >= 2 {
-                self.update_primary_from_selection();
+                self.selection_committed();
             }
             self.needs_render = true;
         } else {
             if button == 272 {
+                if self.scrollbar_drag.take().is_some() {
+                    self.pointer_down = false;
+                    self.needs_render = true;
+                    return;
+                }
                 if let Some(td) = self.tab_drag.take() {
                     if td.active && py > self.tab_bar_h as f64 + self.px(24) as f64 && self.tabs.len() > 1 {
                         self.detach_tab(td.src);
@@ -4840,7 +6158,7 @@ impl App {
                 }
             }
             if completed {
-                self.update_primary_from_selection();
+                self.selection_committed();
             }
         }
     }
@@ -4969,6 +6287,16 @@ fn filter_commands(query: &str) -> Vec<CmdInfo> {
         .collect()
 }
 
+fn digit_tab_index(k: u32) -> Option<usize> {
+    match k {
+        KEY_1 => Some(0), KEY_2 => Some(1), KEY_3 => Some(2), KEY_4 => Some(3),
+        KEY_5 => Some(4), KEY_6 => Some(5), KEY_7 => Some(6), KEY_8 => Some(7),
+        KEY_9 => Some(8), KEY_KP_1 => Some(0), KEY_KP_2 => Some(1), KEY_KP_3 => Some(2),
+        KEY_KP_4 => Some(3), KEY_KP_5 => Some(4), KEY_KP_6 => Some(5), KEY_KP_7 => Some(6),
+        KEY_KP_8 => Some(7), KEY_KP_9 => Some(8), _ => None,
+    }
+}
+
 fn build_bindings(overrides: &[(String, String)]) -> Vec<Binding> {
     let mut out: Vec<Binding> = CMD_TABLE
         .iter()
@@ -5007,24 +6335,46 @@ fn norm_key(ks: u32, shift: bool) -> u32 {
     k
 }
 
-fn binding_matches(b: &Binding, ev: &KeyEvent) -> bool {
-    ev.ctrl == b.ctrl && ev.alt == b.alt && ev.shift == b.shift && norm_key(ev.keysym, ev.shift) == b.key
+fn key_is_letter(ev: &KeyEvent, ch: char) -> bool {
+    let lower = ch.to_ascii_lowercase() as u32;
+    let upper = ch.to_ascii_uppercase() as u32;
+    let k = ev.keysym;
+    let b = ev.base_keysym;
+    k == lower || k == upper || b == lower || b == upper
 }
 
-fn editor_available() -> bool {
-    std::env::var("VISUAL").ok().filter(|s| !s.is_empty()).or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty())).is_some()
-}
-
-fn expand_tilde(s: &str) -> String {
-    if let Ok(h) = std::env::var("HOME") {
-        if s == "~" {
-            return h;
-        }
-        if let Some(rest) = s.strip_prefix("~/") {
-            return format!("{}/{}", h, rest);
-        }
+/// Physical US-layout character for modal/menu/navigation keys (layout-independent).
+fn layout_char(ev: &KeyEvent) -> Option<char> {
+    let ks = if ev.base_keysym != 0 { ev.base_keysym } else { ev.keysym };
+    if !(0x20..=0x7e).contains(&ks) {
+        return None;
     }
-    s.to_string()
+    let mut c = ks as u8 as char;
+    if ev.shift {
+        c = match c {
+            'a'..='z' => c.to_ascii_uppercase(),
+            '1' => '!', '2' => '@', '3' => '#', '4' => '$', '5' => '%',
+            '6' => '^', '7' => '&', '8' => '*', '9' => '(', '0' => ')',
+            '-' => '_', '=' => '+', '[' => '{', ']' => '}', '\\' => '|',
+            ';' => ':', '\'' => '"', ',' => '<', '.' => '>', '/' => '?', '`' => '~',
+            _ => c,
+        };
+    }
+    Some(c)
+}
+
+fn menu_choice(ev: &KeyEvent) -> Option<usize> {
+    layout_char(ev)
+        .and_then(|c| c.to_digit(10))
+        .and_then(|d| if d >= 1 { Some(d as usize - 1) } else { None })
+}
+
+fn binding_matches(b: &Binding, ev: &KeyEvent) -> bool {
+    if ev.ctrl != b.ctrl || ev.alt != b.alt || ev.shift != b.shift {
+        return false;
+    }
+    norm_key(ev.keysym, ev.shift) == b.key
+        || (ev.base_keysym != 0 && norm_key(ev.base_keysym, ev.shift) == b.key)
 }
 
 fn arm_timer(fd: RawFd, ms: u64) {
@@ -5045,37 +6395,6 @@ fn disarm_timer(fd: RawFd) {
     };
     unsafe {
         libc::timerfd_settime(fd, 0, &its, ptr::null_mut());
-    }
-}
-
-/// Drop clean read-only executable pages of libraries unused while idle and the
-/// loader cache; they refault from the page cache on demand. Skips writable/RELRO maps.
-fn drop_library_pages() {
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
-    for line in maps.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(range), Some(perms), Some(_off), Some(_dev), Some(_ino), Some(path)) =
-            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let target = path == "/etc/ld.so.cache"
-            || (perms.contains('x')
-                && (path.contains("libxkbcommon.so")
-                    || path.contains("libgcc_s.so")
-                    || path.contains("ld-linux")));
-        if !target || perms.contains('w') {
-            continue;
-        }
-        let Some((a, b)) = range.split_once('-') else { continue };
-        let (Ok(start), Ok(end)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else {
-            continue;
-        };
-        if end > start {
-            unsafe {
-                libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
-            }
-        }
     }
 }
 
@@ -5181,8 +6500,6 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         output_names.insert(g.name, o.id());
         outputs.push(o);
     }
-    let _output = outputs.first().cloned();
-
     let surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg_surface.get_toplevel(&qh, ());
@@ -5267,6 +6584,9 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         configured: false,
         pending_size: None,
         buffers: Vec::new(),
+        next_buffer_id: 1,
+        last_committed: None,
+        row_hashes: Vec::new(),
         needs_render: true,
         running: true,
         seat,
@@ -5280,6 +6600,15 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         serial: 0,
         last_click: None,
         click_count: 0,
+        last_title_click: None,
+        scrollbar_drag: None,
+        dnd_offer: None,
+        dnd_mimes: Vec::new(),
+        dnd_pos: (-1.0, -1.0),
+        offer_mimes_map: HashMap::new(),
+        output_transforms: HashMap::new(),
+        current_output_transform: wl_output::Transform::Normal,
+        reported_focus: None,
         ddm,
         data_device,
         clipboard_offer: None,
@@ -5298,7 +6627,6 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         force_scale: cfg.force_scale,
         use_viewport_scale,
         viewport,
-        _output,
         outputs,
         output_names,
         output_scale: 1,
@@ -5333,6 +6661,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         search_pos: None,
         search_matches: 0,
         search_index: 0,
+        search_last: String::new(),
         copy_mode: false,
         copy_pos: (0, 0),
         copy_anchor: (0, 0),
@@ -5348,7 +6677,6 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         active_tab: 0,
         next_pane_id,
         pane_rects: HashMap::new(),
-        last_frame: Vec::new(),
         tab_bar_h: base_tab_h,
         base_tab_h,
         last_title: String::new(),
@@ -5360,6 +6688,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         activation_token: None,
         pending_activation: activation_token,
         activation_requested: false,
+        launch_token_obj: None,
+        launch_token_value: None,
         buffer_trim_at: 0,
         idle_trim_at: 0,
         scroll_accum: 0.0,
@@ -5383,6 +6713,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wayland dispatch: {:?}", e)))?;
 
         app.pump_portal();
+        app.sync_focus_report();
         app.update_ime_cursor_rect();
         app.sync_clipboard_owner();
         app.sync_primary_owner();
@@ -5450,8 +6781,6 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
             disarm_timer(app.timerfd);
         }
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        if n >= 0 {
-        }
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.raw_os_error() == Some(libc::EINTR) {
@@ -5499,20 +6828,12 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
             }
         }
 
-        // Reap children: mark exited and keep draining the PTY until EOF/EIO
-        // so short-lived commands don't lose buffered output.
-        for (pid, status) in pty::reap_children() {
-            for p in app.panes.values_mut() {
-                if p.pty.pid == pid {
-                    p.exited = true;
-                    p.exit_status = Some(status);
-                }
-            }
-        }
+        // Reap children: keep draining the PTY until EOF/EIO so short-lived
+        // commands don't lose buffered output.
+        let _ = pty::reap_children();
     }
-    for (id, p) in app.panes.iter_mut() {
+    for p in app.panes.values_mut() {
         p.pty.terminate();
-        let _ = id;
     }
     pty::reap_children();
     disarm_timer(app.timerfd);
@@ -5573,11 +6894,20 @@ impl Dispatch<wl_surface::WlSurface, ()> for App {
 
 impl Dispatch<wl_output::WlOutput, ()> for App {
     fn event(state: &mut Self, output: &wl_output::WlOutput, event: wl_output::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
-        if let wl_output::Event::Scale { factor } = event {
-            let factor = factor.max(1);
-            state.output_scales.insert(output.id(), factor);
-            state.output_scale = state.output_scales.values().copied().max().unwrap_or(factor);
-            state.update_scale_from_outputs();
+        match event {
+            wl_output::Event::Scale { factor } => {
+                let factor = factor.max(1);
+                state.output_scales.insert(output.id(), factor);
+                state.output_scale = state.output_scales.values().copied().max().unwrap_or(factor);
+                state.update_scale_from_outputs();
+            }
+            wl_output::Event::Geometry { transform, .. } => {
+                if let WEnum::Value(t) = transform {
+                    state.output_transforms.insert(output.id(), t);
+                    state.update_output_transform();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -5663,8 +6993,14 @@ delegate_noop!(App: ignore wl_shm::WlShm);
 delegate_noop!(App: ignore xdg_activation_v1::XdgActivationV1);
 
 impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for App {
-    fn event(state: &mut Self, _tok: &xdg_activation_token_v1::XdgActivationTokenV1, event: xdg_activation_token_v1::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
+    fn event(state: &mut Self, tok: &xdg_activation_token_v1::XdgActivationTokenV1, event: xdg_activation_token_v1::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
         if let xdg_activation_token_v1::Event::Done { token } = event {
+            if state.launch_token_obj.as_ref().map(|t| t.id() == tok.id()).unwrap_or(false) {
+                state.launch_token_value = Some(token);
+                state.launch_token_obj = None;
+                tok.destroy();
+                return;
+            }
             if let Some(act) = &state.activation {
                 act.activate(token, &state.surface);
             }
@@ -5899,6 +7235,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 let s = state.scale as f64;
                 let (px, py) = (surface_x * s, surface_y * s);
                 state.pointer_pos = (px, py);
+                if let Some(id) = state.scrollbar_drag {
+                    state.scrollbar_set_from_y(id, py);
+                    return;
+                }
                 if let Some((src, active, start_x)) = state.tab_drag.as_ref().map(|t| (t.src, t.active, t.start_x)) {
                     let now_active = active || (px - start_x).abs() > state.renderer.cell_w() as f64;
                     if let Some(t) = state.tab_drag.as_mut() {
@@ -5982,14 +7322,42 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
     fn event(state: &mut Self, _dev: &wl_data_device::WlDataDevice, event: wl_data_device::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
         match event {
             wl_data_device::Event::DataOffer { id } => {
-                state.clipboard_offer = Some(id);
-                state.offer_mimes.clear();
+                state.offer_mimes_map.entry(id.id()).or_default();
             }
             wl_data_device::Event::Selection { id } => {
-                if id.is_none() {
-                    state.offer_mimes.clear();
-                }
+                state.offer_mimes = id
+                    .as_ref()
+                    .and_then(|o| state.offer_mimes_map.remove(&o.id()))
+                    .unwrap_or_default();
                 state.clipboard_offer = id;
+            }
+            wl_data_device::Event::Enter { serial, x, y, id, .. } => {
+                let s = state.scale as f64;
+                state.dnd_pos = (x as f64 * s, y as f64 * s);
+                if let Some(offer) = id {
+                    state.dnd_mimes = state.offer_mimes_map.remove(&offer.id()).unwrap_or_default();
+                    if state.dnd_mimes.iter().any(|m| m == "text/uri-list") {
+                        offer.accept(serial, Some("text/uri-list".to_string()));
+                    } else if state.dnd_mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
+                        offer.accept(serial, Some("text/plain;charset=utf-8".to_string()));
+                    } else {
+                        offer.accept(serial, None);
+                    }
+                    state.dnd_offer = Some(offer);
+                }
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                let s = state.scale as f64;
+                state.dnd_pos = (x as f64 * s, y as f64 * s);
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(o) = state.dnd_offer.take() {
+                    o.destroy();
+                }
+                state.dnd_mimes.clear();
+            }
+            wl_data_device::Event::Drop => {
+                state.finish_drop();
             }
             _ => {}
         }
@@ -6001,9 +7369,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
-    fn event(state: &mut Self, _offer: &wl_data_offer::WlDataOffer, event: wl_data_offer::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
+    fn event(state: &mut Self, offer: &wl_data_offer::WlDataOffer, event: wl_data_offer::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
         if let wl_data_offer::Event::Offer { mime_type } = event {
-            state.offer_mimes.push(mime_type);
+            if let Some(v) = state.offer_mimes_map.get_mut(&offer.id()) {
+                v.push(mime_type);
+            } else {
+                state.offer_mimes.push(mime_type);
+            }
         }
     }
 }
@@ -6052,7 +7424,7 @@ mod tests {
         let mut rest = remove_leaf(root, 2).unwrap();
         assert!(dock_leaf(&mut rest, 1, 2, DropZone::Bottom));
         let mut rects = HashMap::new();
-        layout_node(&rest, Rect::new(0, 0, 100, 100), &mut rects);
+        layout_node(&rest, Rect::new(0, 0, 100, 100), &mut rects, 1);
         assert_eq!(rects.len(), 2);
         assert!(rects[&1].y < rects[&2].y);
     }
@@ -6077,6 +7449,44 @@ mod tests {
     }
 
     #[test]
+    fn pane_area_rect_applies_margin_inside_chrome() {
+        let r = pane_area_rect(1000, 600, 30, 20, 8);
+        assert_eq!(r, Rect::new(8, 38, 984, 600 - 30 - 20 - 16));
+        let clipped = pane_area_rect(10, 10, 30, 20, 64);
+        assert_eq!(clipped.w, 0);
+        assert_eq!(clipped.h, 0);
+    }
+
+    #[test]
+    fn layout_node_respects_pane_gap() {
+        let root = Node::Split {
+            axis: Axis::LeftRight,
+            ratio: 0.5,
+            a: Box::new(Node::Leaf(1)),
+            b: Box::new(Node::Leaf(2)),
+        };
+        let mut rects = HashMap::new();
+        layout_node(&root, Rect::new(0, 0, 101, 20), &mut rects, 9);
+        assert_eq!(rects[&1].y, 0);
+        assert_eq!(rects[&1].h, 20);
+        assert_eq!(rects[&2].x - (rects[&1].x + rects[&1].w), 9);
+        assert_eq!(rects[&1].x + rects[&1].w + 9 + rects[&2].w, 101);
+    }
+
+    #[test]
+    fn preset_lists_cover_defaults_and_step() {
+        assert!(BOX_PRESETS.contains(&0));
+        assert!(BOX_PRESETS.contains(&8));
+        assert!(BOX_PRESETS.windows(2).all(|w| w[0] < w[1]));
+        assert!(GAP_PRESETS.contains(&1));
+        assert!(GAP_PRESETS.windows(2).all(|w| w[0] < w[1]));
+        assert!(BOX_PRESETS.iter().all(|v| (0..=64).contains(v)));
+        assert_eq!(preset_values(SettingId::Padding), Some(BOX_PRESETS));
+        assert_eq!(preset_values(SettingId::Margin), Some(BOX_PRESETS));
+        assert_eq!(preset_values(SettingId::PaneGap), Some(GAP_PRESETS));
+    }
+
+    #[test]
     fn divider_hit_and_drag_updates_ratio() {
         let area = Rect::new(0, 0, 201, 100);
         let mut root = Node::Split {
@@ -6086,11 +7496,11 @@ mod tests {
             b: Box::new(Node::Leaf(2)),
         };
         let mut path = Vec::new();
-        let hit = split_hit(&root, area, 101.0, 50.0, 6.0, &mut path).unwrap();
+        let hit = split_hit(&root, area, 101.0, 50.0, 6.0, &mut path, 1).unwrap();
         assert!(hit.0.is_empty());
         assert_eq!(hit.1, Axis::LeftRight);
-        assert!(split_hit(&root, area, 20.0, 50.0, 6.0, &mut path).is_none());
-        assert!(apply_split_drag(&mut root, area, &hit.0, 140.0, 50.0));
+        assert!(split_hit(&root, area, 20.0, 50.0, 6.0, &mut path, 1).is_none());
+        assert!(apply_split_drag(&mut root, area, &hit.0, 140.0, 50.0, 1));
         let ratio = match root {
             Node::Split { ratio, .. } => ratio,
             _ => 0.0,
@@ -6109,12 +7519,78 @@ mod extra_tests {
         let tab = bs.iter().find(|b| b.cmd == Cmd::NewTab).unwrap();
         let ev = KeyEvent { keysym: 'T' as u32, ctrl: true, shift: true, ..Default::default() };
         assert!(binding_matches(tab, &ev));
+        let ru_ev = KeyEvent { keysym: 'Е' as u32, base_keysym: 't' as u32, ctrl: true, shift: true, ..Default::default() };
+        assert!(binding_matches(tab, &ru_ev));
         let ov = vec![("new_tab".to_string(), "alt+n".to_string()), ("prev_pane".to_string(), "alt+p".to_string())];
         let bs = build_bindings(&ov);
         assert!(!bs.iter().any(|b| b.cmd == Cmd::NewTab && b.key == 't' as u32));
         assert!(bs.iter().any(|b| b.cmd == Cmd::PrevPane && b.alt && b.key == 'p' as u32));
         let none = vec![("quit".to_string(), "none".to_string())];
         assert!(!build_bindings(&none).iter().any(|b| b.cmd == Cmd::Quit));
+    }
+
+    #[test]
+    fn dnd_uri_conversion_and_quote() {
+        assert_eq!(uri_to_path("file:///tmp/a%20b.txt").as_deref(), Some("/tmp/a b.txt"));
+        assert_eq!(uri_to_path("https://example.com/x"), None);
+        assert_eq!(shell_quote("/tmp/a b.txt"), "'/tmp/a b.txt'");
+    }
+
+    #[test]
+    fn key_is_letter_uses_base_keysym() {
+        let ru = KeyEvent {
+            keysym: 'м' as u32,
+            base_keysym: 'v' as u32,
+            ctrl: true,
+            ..Default::default()
+        };
+        assert!(key_is_letter(&ru, 'v'));
+        assert!(!key_is_letter(&ru, 'u'));
+        let dollar = KeyEvent {
+            keysym: ';' as u32,
+            base_keysym: '4' as u32,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(layout_char(&dollar), Some('$'));
+    }
+
+    #[test]
+    fn all_default_bindings_match_real_ru_keymap() {
+        let Some(mut kb) = input::test_keyboard("us,ru") else { return };
+        for b in build_bindings(&[]) {
+            let Some(code) = input::test_us_keycode_for(b.key) else {
+                panic!("no evdev keycode for binding {:?}", b);
+            };
+            let mods = (b.shift as u32) | (if b.ctrl { 4 } else { 0 }) | (if b.alt { 8 } else { 0 });
+            kb.update_mods(mods, 0, 0, 1);
+            let ev = kb.key_event(code, true);
+            kb.key_event(code, false);
+            assert!(
+                ev.ctrl == b.ctrl && ev.alt == b.alt && ev.shift == b.shift,
+                "modifier mismatch for {:?}: {:?}",
+                b,
+                ev
+            );
+            assert!(binding_matches(&b, &ev), "binding failed on real RU keymap: {:?} -> {:?}", b, ev);
+        }
+    }
+
+    #[test]
+    fn all_default_bindings_match_ru_layout() {
+        for b in build_bindings(&[]) {
+            let mut ru = KeyEvent {
+                keysym: 'я' as u32,
+                base_keysym: b.key,
+                ctrl: b.ctrl,
+                alt: b.alt,
+                shift: b.shift,
+                ..Default::default()
+            };
+            assert!(binding_matches(&b, &ru), "binding failed: {:?}", b);
+            ru.base_keysym = 0;
+            assert!(!binding_matches(&b, &ru), "binding matched by Russian keysym");
+        }
     }
 
     #[test]

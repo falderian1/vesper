@@ -9,6 +9,7 @@ mod smart;
 mod syscolor;
 mod term;
 mod url;
+mod util;
 mod wayland;
 
 fn usage() -> &'static str {
@@ -24,8 +25,15 @@ fn usage() -> &'static str {
         "      --fullscreen        Start fullscreen\n",
         "      --title TITLE       Window title override\n",
         "      --class CLASS       Wayland app_id / window class\n",
+        "      --app-id ID         Alias for --class\n",
         "      --check-config      Validate configuration and exit\n",
     )
+}
+
+fn parse_geometry(v: &str) -> Option<(i32, i32)> {
+    let (w, h) = v.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?);
+    (w >= 200 && h >= 100).then_some((w, h))
 }
 
 fn main() {
@@ -40,8 +48,12 @@ fn main() {
     let mut check_config = false;
     let mut i = 0usize;
     while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
+        let raw = &args[i];
+        let (flag, inline) = match raw.split_once('=') {
+            Some((f, v)) if matches!(f, "--config" | "--cwd" | "--command" | "--geometry" | "--title" | "--class" | "--app-id") => (f, Some(v.to_string())),
+            _ => (raw.as_str(), None),
+        };
+        match flag {
             "-h" | "--help" => {
                 print!("{}", usage());
                 return;
@@ -53,56 +65,37 @@ fn main() {
             "--fullscreen" => fullscreen = true,
             "--check-config" => check_config = true,
             "--config" | "--cwd" | "-d" | "--command" | "-e" | "--geometry" | "--title" | "--class" | "--app-id" => {
-                let val = if i + 1 < args.len() {
-                    i += 1;
-                    args[i].clone()
-                } else {
-                    eprintln!("wisp: {} requires a value", a);
-                    eprintln!("{}", usage());
-                    std::process::exit(2);
+                let val = match inline {
+                    Some(v) => v,
+                    None => {
+                        if i + 1 < args.len() {
+                            i += 1;
+                            args[i].clone()
+                        } else {
+                            eprintln!("wisp: {} requires a value", flag);
+                            eprintln!("{}", usage());
+                            std::process::exit(2);
+                        }
+                    }
                 };
-                match a.as_str() {
+                match flag {
                     "--config" => config = Some(val),
                     "--cwd" | "-d" => cwd = Some(val),
                     "--command" | "-e" => command = Some(val),
                     "--title" => title = Some(val),
                     "--class" | "--app-id" => app_id = Some(val),
-                    "--geometry" => match val.split_once(['x', 'X']) {
-                        Some((w, h)) => match (w.parse::<i32>(), h.parse::<i32>()) {
-                            (Ok(w), Ok(h)) if w >= 200 && h >= 100 => geometry = Some((w, h)),
-                            _ => {
-                                eprintln!("wisp: invalid geometry `{}` (want WxH, min 200x100)", val);
-                                std::process::exit(2);
-                            }
-                        },
+                    "--geometry" => match parse_geometry(&val) {
+                        Some(g) => geometry = Some(g),
                         None => {
-                            eprintln!("wisp: invalid geometry `{}` (want WxH)", val);
+                            eprintln!("wisp: invalid geometry `{}` (want WxH, min 200x100)", val);
                             std::process::exit(2);
                         }
                     },
-                    _ => {}
+                    _ => unreachable!(),
                 }
             }
-            _ if a.starts_with("--config=") => config = Some(a[9..].to_string()),
-            _ if a.starts_with("--cwd=") => cwd = Some(a[6..].to_string()),
-            _ if a.starts_with("--command=") => command = Some(a[10..].to_string()),
-            _ if a.starts_with("--geometry=") => {
-                let val = &a[11..];
-                match val.split_once(['x', 'X']).and_then(|(w, h)| {
-                    Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
-                }) {
-                    Some((w, h)) if w >= 200 && h >= 100 => geometry = Some((w, h)),
-                    _ => {
-                        eprintln!("wisp: invalid geometry `{}` (want WxH, min 200x100)", val);
-                        std::process::exit(2);
-                    }
-                }
-            }
-            _ if a.starts_with("--title=") => title = Some(a[8..].to_string()),
-            _ if a.starts_with("--class=") => app_id = Some(a[8..].to_string()),
-            _ if a.starts_with("--app-id=") => app_id = Some(a[9..].to_string()),
             _ => {
-                eprintln!("wisp: unknown argument `{}`", a);
+                eprintln!("wisp: unknown argument `{}`", raw);
                 eprintln!("{}", usage());
                 std::process::exit(2);
             }
@@ -114,9 +107,6 @@ fn main() {
         if cfg.diagnostics.is_empty() {
             println!("config OK");
             return;
-        }
-        for d in &cfg.diagnostics {
-            eprintln!("wisp: config: {}", d);
         }
         std::process::exit(1);
     }

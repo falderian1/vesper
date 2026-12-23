@@ -212,7 +212,8 @@ fn blend_px(dst: u32, rgb: u32, cov: u32) -> u32 {
         return dst;
     }
     if cov >= 255 {
-        return 0xff00_0000 | (rgb & 0x00ff_ffff);
+        let a = (dst >> 24) & 0xff;
+        return (a << 24) | (premult(rgb, a as u8) & 0x00ff_ffff);
     }
     let inv = 255 - cov;
     let r = (((rgb >> 16) & 0xff) * cov + ((dst >> 16) & 0xff) * inv + 127) / 255;
@@ -278,7 +279,7 @@ struct Shaped {
     glyphs: Vec<ShapedGlyph>,
 }
 
-type ShapeKey = (u8, String);
+type ShapeKey = (u8, u8, String);
 
 pub struct Renderer {
     pub fonts: FontSet,
@@ -286,6 +287,56 @@ pub struct Renderer {
     pub scheme: Scheme,
     pub overrides: Overrides,
     shapes: HashMap<ShapeKey, Rc<Shaped>>,
+    image_cache: HashMap<(usize, usize), Rc<DecodedImage>>,
+}
+
+struct DecodedImage {
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
+}
+
+fn decode_png_rgba(data: &[u8]) -> Option<DecodedImage> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 16_000_000 {
+        return None;
+    }
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut v = Vec::with_capacity(w * h * 4);
+            for c in bytes.chunks_exact(3) {
+                v.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            v
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut v = Vec::with_capacity(w * h * 4);
+            for c in bytes.chunks_exact(2) {
+                v.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+            v
+        }
+        png::ColorType::Grayscale => {
+            let mut v = Vec::with_capacity(w * h * 4);
+            for &c in bytes {
+                v.extend_from_slice(&[c, c, c, 255]);
+            }
+            v
+        }
+        _ => return None,
+    };
+    if rgba.len() != w * h * 4 {
+        return None;
+    }
+    Some(DecodedImage { w, h, rgba })
 }
 
 #[cfg(test)]
@@ -297,6 +348,7 @@ impl Renderer {
             scheme: Scheme::Default,
             overrides: Overrides::default(),
             shapes: HashMap::new(),
+            image_cache: HashMap::new(),
         }
     }
 }
@@ -305,7 +357,7 @@ impl Renderer {
     #[cfg(test)]
     pub fn new(px: f32, alpha: u8, dark: bool, font: Option<&str>) -> Option<Renderer> {
         let fonts = FontSet::new(px, 1.0, font)?;
-        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, overrides: Overrides::default(), shapes: HashMap::new() })
+        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, overrides: Overrides::default(), shapes: HashMap::new(), image_cache: HashMap::new() })
     }
 
     pub fn new_with_config(cfg: &Config, dark: bool) -> Option<Renderer> {
@@ -329,6 +381,7 @@ impl Renderer {
                 ansi: cfg.color_ansi,
             },
             shapes: HashMap::new(),
+            image_cache: HashMap::new(),
         };
         r.apply_overrides();
         Some(r)
@@ -361,16 +414,19 @@ impl Renderer {
 
     pub fn set_dark(&mut self, dark: bool) {
         if self.theme.dark != dark {
-            let alpha = self.theme.alpha;
-            self.theme = Theme::new_with_scheme(alpha, dark, self.scheme);
-            self.apply_overrides();
+            self.theme.dark = dark;
+            self.refresh_theme();
         }
     }
 
     pub fn set_scheme(&mut self, scheme: Scheme) {
         self.scheme = scheme;
+        self.refresh_theme();
+    }
+
+    pub fn refresh_theme(&mut self) {
         let (alpha, dark) = (self.theme.alpha, self.theme.dark);
-        self.theme = Theme::new_with_scheme(alpha, dark, scheme);
+        self.theme = Theme::new_with_scheme(alpha, dark, self.scheme);
         self.apply_overrides();
     }
 
@@ -403,12 +459,16 @@ impl Renderer {
     }
 
     fn shape(&mut self, style: u8, text: &str) -> Rc<Shaped> {
-        let key = (style, text.to_string());
+        self.shape_fk(style, style, text)
+    }
+
+    fn shape_fk(&mut self, style: u8, fk: u8, text: &str) -> Rc<Shaped> {
+        let key = (style, fk, text.to_string());
         if let Some(s) = self.shapes.get(&key) {
             return s.clone();
         }
         let mut glyphs = Vec::new();
-        if let Some((bytes, scale)) = self.fonts.shape_data(style) {
+        if let Some((bytes, scale)) = self.fonts.shape_data_for(fk) {
             if let Some(face) = rustybuzz::Face::from_slice(bytes, 0) {
                 let mut buffer = rustybuzz::UnicodeBuffer::new();
                 buffer.push_str(text);
@@ -458,6 +518,56 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
     }
     theme.resolve(packed, default_rgb)
 }
+
+    fn draw_cell_cluster(&mut self, buf: &mut [u32], bw: usize, bh: usize, clip: Rect, cell_x: i32, row_y: i32, baseline_y: i32, text: &str, style: u8, rgb: u32, wide: bool, dpi: f32) {
+        let cw = self.fonts.cell_w as i32;
+        let chh = self.fonts.cell_h as i32;
+        let mut chars = text.chars();
+        let first = chars.next().unwrap_or(' ');
+        if chars.next().is_none() {
+            if first.is_whitespace() {
+                return;
+            }
+            let (fk, gid) = self.fonts.resolve(style, first);
+            let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
+            let g = self.fonts.glyph(fk, gid);
+            if let Some(color) = g.color.as_ref() {
+                let box_w = cw * if wide { 2 } else { 1 };
+                blend_color_glyph(buf, bw, bh, clip, cell_x + (box_w - g.w as i32) / 2, row_y + (chh - g.h as i32) / 2, g.w, g.h, color);
+                return;
+            }
+            let cell_clip = if fk >= 4 { clip.intersect(&Rect::new(cell_x, row_y, cw * if wide { 2 } else { 1 }, chh)) } else { clip };
+            blend_glyph_ex(buf, bw, bh, cell_clip, cell_x + g.left, baseline_y + g.top, g, rgb, synth, dpi);
+            return;
+        }
+        // Multi-codepoint grapheme cluster (combining/ZWJ): shape as one run,
+        // using a fallback face when the cluster needs one.
+        let mut fk = self.fonts.resolve(style, first).0;
+        for c in chars {
+            let (k, _) = self.fonts.resolve(style, c);
+            if k >= 4 {
+                fk = k;
+                break;
+            }
+        }
+        let shaped = self.shape_fk(style, fk, text);
+        let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
+        for sg in &shaped.glyphs {
+            let g = self.fonts.glyph(fk, sg.gid);
+            if g.w == 0 || g.h == 0 {
+                continue;
+            }
+            if let Some(color) = g.color.as_ref() {
+                let box_w = cw * if wide { 2 } else { 1 };
+                blend_color_glyph(buf, bw, bh, clip, cell_x + (box_w - g.w as i32) / 2, row_y + (chh - g.h as i32) / 2, g.w, g.h, color);
+                continue;
+            }
+            let pen_x = cell_x + sg.cell as i32 * cw + sg.x_off.round() as i32;
+            let pen_y = (baseline_y as f32 - sg.y).round() as i32;
+            let cell_clip = clip.intersect(&Rect::new(cell_x, row_y, cw * if wide { 2 } else { 1 }, chh));
+            blend_glyph_ex(buf, bw, bh, cell_clip, pen_x + g.left, pen_y + g.top, g, rgb, synth, dpi);
+        }
+    }
 
 /// Render one pane's terminal into the buffer. `pane` is the pixel rect of the pane.
     pub fn render_pane(&mut self, buf: &mut [u32], bw: usize, bh: usize, pane: Rect, term: &Terminal, view: &View) {
@@ -515,7 +625,6 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                     (bg_default, base_bg_alpha)
                 };
                 let span = if cell.is_wide() { 2 } else { 1 };
-                let _ = span;
                 let cell_rect = if cell.is_widecont() {
                     Rect::new(pane.x + x as i32 * cw, row_y, cw, chh)
                 } else {
@@ -538,6 +647,7 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 }
                 let is_cursor = block_cursor && cursor.1 == y && cursor.0 == x;
                 let ch = cell.ch();
+                let cluster_text = if cell.cluster != 0 { Some(term.cluster_text(&cell)) } else { None };
                 let attrs = cell.attrs();
                 let blink_off = attrs & A_BLINK != 0 && !view.blink_on;
                 let hidden = attrs & A_HIDDEN != 0 || blink_off;
@@ -558,11 +668,12 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 if cell.is_wide() {
                     if !hidden && !ch.is_whitespace() {
                         let style = Self::style_of(attrs);
-                        let (fk, gid) = self.fonts.resolve(style, ch);
-                        let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
-                        let g = self.fonts.glyph(fk, gid);
-                        let cell_clip = if fk >= 4 { clip.intersect(&Rect::new(cell_x, row_y, cw * 2, chh)) } else { clip };
-                        blend_glyph_ex(buf, bw, bh, cell_clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb, synth, dpi);
+                        let text = cluster_text.as_deref().unwrap_or("");
+                        if !text.is_empty() {
+                            self.draw_cell_cluster(buf, bw, bh, clip, cell_x, row_y, baseline_y, text, style, fg_rgb, true, dpi);
+                        } else {
+                            self.draw_cell_cluster(buf, bw, bh, clip, cell_x, row_y, baseline_y, &ch.to_string(), style, fg_rgb, true, dpi);
+                        }
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
                         fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, cw * 2, thick), fg_rgb, 255);
@@ -583,11 +694,12 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 }
                 if is_cursor || reverse {
                     if !ch.is_whitespace() {
-                        let (fk, gid) = self.fonts.resolve(style, ch);
-                        let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
-                        let g = self.fonts.glyph(fk, gid);
-                        let cell_clip = if fk >= 4 { clip.intersect(&Rect::new(cell_x, row_y, cw, chh)) } else { clip };
-                        blend_glyph_ex(buf, bw, bh, cell_clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb, synth, dpi);
+                        let text = cluster_text.as_deref().unwrap_or("");
+                        if !text.is_empty() {
+                            self.draw_cell_cluster(buf, bw, bh, clip, cell_x, row_y, baseline_y, text, style, fg_rgb, false, dpi);
+                        } else {
+                            self.draw_cell_cluster(buf, bw, bh, clip, cell_x, row_y, baseline_y, &ch.to_string(), style, fg_rgb, false, dpi);
+                        }
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
                         fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, cw, thick), fg_rgb, 255);
@@ -627,6 +739,12 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                             break;
                         }
                     }
+                    if c.cluster != 0 {
+                        if rx == run_start {
+                            rx += 1;
+                        }
+                        break;
+                    }
                     let rch = c.ch();
                     if !rch.is_ascii() && self.fonts.needs_fallback(style, rch) {
                         if rx == run_start {
@@ -654,12 +772,13 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                         let pen_y = (baseline_y as f32 - sg.y).round() as i32;
                         blend_glyph_ex(buf, bw, bh, clip, pen_x + g.left, pen_y + g.top, g, fg_rgb, synth, dpi);
                     }
-                } else if !ch.is_whitespace() {
-                    let (fk, gid) = self.fonts.resolve(style, ch);
-                    let synth = if fk < 4 { self.fonts.synthetic(style) } else { (false, false) };
-                    let g = self.fonts.glyph(fk, gid);
-                    let cell_clip = if fk >= 4 { clip.intersect(&Rect::new(cell_x, row_y, cw, chh)) } else { clip };
-                    blend_glyph_ex(buf, bw, bh, cell_clip, cell_x + g.left, baseline_y + g.top, g, fg_rgb, synth, dpi);
+                } else if !ch.is_whitespace() || cluster_text.is_some() {
+                    let text = cluster_text.as_deref().unwrap_or("");
+                    if !text.is_empty() {
+                        self.draw_cell_cluster(buf, bw, bh, clip, cell_x, row_y, baseline_y, text, style, fg_rgb, false, dpi);
+                    } else {
+                        self.draw_cell_cluster(buf, bw, bh, clip, cell_x, row_y, baseline_y, &ch.to_string(), style, fg_rgb, false, dpi);
+                    }
                 }
 
                 // Decoration lines across the run.
@@ -673,6 +792,16 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 }
                 x = rx.max(x + 1);
             }
+            // OSC 8 hyperlink underline.
+            let link_color = self.theme.palette[4];
+            for hx in 0..ncols {
+                let c = line[hx];
+                if c.link != 0 && !c.is_widecont() {
+                    let span = if c.is_wide() { 2 } else { 1 };
+                    let lx = pane.x + hx as i32 * cw;
+                    fill_rect(buf, bw, bh, clip, Rect::new(lx, row_y + chh - thick - 1, cw * span, thick), link_color, 255);
+                }
+            }
             if cursor_visible && cursor_shape != 0 && cursor.1 == y && cursor.0 < ncols {
                 let cx = pane.x + cursor.0 as i32 * cw;
                 let wide = line.get(cursor.0).map(|c| c.is_wide()).unwrap_or(false);
@@ -683,6 +812,68 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 } else {
                     let barw = ((cw as f32 / 6.0).round() as i32).max(1);
                     fill_rect(buf, bw, bh, clip, Rect::new(cx, row_y, barw, chh), cursor_color, 255);
+                }
+            }
+        }
+        // wisp graphics placements: decode once per frame, draw once in z-order.
+        if !term.images.is_empty() {
+            let mut imgs: Vec<&crate::term::ImagePlacement> = term.images.iter().collect();
+            imgs.sort_by_key(|img| img.z);
+            let top_line = sb.saturating_sub(view.scroll_offset.min(sb));
+            for img in imgs {
+                let Some(data) = term.image_data.get(img.data_id.saturating_sub(1) as usize) else { continue };
+                if data.is_empty() {
+                    continue;
+                }
+                let cache_key = (img.data_id as usize, term.image_revision as usize);
+                let decoded = if let Some(d) = self.image_cache.get(&cache_key) {
+                    d.clone()
+                } else {
+                    let Some(d) = decode_png_rgba(data) else { continue };
+                    let rc = Rc::new(d);
+                    if self.image_cache.len() > 32 {
+                        self.image_cache.clear();
+                    }
+                    self.image_cache.insert(cache_key, rc.clone());
+                    rc
+                };
+                let cell_w = cw * img.cell_w as i32;
+                let cell_h = chh * img.cell_h as i32;
+                let dx = pane.x + img.col as i32 * cw;
+                let dy = pane.y + (img.line as isize - top_line as isize) as i32 * chh;
+                let step_x = cell_w as f32 / decoded.w.max(1) as f32;
+                let step_y = cell_h as f32 / decoded.h.max(1) as f32;
+                let clip_img = clip.intersect(&Rect::new(dx, dy, cell_w, cell_h));
+                if clip_img.w <= 0 || clip_img.h <= 0 {
+                    continue;
+                }
+                for py in 0..decoded.h {
+                    let y0 = dy + (py as f32 * step_y) as i32;
+                    let y1 = dy + ((py + 1) as f32 * step_y) as i32;
+                    if y1 <= clip_img.y || y0 >= clip_img.y + clip_img.h {
+                        continue;
+                    }
+                    for px_i in 0..decoded.w {
+                        let x0 = dx + (px_i as f32 * step_x) as i32;
+                        let x1 = dx + ((px_i + 1) as f32 * step_x) as i32;
+                        if x1 <= clip_img.x || x0 >= clip_img.x + clip_img.w {
+                            continue;
+                        }
+                        let off = (py * decoded.w + px_i) * 4;
+                        let r = decoded.rgba[off] as u32;
+                        let g = decoded.rgba[off + 1] as u32;
+                        let b = decoded.rgba[off + 2] as u32;
+                        let a = decoded.rgba[off + 3] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        let rgb = (r << 16) | (g << 8) | b;
+                        if a >= 255 {
+                            fill_rect_opaque(buf, bw, bh, clip_img, Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)), rgb);
+                        } else {
+                            blend_rect(buf, bw, bh, clip_img, Rect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)), rgb, a as u8);
+                        }
+                    }
                 }
             }
         }
@@ -717,7 +908,13 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 let dpi = self.fonts.dpi.max(1.0);
                 let g = self.fonts.glyph(fk, gid);
                 let cell_clip = clip.intersect(&Rect::new(pen, top, cw * w, chh));
-                blend_glyph_ex(buf, bw, bh, cell_clip, pen + g.left, baseline_y + g.top, g, rgb, synth, dpi);
+                if let Some(color) = g.color.as_ref() {
+                    let x0 = pen + (cw * w - g.w as i32) / 2;
+                    let y0 = top + (chh - g.h as i32) / 2;
+                    blend_color_glyph(buf, bw, bh, cell_clip, x0, y0, g.w, g.h, color);
+                } else {
+                    blend_glyph_ex(buf, bw, bh, cell_clip, pen + g.left, baseline_y + g.top, g, rgb, synth, dpi);
+                }
             }
             pen += cw * w;
         }
@@ -730,6 +927,42 @@ fn dim(rgb: u32) -> u32 {
     let g = (rgb >> 8) & 0xff;
     let b = rgb & 0xff;
     ((r * 2 / 3) << 16) | ((g * 2 / 3) << 8) | (b * 2 / 3)
+}
+
+fn blend_color_glyph(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, x0: i32, y0: i32, w: usize, h: usize, px: &[u32]) {
+    for yy in 0..h {
+        let y = y0 + yy as i32;
+        if y < clip.y || y >= clip.y + clip.h || y < 0 || y >= bh as i32 {
+            continue;
+        }
+        let row = y as usize * bw;
+        for xx in 0..w {
+            let x = x0 + xx as i32;
+            if x < clip.x || x >= clip.x + clip.w || x < 0 || x >= bw as i32 {
+                continue;
+            }
+            let src = px[yy * w + xx];
+            let sa = (src >> 24) & 0xff;
+            if sa == 0 {
+                continue;
+            }
+            let i = row + x as usize;
+            let dst = buf[i];
+            let inv = 255 - sa;
+            let sr = (src >> 16) & 0xff;
+            let sg = (src >> 8) & 0xff;
+            let sb = src & 0xff;
+            let dr = (dst >> 16) & 0xff;
+            let dg = (dst >> 8) & 0xff;
+            let db = dst & 0xff;
+            let da = (dst >> 24) & 0xff;
+            let r = (sr + (dr * inv + 127) / 255).min(255);
+            let g = (sg + (dg * inv + 127) / 255).min(255);
+            let b = (sb + (db * inv + 127) / 255).min(255);
+            let a = (sa + (da * inv + 127) / 255).min(255);
+            buf[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,7 +997,7 @@ fn blend_glyph_inner(
     fg_rgb: u32,
     italic: bool,
 ) {
-    if g.w == 0 || g.h == 0 {
+    if g.w == 0 || g.h == 0 || g.cov.len() < g.w * g.h {
         return;
     }
     for gy in 0..g.h {

@@ -3,6 +3,7 @@
 use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
+use std::path::PathBuf;
 use std::ptr;
 
 pub struct Pty {
@@ -26,7 +27,7 @@ impl Pty {
         let base = shell.rsplit('/').next().unwrap_or("sh").to_string();
         let shell_c = CString::new(shell.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "shell path"))?;
         let argv0_c = CString::new(argv0.as_str()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "argv0"))?;
-        let base_c = CString::new(base).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "argv0"))?;
+        let base_c = CString::new(base.clone()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "argv0"))?;
         let cwd_c = match cwd {
             Some(c) => Some(CString::new(c).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cwd"))?),
             None => None,
@@ -35,6 +36,11 @@ impl Pty {
             Some(c) => Some(CString::new(c).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command"))?),
             None => None,
         };
+        let term_name = if terminfo_has("wisp") { "wisp" } else { "xterm-256color" };
+        let term_c = CString::new(term_name).unwrap();
+        let bash = base == "bash";
+        let zsh = base == "zsh";
+        let zdot_dir = if zsh { setup_zsh_integration() } else { None };
 
         let mut ws = WinSize {
             ws_row: rows.max(1),
@@ -60,14 +66,27 @@ impl Pty {
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
                 libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 let term = CString::new("TERM").unwrap();
-                let termv = CString::new("xterm-256color").unwrap();
-                libc::setenv(term.as_ptr(), termv.as_ptr(), 1);
+                libc::setenv(term.as_ptr(), term_c.as_ptr(), 1);
                 let ct = CString::new("COLORTERM").unwrap();
                 let ctv = CString::new("truecolor").unwrap();
                 libc::setenv(ct.as_ptr(), ctv.as_ptr(), 1);
                 let tp = CString::new("TERM_PROGRAM").unwrap();
                 let tpv = CString::new("wisp").unwrap();
                 libc::setenv(tp.as_ptr(), tpv.as_ptr(), 1);
+                let tpv = CString::new("TERM_PROGRAM_VERSION").unwrap();
+                let tpvval = CString::new(env!("CARGO_PKG_VERSION")).unwrap();
+                libc::setenv(tpv.as_ptr(), tpvval.as_ptr(), 1);
+                if bash {
+                    let key = CString::new("PROMPT_COMMAND").unwrap();
+                    let old = std::env::var("PROMPT_COMMAND").unwrap_or_default();
+                    let hook = "printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$?\"";
+                    let val = if old.is_empty() { hook.to_string() } else { format!("{}; {}", hook, old) };
+                    if let Ok(c) = CString::new(val) { libc::setenv(key.as_ptr(), c.as_ptr(), 1); }
+                }
+                if let Some(dir) = &zdot_dir {
+                    let key = CString::new("ZDOTDIR").unwrap();
+                    if let Ok(c) = CString::new(dir.as_str()) { libc::setenv(key.as_ptr(), c.as_ptr(), 1); }
+                }
 
                 if let Some(c) = &cwd_c {
                     if libc::chdir(c.as_ptr()) != 0 {
@@ -187,6 +206,47 @@ impl Drop for Pty {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn terminfo_has(name: &str) -> bool {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share/terminfo"),
+        PathBuf::from("/usr/lib/terminfo"),
+        PathBuf::from("/etc/terminfo"),
+        PathBuf::from("/usr/local/share/terminfo"),
+    ];
+    if let Some(h) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(h).join(".terminfo"));
+    }
+    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
+        dirs.push(PathBuf::from(x).join("terminfo"));
+    }
+    if let Some(d) = std::env::var_os("TERMINFO_DIRS") {
+        for part in std::env::split_paths(&d) {
+            dirs.push(part);
+        }
+    }
+    let prefix = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+    dirs.iter().any(|d| d.join(&prefix).join(name).is_file() || d.join(name).is_file())
+}
+
+fn setup_zsh_integration() -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("wisp-zdot-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).ok()?;
+    let orig = std::env::var("ZDOTDIR").ok().filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.zshrc", h.trim_end_matches('/'))))
+        .unwrap_or_else(|| "/dev/null".into());
+    let mut rc = String::from("if [[ -f ");
+    rc.push_str(&crate::util::shell_quote(&orig));
+    rc.push_str(" ]]; then source ");
+    rc.push_str(&crate::util::shell_quote(&orig));
+    rc.push_str("; fi\n");
+    rc.push_str("__wisp_prompt() { local s=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$s\"; }\n");
+    rc.push_str("precmd_functions+=(__wisp_prompt)\n");
+    std::fs::write(dir.join(".zshrc"), rc).ok()?;
+    Some(dir.to_string_lossy().into_owned())
 }
 
 fn shell_command(override_shell: Option<&str>) -> (String, String) {

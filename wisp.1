@@ -1,4 +1,4 @@
-.TH WISP 1 "2026-12-21" "wisp 0.1.0" "User Commands"
+.TH WISP 1 "2026-12-21" "wisp 0.2.0" "User Commands"
 .SH NAME
 wisp \- lightweight Wayland-native terminal emulator
 .SH SYNOPSIS
@@ -46,13 +46,16 @@ Validate configuration, print diagnostics, and exit non-zero on issues.
 Config lives at \fB$XDG_CONFIG_HOME/wisp/config\fR (default
 \fB~/.config/wisp/config\fR); \fBWISP_CONFIG\fR overrides it (empty disables).
 See \fB/usr/share/doc/wisp/config.example\fR.
-Keys: font, font_bold, font_italic, font_bold_italic, font_size, alpha, padding,
+Keys: font, font_bold, font_italic, font_bold_italic, font_size, alpha, padding, pane_gap,
+margin,
 theme (auto|dark|light), scheme (default|flexoki|vscode|kanso), scale, scrollback_kb
 (max 65536), shell, cursor_blink, bell, scrollbar, confirm_close,
-search_scope (pane|all), color_fg, color_bg, color_cursor,
+search_scope (pane|all), copy_on_select (true|false), osc52_write (true|false), color_fg, color_bg, color_cursor,
 color_selection, color0..color15, geometry or window_width/window_height, fullscreen,
 title, app_id/class, key_repeat_rate, key_repeat_delay, and
-\fBkey_<command-id> = chord\fR keybinding overrides.
+\fBkey_<command-id> = chord\fR keybinding overrides (ids include detach-pane, detach-tab,
+merge-tab, pane-move-tab, pane-next-tab, pane-prev-tab, select-all, clear-scrollback,
+reset-terminal, prompt-prev, prompt-next).
 Relative font/shell paths resolve against the config file directory; unknown keys and
 invalid values are reported as diagnostics.
 .SH KEYBINDINGS
@@ -110,14 +113,14 @@ Next/previous tab, jump to tab.
 .B WISP_CONFIG, WISP_FONT, WISP_FONT_BOLD, WISP_FONT_ITALIC, WISP_FONT_BOLD_ITALIC
 Config path and font face overrides.
 .TP
-.B WISP_FONT_SIZE, WISP_ALPHA, WISP_PADDING, WISP_SCALE, WISP_SCHEME, WISP_THEME
+.B WISP_FONT_SIZE, WISP_ALPHA, WISP_PADDING, WISP_PANE_GAP, WISP_MARGIN, WISP_SCALE, WISP_SCHEME, WISP_THEME
 Appearance overrides.
 .TP
 .B WISP_COLOR_FG, WISP_COLOR_BG, WISP_COLOR_CURSOR, WISP_COLOR_SELECTION, WISP_COLOR_0..15
 Color overrides.
 .TP
 .B WISP_CURSOR_BLINK, WISP_BELL, WISP_SCROLLBAR, WISP_CONFIRM_CLOSE
-Boolean behavior toggles; .B WISP_SEARCH_SCOPE (pane|all).
+Boolean behavior toggles; .B WISP_SEARCH_SCOPE (pane|all); .B WISP_OSC52_WRITE (true|false).
 .TP
 .B WISP_WINDOW_WIDTH, WISP_WINDOW_HEIGHT, WISP_GEOMETRY, WISP_FULLSCREEN, WISP_TITLE, WISP_APP_ID
 Initial window properties.

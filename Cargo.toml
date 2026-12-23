@@ -1,6 +1,6 @@
 [package]
 name = "wisp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 
@@ -13,6 +13,7 @@ rustybuzz = "0.20"
 ab_glyph = "0.2"
 unicode-width = "0.2"
 libc = "0.2"
+png = "0.18"
 
 [profile.release]
 lto = "fat"

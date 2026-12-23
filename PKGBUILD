@@ -6,7 +6,12 @@
 #   yay -Bi .
 
 pkgname=wisp
-pkgver=0.1.0
+_root="${startdir:-$PWD}"
+pkgver=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$_root/Cargo.toml" | head -n 1)
+if [[ -z $pkgver ]]; then
+  echo "PKGBUILD: failed to read version from Cargo.toml" >&2
+  exit 1
+fi
 pkgrel=1
 pkgdesc="Lightweight Wayland-native terminal emulator in Rust"
 arch=('x86_64' 'aarch64')
@@ -18,8 +23,6 @@ options=('!lto' '!debug')
 
 source=()
 sha256sums=()
-
-_root="$startdir"
 
 if [[ -z ${BUILDDIR:-} || $BUILDDIR == "$startdir" ]]; then
   BUILDDIR="$startdir/target/makepkg"
@@ -43,6 +46,7 @@ package() {
   install -Dm644 "icons/wisp.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/wisp.svg"
   install -Dm644 "config.example" "$pkgdir/usr/share/doc/wisp/config.example"
   install -Dm644 "wisp.1" "$pkgdir/usr/share/man/man1/wisp.1"
+  sed -i "s/\"wisp [^\"]*\"/\"wisp $pkgver\"/" "$pkgdir/usr/share/man/man1/wisp.1"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "wisp.ti" "$pkgdir/usr/share/doc/wisp/wisp.ti"
   tic -x -o "$pkgdir/usr/share/terminfo" "wisp.ti"

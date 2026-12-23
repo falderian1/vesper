@@ -42,6 +42,14 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   `WISP_SCHEME`, or command palette.
 - Command palette (`Ctrl+Shift+P`): filter commands with typing, Up/Down select, Enter
   runs; includes tabs/panes, theme modes, schemes, search, copy mode, URL hints, etc.
+  Also lists runtime-configurable settings (`Setting: key = value`): Enter cycles
+  enums/booleans or opens an inline validated editor for numbers, colors, shell, title.
+  Changes are written back to the active config file (comments/other lines preserved;
+  `reload-config` re-reads the file). Keybinding entries
+  (`Keybinding: key_<command> = chord`) let you rebind or disable hotkeys from the
+  palette (`none` disables) and are saved to `key_<command>` as well. Saved changes
+  report `saved <key> -> <path>`; env-overridden settings show `[env]`; `Ctrl+R` on a
+  setting removes its config key to reset it to default.
 - Search (`Ctrl+Shift+F`): type query, live match count and highlight (Unicode
   case-insensitive, joins soft wraps, maps wide cells), Enter/Down next, Up previous,
   Esc close; optional `search_scope = all` searches every pane/tab. Paste with Ctrl+V.
@@ -55,8 +63,9 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   DECSCUSR cursor shapes (block/underline/bar, blink/steady); OSC 4 palette overrides,
   OSC 10/11/12 color set/query/reset; OSC 7 cwd tracking for new tabs/splits; per-tab
   cwd; configurable keybindings (`key_<command>`).
-- Configurable inner padding around the grid (`WISP_PADDING`, default 8 px).
-- Tabs and split panes (binary split tree, per-pane PTY, focus border).
+- Configurable inner padding around the grid (`WISP_PADDING`, default 8 px) and
+  gap between split panes (`WISP_PANE_GAP`, default 1 px).
+- Tabs and split panes (binary split tree, per-pane PTY, active-pane border).
 - Server-side decorations via `xdg-decoration` when the compositor provides them;
   falls back to a built-in tab/title strip (CSD) with minimize/maximize/close buttons
   (opaque region set when alpha=255); title falls back to pane title → cwd basename → `wisp`.
@@ -84,18 +93,33 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   CJK/SC/TC/JP/KR, Droid Sans Fallback, WenQuanYi, Unifont, DejaVu Sans Mono, Liberation
   Mono), lazy mmap'd. Synthetic bold/italic when a configured style face is missing
   (with a warning diagnostic); fallback glyphs clipped to their cell. Covers symbols/
-  emoji with outline glyphs such as `📦`; color bitmap emoji (Noto Color Emoji) remain
-  unsupported.
+  emoji with outline glyphs and CKD/bitmap color emoji via `Noto Color Emoji` (PNG
+  decoding in-process).
 - URL hints: `Ctrl+Shift+O` underlines all visible URLs in the active pane and overlays
   one-key hints; press the displayed key to open with `xdg-open` (Esc cancels). Wrapped
   URLs and `www.` links are joined/detected, trailing punctuation trimmed; when more than
   36 URLs are visible a status note reports how many are shown (scroll to reveal more).
-- OSC 0/2 window title, bracketed paste, DEC private modes (alt screen, cursor, autowrap,
-  origin), DSR/DA1/DA2 replies (only advertised capabilities), DEC 2026 synchronized
-  output (per-pane gating with a 1.5 s timeout, reset on focus/tab switch), kitty keyboard
-  protocol (CSI-u, event types, alternate keys, stack/push/pop/set flags), application
-  keypad mode (DECKPAM), IME via optional `text-input-v3` (preedit shown in status bar,
-  commit routed to modals/PTY, delete-surrounding bounded in modals, UTF-8 safe).
+- OSC 0/2 window title, OSC 52 clipboard set/query (writes clipboard/primary, replies to
+  `?` queries), OSC 8 hyperlinks (underlined, Ctrl+click/right-click/URL hints, relative
+  URI open), OSC 9/777 desktop notifications (`notify-send`), OSC 133 shell prompt marks
+  with exit-status gutter markers and prompt-jump commands, bracketed paste, DEC private
+  modes (alt screen, cursor, autowrap, origin, focus reporting `?1004`, blink `?12`),
+  xterm `modifyOtherKeys` (`>4;2m`, CSI 27 encoding), DSR/DA1/DA2 replies (only advertised
+  capabilities), DEC 2026 synchronized output (per-pane gating with a 1.5 s timeout, reset on
+  focus/tab switch), kitty keyboard protocol (CSI-u, event types, alternate keys,
+  stack/push/pop/set flags), application keypad mode (DECKPAM), IME via optional
+  `text-input-v3` (inline preedit drawn at cursor, commit routed to modals/PTY,
+  delete-surrounding bounded in modals, UTF-8 safe), grapheme-cluster storage (combining
+  marks, ZWJ sequences, emoji modifiers/regional indicators), sixel and minimal
+  kitty/wisp PNG graphics placements, Wayland drag-and-drop of text/uri-list (paths
+  shell-quoted into the target pane; DnD target pane is previewed while dragging).
+- Scrollbar is interactive (click/drag track and thumb); `Shift+PageUp/PageDown` scrolls
+  the scrollback; `F3`/`Shift+F3` repeats last search; palette commands for select-all,
+  clear-scrollback, reset-terminal, prompt-prev/next; generic right-click menu on empty
+  cells (Paste/Select all/Clear scrollback/Reset terminal); `copy_on_select` copies
+  non-empty selections to clipboard automatically.
+- `wl_output.transform` is applied to the surface via `set_buffer_transform`; double-click
+  empty CSD titlebar maximizes the window.
 - Packaging: `wisp.1` man page, `wisp.ti` terminfo source, `wisp.desktop`, `PKGBUILD`.
 
 ## Keybindings
@@ -135,7 +159,9 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   right-click opens the smart action menu.
 - Tab strip: click to switch, click `x` or middle-click to close, click `+` to open a tab,
   drag a tab to reorder, drag a tab out of the strip to detach it to a new wisp window
-  (forked child inherits the running panes/PTYs, preserving live shell state); long tab
+  (forked child inherits the running panes/PTYs, preserving live shell state);
+  focused pane can also be detached to a new window via palette `Detach focused pane`
+  (`key_detach_pane`); long tab
   lists shrink to fit without overflowing; tab titles and UI text are truncated by cell
   display width (wide chars count 2). CSD window buttons minimize / maximize / close sit
   at the right; click a tab with Alt held or drag empty strip area to move the window;
@@ -154,9 +180,11 @@ and invalid values are collected as diagnostics (printed to stderr, shown via pa
 `config.example` for a documented template.
 
 Keys: `font`, `font_bold`, `font_italic`, `font_bold_italic`, `font_size`, `alpha`,
-`padding`, `theme`, `scheme`, `scale`, `scrollback_kb` (max 65536), `shell`,
-`cursor_blink`, `bell`, `scrollbar`, `confirm_close`,
-`search_scope` (`pane`/`all`), `color_fg`, `color_bg`,
+`padding`, `pane_gap`, `margin`, `theme`, `scheme`, `scale`, `scrollback_kb` (max 65536), `shell`,
+`cursor_blink`, `bell`, `scrollbar`, `confirm_close`, `copy_on_select`
+(default false), `osc52_write` (default true),
+`search_scope` (`pane`/`all`),
+`color_fg`, `color_bg`,
 `color_cursor`, `color_selection`, `color0`..`color15` (ANSI palette overrides),
 `geometry` or `window_width`/`window_height`, `fullscreen`, `title`, `app_id`/`class`,
 `key_repeat_rate`, `key_repeat_delay`; plus `key_<command-id> = <combo>` keybinding
@@ -166,8 +194,17 @@ disables; ids: `new-tab`, `close-pane`, `split-lr`, `split-tb`, `split-auto`,
 `theme-dark`, `theme-light`, `theme-auto`, `url-hints`, `smart-select`, `action-menu`,
 `search`, `copy-mode`, `copy`, `paste`, `zoom-in`, `zoom-out`, `zoom-reset`, `palette`,
 `scheme-default`, `scheme-flexoki`, `scheme-vscode`, `scheme-kanso`, `fullscreen`,
-`maximize`, `minimize`, `config-errors`, `reload-config`, `quit`).
+`maximize`, `minimize`, `config-errors`, `reload-config`, `merge-tab`,
+`pane-move-tab`, `pane-next-tab`, `pane-prev-tab`, `detach-pane`, `detach-tab`,
+`select-all`, `clear-scrollback`, `reset-terminal`, `prompt-prev`, `prompt-next`, `quit`).
 Precedence: `WISP_*` environment variables > config file > defaults.
+
+- Shortcut matching falls back to the physical US key position (`evdev`), so
+  `Ctrl`/`Alt` keybindings and `Alt+1..9` keep working across keyboard layouts
+  (e.g. US/Russian dual-layout). Palette/search text fields also accept `Ctrl+V`
+  and `Ctrl+U` by physical key. The palette exposes a font picker listing installed
+  monospace fonts, plus `font_size` (and font size +/-/reset commands).
+  `padding`, `pane_gap`, and `margin` open preset value lists (no text edit field).
 
 ## Environment
 
@@ -178,13 +215,16 @@ Precedence: `WISP_*` environment variables > config file > defaults.
 - `WISP_FONT_SIZE` — ab_glyph pixel height 6–96, default `18`.
 - `WISP_ALPHA` — background opacity 0.1–1.0, default `0.92`; `1.0` sets opaque region.
 - `WISP_PADDING` — inner padding in logical pixels, 0–64, default `8`.
+- `WISP_PANE_GAP` — gap between split panes in logical pixels, 0–64, default `1`.
+- `WISP_MARGIN` — outer margin around the pane grid, 0–64, default `0`.
 - `WISP_THEME` — `auto` (default), `dark` or `light`. `auto` follows the desktop
   portal color-scheme (`org.freedesktop.appearance/color-scheme`) and falls back to dark.
 - `WISP_SCHEME` — `default`, `flexoki`, `vscode`, or `kanso` color scheme.
 - `WISP_COLOR_FG`, `WISP_COLOR_BG`, `WISP_COLOR_CURSOR`, `WISP_COLOR_SELECTION`,
   `WISP_COLOR_0`..`WISP_COLOR_15` — color overrides (same formats as config).
-- `WISP_CURSOR_BLINK`, `WISP_BELL`, `WISP_SCROLLBAR`, `WISP_CONFIRM_CLOSE` —
-  booleans (`true`/`false`); `WISP_SEARCH_SCOPE` — `pane`/`all`.
+- `WISP_CURSOR_BLINK`, `WISP_BELL`, `WISP_SCROLLBAR`, `WISP_CONFIRM_CLOSE`,
+  `WISP_COPY_ON_SELECT`, `WISP_OSC52_WRITE` — booleans (`true`/`false`);
+  `WISP_SEARCH_SCOPE` — `pane`/`all`.
 - `WISP_WINDOW_WIDTH`, `WISP_WINDOW_HEIGHT`, `WISP_GEOMETRY` (`WxH`), `WISP_FULLSCREEN`,
   `WISP_TITLE`, `WISP_APP_ID` — initial window properties.
 - `WISP_KEY_REPEAT_RATE`, `WISP_KEY_REPEAT_DELAY` — override compositor repeat info.
@@ -200,39 +240,24 @@ Sans Mono. No fontconfig/freetype link dependency.
 
 ## Measured footprint
 
-Current release build (this checkout): 1,588,576 bytes (~1.52 MiB, stripped, no libm.so).
-It grew ~92 KiB over the earlier 1,496,528-byte (1.43 MiB) footprint pass because of
-the hardening fixes (input/IME/paste/config/docs features); memory numbers below are
-from that earlier pass on a 1920x1080 output (not re-measured after the fixes):
-
-- Tile 1896x1022 idle (prompt rendered, after first key): ~11.3 MiB VmRSS (11,572 kB);
-  the shm buffer alone is 7,400 KiB at that size.
-- Fullscreen 1920x1080 buffer idle: ~11.4 MiB (11,712 kB) fresh and ~11.7 MiB
-  (12,020 kB) after first key, trimmed one-buffer phase; buffer alone is 8,100 KiB.
-- Idle trimming: extra shm buffer dropped after ~250 ms; `malloc_trim`; file-backed font
-  pages and clean library text/loader-cache pages dropped via `madvise(MADV_DONTNEED)`;
-  XKB Compose table and keymap parsed lazily (keymap on first key). Cursor blink/active
-  frames transiently rotate a second shm buffer (~+7.9 MiB, HWM ~24 MiB).
-- Fractional scale still multiplies buffer bytes squared: 1.5x at 1080p ~18 MiB,
-  2x ~32 MiB (wl_shm floor, not feature overhead).
-
-Trimmed fullscreen idle is under the 12 MiB target. The floor is the 4 bytes/pixel
-`wl_shm` buffer; going lower needs a smaller window, dropping features, or GPU buffers.
+See `DESIGN.md` § "Budget vs measured" for build size and RSS numbers.
 
 ## Known limitations
 
 - `wp_fractional_scale_v1` + `wp_viewporter` are used when present; integer
-  `wl_output.scale` is tracked per output for surface enter/leave and hotplug, but
-  `wl_output.transform` rotation metadata is not applied (normal desktop surfaces).
-- No sixel/kitty graphics, no color/bitmap emoji fallback (Noto Color Emoji unsupported),
-  and grapheme clusters are approximated by composing combining marks into single
-  codepoints (no full ZWJ emoji sequences); unknown combining-mark pairs keep the base
-  character. Outline fallback covers symbols, CJK fonts when installed, and Nerd Font PUA
-  icons; uncovered glyphs still render as tofu.
-- IME requires compositor `zwp_text_input_manager_v3`; preedit is shown in the status
-  bar rather than inline. No drag-and-drop of external files.
-- CSD has window buttons, edge resize, Alt+drag move, and no double-click-to-maximize
-  or snap zones. OSC 8 hyperlinks are not implemented (smart URL detection handles links).
+  `wl_output.scale` and `wl_output.transform` are tracked per output (surface buffer
+  transform applied).
+- Graphics support covers sixel and basic kitty/wisp PNG placements; advanced kitty
+  graphics (animation, cropping, z-layer semantics) and full 24-bit sixel palettes have
+  limits. Grapheme clusters store combining marks/ZWJ/emoji modifiers/regional
+  indicators, but arbitrary Unicode segmentation edge cases (Indic conjuncts, etc.) and
+  some combining-mark pairs remain approximate. Outline fallback covers symbols, CJK
+  fonts when installed, Nerd Font PUA icons, and Noto Color Emoji color bitmaps when
+  installed; uncovered glyphs still render as tofu.
+- IME requires compositor `zwp_text_input_manager_v3`; inline preedit is drawn at the
+  cursor.
+- CSD has window buttons, edge resize, Alt+drag move, double-click-empty-titlebar
+  maximize, and no snap zones.
 - Copy/paste supports `text/plain;charset=utf-8`, `text/plain`, `UTF8_STRING`, `TEXT`;
   foreign paste reads time out after 500 ms.
 - Scrollback cap default 1 MB (max 64 MB) adds up to ~1 MiB over idle RSS when full;

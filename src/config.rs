@@ -39,6 +39,8 @@ pub struct Config {
     pub init_w: i32,
     pub init_h: i32,
     pub padding: i32,
+    pub pane_gap: i32,
+    pub margin: i32,
     pub theme: ThemePref,
     pub scheme: Scheme,
     pub force_scale: Option<f32>,
@@ -51,6 +53,8 @@ pub struct Config {
     pub bell: bool,
     pub scrollbar: bool,
     pub confirm_close: bool,
+    pub copy_on_select: bool,
+    pub osc52_write: bool,
     pub search_all: bool,
     pub color_fg: Option<u32>,
     pub color_bg: Option<u32>,
@@ -64,6 +68,9 @@ pub struct Config {
     pub app_id: Option<String>,
     /// CLI --config override (preserved across palette config reload).
     pub config_override: Option<String>,
+    /// Resolved config file path used for palette settings persistence.
+    pub config_file: Option<PathBuf>,
+    pub env_overrides: Vec<String>,
     pub diagnostics: Vec<String>,
 }
 
@@ -76,6 +83,8 @@ struct Settings {
     font_size: Option<f32>,
     alpha: Option<f32>,
     padding: Option<i32>,
+    pane_gap: Option<i32>,
+    margin: Option<i32>,
     theme: Option<ThemePref>,
     scheme: Option<Scheme>,
     /// Some(None) = auto (compositor decides); Some(Some(v)) = forced scale.
@@ -87,6 +96,8 @@ struct Settings {
     bell: Option<bool>,
     scrollbar: Option<bool>,
     confirm_close: Option<bool>,
+    copy_on_select: Option<bool>,
+    osc52_write: Option<bool>,
     search_all: Option<bool>,
     color_fg: Option<u32>,
     color_bg: Option<u32>,
@@ -100,17 +111,23 @@ struct Settings {
     fullscreen: Option<bool>,
     title: Option<String>,
     app_id: Option<String>,
+    env_keys: Vec<String>,
     diagnostics: Vec<String>,
 }
 
 impl Config {
     pub fn load_with(config_override: Option<&str>, cwd: Option<&str>, command: Option<&str>) -> Config {
         let mut s = Settings::default();
-        if let Some(path) = config_path(config_override) {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => apply_text(&mut s, &text, &path),
+        let cfg_path = config_path(config_override);
+        if let Some(path) = &cfg_path {
+            match std::fs::read_to_string(path) {
+                Ok(text) => apply_text(&mut s, &text, path),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => eprintln!("wisp: config: {}: {}", path.display(), e),
+                Err(e) => {
+                    let msg = format!("config: {}: {}", path.display(), e);
+                    eprintln!("wisp: {}", msg);
+                    s.diagnostics.push(msg);
+                }
             }
         }
         apply_env(&mut s);
@@ -122,6 +139,7 @@ impl Config {
             cfg.command = Some(c.to_string());
         }
         cfg.config_override = config_override.map(|s| s.to_string());
+        cfg.config_file = cfg_path;
         cfg
     }
 }
@@ -165,6 +183,119 @@ fn resolve_file_path(v: &str, cfg_path: &Path) -> String {
         }
     }
     expanded
+}
+
+fn quote_config_value(v: &str) -> String {
+    if v.is_empty() {
+        return String::new();
+    }
+    let needs = v.trim() != v || v.contains('#');
+    if !needs {
+        return v.to_string();
+    }
+    if !v.contains('"') {
+        format!("\"{}\"", v)
+    } else if !v.contains('\'') {
+        format!("'{}'", v)
+    } else {
+        v.to_string()
+    }
+}
+
+/// Update or append a single key in the config file, preserving other lines/comments.
+pub fn save_setting(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(|s| s.to_string()).collect();
+    let key_norm = key.to_ascii_lowercase().replace('-', "_");
+    let rendered = |v: &str| {
+        let q = quote_config_value(v);
+        if q.is_empty() { format!("{} =", key) } else { format!("{} = {}", key, q) }
+    };
+    let mut replaced = false;
+    for line in lines.iter_mut() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(eq) = line.find('=') {
+            let k = line[..eq].trim().to_ascii_lowercase().replace('-', "_");
+            if k == key_norm {
+                *line = rendered(value);
+                replaced = true;
+            }
+        }
+    }
+    if !replaced {
+        lines.push(rendered(value));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    write_config_atomic(path, &out)
+}
+
+/// Remove all lines for `key` from the config file (falls back to default on reload).
+pub fn remove_setting(path: &Path, key: &str) -> std::io::Result<()> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let key_norm = key.to_ascii_lowercase().replace('-', "_");
+    let mut changed = false;
+    let lines: Vec<&str> = existing
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return true;
+            }
+            if let Some(eq) = line.find('=') {
+                let k = line[..eq].trim().to_ascii_lowercase().replace('-', "_");
+                if k == key_norm {
+                    changed = true;
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if !changed {
+        return Ok(());
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    write_config_atomic(path, &out)
+}
+
+fn write_config_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let tmp = path.with_file_name(format!(".{}.tmp.{}", file_name, std::process::id()));
+    std::fs::write(&tmp, content)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(meta.permissions().mode()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Parse optional color: empty clears, otherwise `parse_color`.
+pub fn parse_opt_color(s: &str) -> Result<Option<u32>, String> {
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        parse_color(s).map(Some).ok_or_else(|| format!("invalid color `{}`", s))
+    }
 }
 
 /// Parse `#rrggbb`, `rrggbb`, `0xrrggbb`, or `rgb:rr/gg/bb`.
@@ -219,6 +350,10 @@ fn warn(s: &mut Settings, path: &Path, line: usize, msg: &str) {
 fn push_warn(s: &mut Settings, msg: String) {
     s.diagnostics.push(msg.clone());
     eprintln!("wisp: config: {}", msg);
+}
+
+fn parse_i32_into(v: &str, dst: &mut Option<i32>) -> Result<(), String> {
+    v.parse::<i32>().map(|n| *dst = Some(n)).map_err(|_| format!("invalid integer `{}`", v))
 }
 
 fn parse_bool(v: &str) -> Result<bool, String> {
@@ -302,7 +437,9 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
             }
             "font_size" => parse_f32(value).map(|v| s.font_size = Some(v)),
             "alpha" => parse_f32(value).map(|v| s.alpha = Some(v)),
-            "padding" => value.parse::<i32>().map(|v| s.padding = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
+            "padding" => parse_i32_into(value, &mut s.padding),
+            "pane_gap" => parse_i32_into(value, &mut s.pane_gap),
+            "margin" => parse_i32_into(value, &mut s.margin),
             "scrollback_kb" => value
                 .parse::<usize>()
                 .map(|v| s.scrollback_kb = Some(v))
@@ -345,6 +482,8 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
             "bell" => parse_bool(value).map(|v| s.bell = Some(v)),
             "scrollbar" => parse_bool(value).map(|v| s.scrollbar = Some(v)),
             "confirm_close" => parse_bool(value).map(|v| s.confirm_close = Some(v)),
+            "copy_on_select" | "copy_on_select_clipboard" => parse_bool(value).map(|v| s.copy_on_select = Some(v)),
+            "osc52_write" => parse_bool(value).map(|v| s.osc52_write = Some(v)),
             "search_scope" => match value.to_ascii_lowercase().as_str() {
                 "pane" | "focused" => {
                     s.search_all = Some(false);
@@ -356,16 +495,16 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 }
                 _ => Err(format!("invalid search_scope `{}` (want pane or all)", value)),
             },
-            "color_fg" | "fg" => parse_color(value).map(|v| s.color_fg = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
-            "color_bg" | "bg" => parse_color(value).map(|v| s.color_bg = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
-            "color_cursor" | "cursor_color" => parse_color(value).map(|v| s.color_cursor = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
-            "color_selection" | "selection_color" => parse_color(value).map(|v| s.color_selection = Some(v)).ok_or_else(|| format!("invalid color `{}`", value)),
+            "color_fg" | "fg" => parse_opt_color(value).map(|v| s.color_fg = v),
+            "color_bg" | "bg" => parse_opt_color(value).map(|v| s.color_bg = v),
+            "color_cursor" | "cursor_color" => parse_opt_color(value).map(|v| s.color_cursor = v),
+            "color_selection" | "selection_color" => parse_opt_color(value).map(|v| s.color_selection = v),
             _ if key.strip_prefix("color").and_then(|n| n.parse::<usize>().ok()).map(|i| i < 16).unwrap_or(false) => {
                 let idx = key[5..].parse::<usize>().unwrap_or(0);
-                parse_color(value).map(|v| s.color_ansi[idx] = Some(v)).ok_or_else(|| format!("invalid color `{}`", value))
+                parse_opt_color(value).map(|v| s.color_ansi[idx] = v)
             }
-            "window_width" => value.parse::<i32>().map(|v| s.window_width = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
-            "window_height" => value.parse::<i32>().map(|v| s.window_height = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
+            "window_width" => parse_i32_into(value, &mut s.window_width),
+            "window_height" => parse_i32_into(value, &mut s.window_height),
             "geometry" => (|| -> Result<(), String> {
                 let (w, h) = value.split_once(['x', 'X']).ok_or_else(|| format!("invalid geometry `{}` (want WxH)", value))?;
                 let w = w.trim().parse::<i32>().map_err(|_| format!("invalid geometry `{}` (want WxH)", value))?;
@@ -374,8 +513,8 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 s.window_height = Some(h);
                 Ok(())
             })(),
-            "key_repeat_rate" => value.parse::<i32>().map(|v| s.key_repeat_rate = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
-            "key_repeat_delay" => value.parse::<i32>().map(|v| s.key_repeat_delay = Some(v)).map_err(|_| format!("invalid integer `{}`", value)),
+            "key_repeat_rate" => parse_i32_into(value, &mut s.key_repeat_rate),
+            "key_repeat_delay" => parse_i32_into(value, &mut s.key_repeat_delay),
             "fullscreen" => parse_bool(value).map(|v| s.fullscreen = Some(v)),
             "title" => {
                 s.title = if value.is_empty() { None } else { Some(value.to_string()) };
@@ -415,7 +554,11 @@ fn apply_env(s: &mut Settings) {
     }
     vars.sort();
     for (k, v) in vars {
-        if !apply_env_var(s, &k, &v) && !v.is_empty() && k != "WISP_CONFIG" {
+        if apply_env_var(s, &k, &v) {
+            if k != "WISP_CONFIG" {
+                s.env_keys.push(k);
+            }
+        } else if !v.is_empty() && k != "WISP_CONFIG" {
             push_warn(s, format!("{}: invalid value `{}`", k, v));
         }
     }
@@ -437,6 +580,14 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
         },
         "WISP_PADDING" => match value.parse::<i32>() {
             Ok(v) => s.padding = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_PANE_GAP" => match value.parse::<i32>() {
+            Ok(v) => s.pane_gap = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_MARGIN" => match value.parse::<i32>() {
+            Ok(v) => s.margin = Some(v),
             Err(_) => return false,
         },
         "WISP_SCROLLBACK_KB" => match value.parse::<usize>() {
@@ -477,6 +628,14 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
         },
         "WISP_CONFIRM_CLOSE" => match parse_bool(value) {
             Ok(v) => s.confirm_close = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_COPY_ON_SELECT" => match parse_bool(value) {
+            Ok(v) => s.copy_on_select = Some(v),
+            Err(_) => return false,
+        },
+        "WISP_OSC52_WRITE" => match parse_bool(value) {
+            Ok(v) => s.osc52_write = Some(v),
             Err(_) => return false,
         },
         "WISP_SEARCH_SCOPE" => match value.to_ascii_lowercase().as_str() {
@@ -580,6 +739,8 @@ impl Settings {
             init_w: self.window_width.unwrap_or(1200).clamp(200, 32768),
             init_h: self.window_height.unwrap_or(720).clamp(100, 32768),
             padding: self.padding.unwrap_or(8).clamp(0, 64),
+            pane_gap: self.pane_gap.unwrap_or(1).clamp(0, 64),
+            margin: self.margin.unwrap_or(0).clamp(0, 64),
             theme: self.theme.unwrap_or(ThemePref::Auto),
             scheme: self.scheme.unwrap_or(Scheme::Default),
             force_scale,
@@ -591,6 +752,8 @@ impl Settings {
             bell: self.bell.unwrap_or(true),
             scrollbar: self.scrollbar.unwrap_or(true),
             confirm_close: self.confirm_close.unwrap_or(false),
+            copy_on_select: self.copy_on_select.unwrap_or(false),
+            osc52_write: self.osc52_write.unwrap_or(true),
             search_all: self.search_all.unwrap_or(false),
             color_fg: self.color_fg,
             color_bg: self.color_bg,
@@ -603,6 +766,8 @@ impl Settings {
             title: self.title.filter(|s| !s.is_empty()),
             app_id: self.app_id.filter(|s| !s.is_empty()),
             config_override: None,
+            config_file: None,
+            env_overrides: self.env_keys,
             diagnostics,
         }
     }
@@ -624,6 +789,9 @@ mod tests {
         assert_eq!(c.font_px, 18.0);
         assert_eq!(c.alpha, 235);
         assert_eq!(c.padding, 8);
+        assert_eq!(c.pane_gap, 1);
+        assert_eq!(c.margin, 0);
+        assert!(!c.copy_on_select);
         assert_eq!(c.scrollback_cap, 1024 * 1024);
         assert_eq!(c.theme, ThemePref::Auto);
         assert_eq!(c.scheme, Scheme::Default);
@@ -756,5 +924,66 @@ mod extra_tests {
         assert_eq!(c.diagnostics.len(), 2);
         assert!(!apply_env_var(&mut Settings::default(), "WISP_ALPHA", "nope"));
         assert_eq!(parse_color("rgb:ff/00/80"), Some(0xff0080));
+    }
+
+    #[test]
+    fn save_setting_updates_and_appends_preserving_comments() {
+        let path = std::env::temp_dir().join(format!("wisp-save-test-{}.conf", std::process::id()));
+        std::fs::write(&path, "# comment line\ntheme = dark\nkey_new_tab = alt+n\ntheme = auto\n").unwrap();
+        save_setting(&path, "theme", "light").unwrap();
+        save_setting(&path, "padding", "12").unwrap();
+        save_setting(&path, "title", "a # b").unwrap();
+        save_setting(&path, "color_fg", "").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# comment line"));
+        let mut s = Settings::default();
+        apply_text(&mut s, &text, &path);
+        let c = s.into_config();
+        assert_eq!(c.theme, ThemePref::Light);
+        assert_eq!(c.padding, 12);
+        assert_eq!(c.title.as_deref(), Some("a # b"));
+        assert_eq!(c.color_fg, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remove_setting_deletes_key_and_preserves_comments() {
+        let path = std::env::temp_dir().join(format!("wisp-remove-test-{}.conf", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, "# c\ntheme = light\ntitle = x\ntheme = dark\n").unwrap();
+        remove_setting(&path, "theme").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("theme"));
+        assert!(text.contains("title = x"));
+        assert!(text.contains("# c"));
+        remove_setting(&path, "missing").unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pane_gap_parse() {
+        let mut s = Settings::default();
+        apply_text(&mut s, "pane_gap = 8\nmargin = 12\n", Path::new("t"));
+        let c = s.into_config();
+        assert_eq!(c.pane_gap, 8);
+        assert_eq!(c.margin, 12);
+        let mut s = Settings::default();
+        assert!(apply_env_var(&mut s, "WISP_PANE_GAP", "4"));
+        assert!(apply_env_var(&mut s, "WISP_MARGIN", "16"));
+        assert!(apply_env_var(&mut s, "WISP_COPY_ON_SELECT", "false"));
+        assert!(!s.clone().into_config().copy_on_select);
+        let mut s2 = Settings::default();
+        apply_text(&mut s2, "copy_on_select = false\n", Path::new("t"));
+        assert!(!s2.into_config().copy_on_select);
+        let mut s3 = Settings::default();
+        assert!(apply_env_var(&mut s3, "WISP_OSC52_WRITE", "false"));
+        let c3 = s3.into_config();
+        assert!(!c3.osc52_write);
+        let mut s4 = Settings::default();
+        apply_text(&mut s4, "osc52_write = false\n", Path::new("t"));
+        assert!(!s4.into_config().osc52_write);
+        let c = s.into_config();
+        assert_eq!(c.pane_gap, 4);
+        assert_eq!(c.margin, 16);
     }
 }
