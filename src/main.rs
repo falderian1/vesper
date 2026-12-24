@@ -14,11 +14,11 @@ mod wayland;
 
 fn usage() -> &'static str {
     concat!(
-        "Usage: wisp [OPTIONS]\n\n",
+        "Usage: vesper [OPTIONS]\n\n",
         "Options:\n",
         "  -h, --help              Show this help\n",
         "  -V, --version           Show version\n",
-        "      --config PATH       Config file (empty disables; overrides WISP_CONFIG)\n",
+        "      --config PATH       Config file (empty disables; overrides VESPER_CONFIG)\n",
         "  -d, --cwd PATH          Working directory for the spawned shell\n",
         "  -e, --command CMD       Run CMD via shell -c in the initial pane\n",
         "      --geometry WxH      Initial window size in logical pixels\n",
@@ -59,7 +59,7 @@ fn main() {
                 return;
             }
             "-V" | "--version" => {
-                println!("wisp {}", env!("CARGO_PKG_VERSION"));
+                println!("vesper {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--fullscreen" => fullscreen = true,
@@ -72,7 +72,7 @@ fn main() {
                             i += 1;
                             args[i].clone()
                         } else {
-                            eprintln!("wisp: {} requires a value", flag);
+                            eprintln!("vesper: {} requires a value", flag);
                             eprintln!("{}", usage());
                             std::process::exit(2);
                         }
@@ -87,7 +87,7 @@ fn main() {
                     "--geometry" => match parse_geometry(&val) {
                         Some(g) => geometry = Some(g),
                         None => {
-                            eprintln!("wisp: invalid geometry `{}` (want WxH, min 200x100)", val);
+                            eprintln!("vesper: invalid geometry `{}` (want WxH, min 200x100)", val);
                             std::process::exit(2);
                         }
                     },
@@ -95,7 +95,7 @@ fn main() {
                 }
             }
             _ => {
-                eprintln!("wisp: unknown argument `{}`", raw);
+                eprintln!("vesper: unknown argument `{}`", raw);
                 eprintln!("{}", usage());
                 std::process::exit(2);
             }
@@ -119,7 +119,7 @@ fn main() {
         title.as_deref(),
         app_id.as_deref(),
     ) {
-        eprintln!("wisp: {}", e);
+        eprintln!("vesper: {}", e);
         std::process::exit(1);
     }
 }

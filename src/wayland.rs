@@ -34,6 +34,9 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
 use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
+use wayland_protocols::wp::pointer_gestures::zv1::client::{
+    zwp_pointer_gesture_pinch_v1, zwp_pointer_gesture_swipe_v1, zwp_pointer_gestures_v1,
+};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
     zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
@@ -103,16 +106,27 @@ struct Pane {
     select_block: bool,
     sel_anchor: (usize, usize),
     cwd: Option<String>,
+    osc_cwd: Option<String>,
     title: String,
     sync_since: Option<u64>,
     evicted_since: usize,
     urgency: bool,
+    pty_error: Option<String>,
+    exit_status: Option<i32>,
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        crate::pty::unregister_pane(self.pty.pid);
+    }
 }
 
 impl Pane {
     fn new(cols: usize, rows: usize, cell_w: u16, cell_h: u16, cfg: &Config, cwd: Option<&str>, command: Option<&str>) -> io::Result<Pane> {
         let pty = Pty::spawn(cols as u16, rows as u16, cell_w, cell_h, cfg.shell.as_deref(), cwd, command)?;
-        let term = Terminal::new(cols, rows, cfg.scrollback_cap);
+        crate::pty::register_pane(pty.pid);
+        let mut term = Terminal::new(cols, rows, cfg.scrollback_cap);
+        term.set_cell_pixels(cell_w, cell_h);
         Ok(Pane {
             pty,
             term,
@@ -125,10 +139,13 @@ impl Pane {
             select_block: false,
             sel_anchor: (0, 0),
             cwd: cwd.map(|s| s.to_string()).or_else(|| std::env::var("HOME").ok()),
+            osc_cwd: None,
             title: String::new(),
             sync_since: None,
             evicted_since: 0,
             urgency: false,
+            pty_error: None,
+            exit_status: None,
         })
     }
 
@@ -195,7 +212,8 @@ impl Pane {
                 Ok(n) => {
                     self.out.drain(..n);
                 }
-                Err(_) => {
+                Err(e) => {
+                    self.pty_error = Some(format!("pty write: {}", e));
                     self.out.clear();
                     break;
                 }
@@ -212,14 +230,15 @@ impl Pane {
     }
 
     fn write_paste(&mut self, text: &str) {
+        let clean = sanitize_paste(text);
         if self.term.bracketed_paste {
-            let mut buf = Vec::with_capacity(text.len() + 12);
+            let mut buf = Vec::with_capacity(clean.len() + 12);
             buf.extend_from_slice(b"\x1b[200~");
-            buf.extend_from_slice(text.as_bytes());
+            buf.extend_from_slice(clean.as_bytes());
             buf.extend_from_slice(b"\x1b[201~");
             self.queue_write(&buf);
         } else {
-            self.queue_write(text.as_bytes());
+            self.queue_write(clean.as_bytes());
         }
     }
 
@@ -243,21 +262,6 @@ struct SplitDrag {
     axis: Axis,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DropZone {
-    Swap,
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct PaneDrop {
-    target: u64,
-    zone: DropZone,
-}
-
 struct DetachedWindow {
     panes: HashMap<u64, Pane>,
     tabs: Vec<Tab>,
@@ -266,7 +270,6 @@ struct DetachedWindow {
 
 struct PaneDrag {
     src: u64,
-    target: Option<PaneDrop>,
 }
 
 struct TabDrag {
@@ -379,7 +382,7 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "reset-terminal", label: "Reset terminal", key: "", cmd: Cmd::ResetTerminal },
     CmdInfo { id: "prompt-prev", label: "Jump to previous prompt", key: "", cmd: Cmd::PromptPrev },
     CmdInfo { id: "prompt-next", label: "Jump to next prompt", key: "", cmd: Cmd::PromptNext },
-    CmdInfo { id: "quit", label: "Quit wisp", key: "ctrl+shift+q", cmd: Cmd::Quit },
+    CmdInfo { id: "quit", label: "Quit vesper", key: "ctrl+shift+q", cmd: Cmd::Quit },
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -401,6 +404,7 @@ enum PaletteMode {
 
 struct PaletteState {
     query: String,
+    cursor: usize,
     selected: usize,
     edit: Option<SettingEdit>,
     edit_error: Option<String>,
@@ -440,6 +444,12 @@ enum SettingId {
 struct SettingEdit {
     id: SettingId,
     buffer: String,
+    cursor: usize,
+}
+
+struct CopyEditState {
+    buffer: String,
+    cursor: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -739,52 +749,6 @@ fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64
     }
 }
 
-fn drop_zone(rect: Rect, px: f64, py: f64) -> DropZone {
-    let w = rect.w.max(1) as f64;
-    let h = rect.h.max(1) as f64;
-    let rx = ((px - rect.x as f64) / w).clamp(0.0, 1.0);
-    let ry = ((py - rect.y as f64) / h).clamp(0.0, 1.0);
-    let dl = rx;
-    let dr = 1.0 - rx;
-    let dt = ry;
-    let db = 1.0 - ry;
-    let min = dl.min(dr).min(dt).min(db);
-    if min >= 0.28 {
-        DropZone::Swap
-    } else if min == dl {
-        DropZone::Left
-    } else if min == dr {
-        DropZone::Right
-    } else if min == dt {
-        DropZone::Top
-    } else {
-        DropZone::Bottom
-    }
-}
-
-fn dock_leaf(node: &mut Node, target: u64, src: u64, zone: DropZone) -> bool {
-    match node {
-        Node::Leaf(id) if *id == target => {
-            let (axis, a, b) = match zone {
-                DropZone::Left => (Axis::LeftRight, src, target),
-                DropZone::Right => (Axis::LeftRight, target, src),
-                DropZone::Top => (Axis::TopBottom, src, target),
-                DropZone::Bottom => (Axis::TopBottom, target, src),
-                DropZone::Swap => return false,
-            };
-            *node = Node::Split {
-                axis,
-                ratio: 0.5,
-                a: Box::new(Node::Leaf(a)),
-                b: Box::new(Node::Leaf(b)),
-            };
-            true
-        }
-        Node::Leaf(_) => false,
-        Node::Split { a, b, .. } => dock_leaf(a, target, src, zone) || dock_leaf(b, target, src, zone),
-    }
-}
-
 fn swap_leaves(node: &mut Node, a: u64, b: u64) {
     match node {
         Node::Leaf(id) => {
@@ -1005,6 +969,7 @@ pub struct App {
     current_cursor_shape: Option<wp_cursor_shape_device_v1::Shape>,
     // Mouse reporting
     mouse_pressed_code: Option<u32>,
+    mouse_pressed_pane: u64,
     last_mouse_cell: Option<(u64, usize, usize)>,
     // Timers / cursor
     timerfd: RawFd,
@@ -1016,6 +981,7 @@ pub struct App {
     sel_scroll_at: u64,
     url_mode: bool,
     url_targets: Vec<UrlTarget>,
+    hover_link: Option<String>,
     action_menu: Option<ActionMenu>,
     tab_menu: Option<TabMenu>,
     kbd_sel_level: u8,
@@ -1027,6 +993,7 @@ pub struct App {
     palette: Option<PaletteState>,
     search_mode: bool,
     search_query: String,
+    search_cursor: usize,
     search_pos: Option<(usize, usize)>,
     search_matches: usize,
     search_index: usize,
@@ -1034,12 +1001,17 @@ pub struct App {
     copy_mode: bool,
     copy_pos: (usize, usize),
     copy_anchor: (usize, usize),
+    copy_block: bool,
+    copy_linewise: bool,
+    copy_edit: Option<CopyEditState>,
     pending_confirm: Option<PendingConfirm>,
     status_msg: Option<(String, u64)>,
     bell_flash_at: u64,
     is_fullscreen: bool,
     is_maximized: bool,
     pending_close: Vec<u64>,
+    fatal_error: Option<String>,
+    had_user_input: bool,
     // App
     renderer: Renderer,
     panes: HashMap<u64, Pane>,
@@ -1067,6 +1039,12 @@ pub struct App {
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     ime_preedit: String,
     ime_rect: Option<(i32, i32, i32, i32)>,
+    pointer_gestures: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
+    gesture_swipe: Option<zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1>,
+    gesture_pinch: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
+    gesture_swipe_dx: f64,
+    gesture_swipe_dy: f64,
+    gesture_pinch_scale: f64,
 }
 
 #[derive(Clone)]
@@ -1080,6 +1058,43 @@ fn now_ms(start: Instant) -> u64 {
     start.elapsed().as_millis() as u64
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SwipeAction {
+    PrevTab,
+    NextTab,
+    Scroll(i32),
+}
+
+/// Map a completed multi-finger swipe (in surface logical pixels) to an action.
+fn swipe_action(dx: f64, dy: f64) -> Option<SwipeAction> {
+    const THRESHOLD: f64 = 18.0;
+    if dx.abs() >= dy.abs() * 1.2 && dx.abs() >= THRESHOLD {
+        return Some(if dx < 0.0 { SwipeAction::NextTab } else { SwipeAction::PrevTab });
+    }
+    if dy.abs() >= THRESHOLD {
+        let lines = ((dy / 8.0).round() as i32).clamp(-40, 40);
+        if lines != 0 {
+            return Some(SwipeAction::Scroll(lines));
+        }
+    }
+    None
+}
+
+/// Map the final relative pinch scale to a font pixel delta (0 = no zoom).
+fn pinch_font_delta(scale: f64) -> f32 {
+    if scale >= 1.25 {
+        2.0
+    } else if scale >= 1.08 {
+        1.0
+    } else if scale <= 0.8 {
+        -2.0
+    } else if scale <= 0.92 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
 fn display_width(s: &str) -> usize {
     use unicode_width::UnicodeWidthChar;
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
@@ -1087,6 +1102,44 @@ fn display_width(s: &str) -> usize {
 
 /// Truncate `s` to at most `max_cells` terminal cells (wide chars count 2),
 /// appending an ellipsis when truncated.
+fn char_boundary(s: &str, idx: usize) -> usize {
+    s.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(s.len())
+}
+
+fn insert_text_at(s: &mut String, cursor: &mut usize, text: &str) {
+    let byte = char_boundary(s, *cursor);
+    s.insert_str(byte, text);
+    *cursor = (*cursor).saturating_add(text.chars().count()).min(s.chars().count());
+}
+
+fn delete_chars_before(s: &mut String, cursor: &mut usize, count: usize) {
+    let len = s.chars().count();
+    let cur = (*cursor).min(len);
+    let start_chars = cur.saturating_sub(count);
+    let start = char_boundary(s, start_chars);
+    let end = char_boundary(s, cur);
+    s.replace_range(start..end, "");
+    *cursor = start_chars.min(s.chars().count());
+}
+
+fn delete_chars_after(s: &mut String, cursor: &mut usize, count: usize) {
+    let len = s.chars().count();
+    let cur = (*cursor).min(len);
+    let start = char_boundary(s, cur);
+    let end = char_boundary(s, cur.saturating_add(count).min(len));
+    s.replace_range(start..end, "");
+    *cursor = cur.min(s.chars().count());
+}
+
+fn clamp_cursor(s: &str, cursor: usize) -> usize {
+    cursor.min(s.chars().count())
+}
+
+fn text_with_cursor(s: &str, cursor: usize) -> String {
+    let byte = char_boundary(s, cursor);
+    format!("{}_{}", &s[..byte], &s[byte..])
+}
+
 fn fit_text(s: &str, max_cells: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     if max_cells == 0 {
@@ -1216,10 +1269,14 @@ impl App {
         self.palette = None;
         self.search_mode = false;
         self.search_query.clear();
+        self.search_cursor = 0;
         self.search_pos = None;
         self.search_matches = 0;
         self.search_index = 0;
         self.copy_mode = false;
+        self.copy_block = false;
+        self.copy_linewise = false;
+        self.copy_edit = None;
         self.url_mode = false;
         self.url_targets.clear();
         self.action_menu = None;
@@ -1320,9 +1377,14 @@ impl App {
             self.url_targets.push(UrlTarget { pane: id, hint, span });
         }
         self.url_mode = !self.url_targets.is_empty();
-        if total > HINTS.len() {
-            let msg = format!("URL hints: showing {} of {} (scroll to reveal more)", HINTS.len(), total);
-            self.set_status(msg, 3500);
+        if self.url_mode {
+            if total > HINTS.len() {
+                let msg = format!("URL hints: showing {} of {} (scroll to reveal more)", HINTS.len(), total);
+                self.set_status(msg, 3500);
+            } else {
+                let msg = format!("URL hints: {} visible (Esc to cancel)", total);
+                self.set_status(msg, 3500);
+            }
         }
         self.needs_render = true;
     }
@@ -1335,10 +1397,21 @@ impl App {
         }
     }
 
+    fn refresh_url_mode(&mut self) {
+        if self.url_mode || !self.url_targets.is_empty() {
+            self.enter_url_mode();
+        }
+    }
+
     fn pane_cwd(&self, id: u64) -> Option<String> {
         self.panes
             .get(&id)
-            .and_then(|p| proc_cwd(p.pty.pid).or_else(|| p.cwd.clone()))
+            .and_then(|p| {
+                p.osc_cwd
+                    .clone()
+                    .or_else(|| proc_cwd(p.pty.pid))
+                    .or_else(|| p.cwd.clone())
+            })
             .or_else(|| self.tabs.iter().find(|t| node_contains(&t.root, id)).and_then(|t| t.cwd.clone()))
             .or_else(|| self.cfg.cwd.clone())
     }
@@ -1352,7 +1425,7 @@ impl App {
         let act = self.activation.clone()?;
         let tok = act.get_activation_token(&self.qh, ());
         tok.set_surface(&self.surface);
-        let app_id = self.cfg.app_id.clone().unwrap_or_else(|| "wisp".into());
+        let app_id = self.cfg.app_id.clone().unwrap_or_else(|| "vesper".into());
         tok.set_app_id(app_id);
         tok.commit();
         self.launch_token_obj = Some(tok);
@@ -1375,6 +1448,11 @@ impl App {
         } else {
             url.to_string()
         };
+        if !smart::target_allowed(&target) {
+            let msg = format!("blocked unsafe URL scheme: {}", target);
+            self.set_status(msg, 3500);
+            return;
+        }
         let token = self.fresh_activation_token();
         let mut cmd = Command::new("xdg-open");
         cmd.arg(&target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -1398,6 +1476,18 @@ impl App {
     fn handle_url_key(&mut self, ev: &KeyEvent) {
         if ev.keysym == KEY_Escape {
             self.exit_url_mode();
+            return;
+        }
+        let scroll_delta = match ev.keysym {
+            KEY_Page_Up => Some(15),
+            KEY_Page_Down => Some(-15),
+            KEY_Up => Some(3),
+            KEY_Down => Some(-3),
+            _ => None,
+        };
+        if let Some(delta) = scroll_delta {
+            let id = self.focus_id();
+            self.zoom_pane_scroll(id, delta);
             return;
         }
         let Some(ch) = layout_char(ev) else { return };
@@ -1551,7 +1641,7 @@ impl App {
             .and_then(|v| v.checked_mul(4))
             .filter(|v| *v <= i32::MAX as usize)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm buffer size overflow"))?;
-        let name = b"wisp\0";
+        let name = b"vesper\0";
         let fd = unsafe { libc::memfd_create(name.as_ptr() as *const _, libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -1688,6 +1778,9 @@ impl App {
         if let Some(dead) = self.kb.dead_pending() {
             return Some(format!("dead key: {}", dead));
         }
+        if let Some(link) = &self.hover_link {
+            return Some(format!("link: {}", link));
+        }
         if let Some((msg, until)) = &self.status_msg {
             if now_ms(self.start) <= *until {
                 return Some(msg.clone());
@@ -1720,7 +1813,8 @@ impl App {
                     let inner = self.inner_rect(r);
                     let cols = ((inner.w.max(0) as usize) / cw).max(1);
                     let rows = ((inner.h.max(0) as usize) / ch).max(1);
-                    if let Some(p) = self.panes.get(&id) {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.term.set_cell_pixels(cw as u16, ch as u16);
                         if p.term.cols() != cols || p.term.rows() != rows {
                             updates.push((id, cols, rows));
                         }
@@ -1776,7 +1870,12 @@ impl App {
 
     fn spawn_pane(&mut self) -> Option<u64> {
         let cwd = self.focus_pane()
-            .and_then(|p| proc_cwd(p.pty.pid).or_else(|| p.cwd.clone()))
+            .and_then(|p| {
+                p.osc_cwd
+                    .clone()
+                    .or_else(|| proc_cwd(p.pty.pid))
+                    .or_else(|| p.cwd.clone())
+            })
             .or_else(|| self.tabs.get(self.active_tab).and_then(|t| t.cwd.clone()))
             .or_else(|| self.cfg.cwd.clone());
         self.spawn_pane_with(cwd.as_deref(), None)
@@ -1786,14 +1885,15 @@ impl App {
         let (cw, ch) = (self.renderer.cell_w() as usize, self.renderer.cell_h() as usize);
         let (cols, rows) = self.pane_grid_size();
         match Pane::new(cols, rows, cw as u16, ch as u16, &self.cfg, cwd, command) {
-            Ok(p) => {
+            Ok(mut p) => {
+                p.term.set_theme_colors(self.renderer.theme.fg, self.renderer.theme.bg);
                 let id = self.next_pane_id;
                 self.next_pane_id += 1;
                 self.panes.insert(id, p);
                 Some(id)
             }
             Err(e) => {
-                eprintln!("wisp: spawn shell: {}", e);
+                eprintln!("vesper: spawn shell: {}", e);
                 None
             }
         }
@@ -1854,22 +1954,16 @@ impl App {
         split_hit(&tab.root, area, px, py, tol, &mut path, self.px(self.cfg.pane_gap))
     }
 
-    fn dock_pane(&mut self, src: u64, target: u64, zone: DropZone) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else { return };
-        let old = tab.root.clone();
-        let root = std::mem::replace(&mut tab.root, Node::Leaf(0));
-        let Some(mut rest) = remove_leaf(root, src) else {
-            tab.root = old;
-            return;
-        };
-        if dock_leaf(&mut rest, target, src, zone) {
-            tab.root = rest;
-            tab.focus = src;
-            self.relayout();
-            self.needs_render = true;
-        } else {
-            tab.root = old;
+    fn swap_panes(&mut self, src: u64, target: u64) -> bool {
+        if src == target || !self.panes.contains_key(&src) || !self.panes.contains_key(&target) {
+            return false;
         }
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else { return false };
+        swap_leaves(&mut tab.root, src, target);
+        tab.focus = src;
+        self.relayout();
+        self.needs_render = true;
+        true
     }
 
     fn drag_split_to(&mut self, px: f64, py: f64) {
@@ -1986,6 +2080,31 @@ impl App {
 
     fn close_pane(&mut self, id: u64) {
         let Some(tab_idx) = self.tabs.iter().position(|t| node_contains(&t.root, id)) else { return };
+        let mut tab_leaves = Vec::new();
+        leaves_of(&self.tabs[tab_idx].root, &mut tab_leaves);
+        let is_last = self.tabs.len() == 1 && tab_leaves.len() == 1;
+        let failure = self.panes.get(&id).and_then(|p| {
+            let code = p.exit_status.filter(|c| *c != 0)?;
+            Some((code, p.pty_error.clone()))
+        });
+        if is_last && (self.cfg.command.is_some() || !self.had_user_input) {
+            if let Some((code, err)) = failure {
+                let detail = err.map(|e| format!(" ({})", e)).unwrap_or_default();
+                let msg = match &self.cfg.command {
+                    Some(cmd) => format!("command failed with exit code {}{}: {}", code, detail, cmd),
+                    None => format!("shell failed with exit code {}{}", code, detail),
+                };
+                self.fatal_error = Some(msg);
+                self.running = false;
+                return;
+            }
+        }
+        let pos = tab_leaves.iter().position(|x| *x == id).unwrap_or(0);
+        let sibling = if pos > 0 {
+            tab_leaves[pos - 1]
+        } else {
+            tab_leaves.get(1).copied().unwrap_or(0)
+        };
         let root = std::mem::replace(&mut self.tabs[tab_idx].root, Node::Leaf(0));
         let new_root = remove_leaf(root, id);
         if let Some(p) = self.panes.remove(&id) {
@@ -2008,10 +2127,17 @@ impl App {
             }
             Some(r) => {
                 self.tabs[tab_idx].root = r;
+                let mut leaves = Vec::new();
+                leaves_of(&self.tabs[tab_idx].root, &mut leaves);
+                if leaves.len() <= 1 {
+                    self.tabs[tab_idx].zoomed = false;
+                }
                 if self.tabs[tab_idx].focus == id || !self.panes.contains_key(&self.tabs[tab_idx].focus) {
-                    let mut leaves = Vec::new();
-                    leaves_of(&self.tabs[tab_idx].root, &mut leaves);
-                    self.tabs[tab_idx].focus = leaves.first().copied().unwrap_or(0);
+                    self.tabs[tab_idx].focus = if leaves.contains(&sibling) {
+                        sibling
+                    } else {
+                        leaves.first().copied().unwrap_or(0)
+                    };
                 }
                 if self.action_menu.is_some() {
                     self.action_menu = None;
@@ -2069,7 +2195,7 @@ impl App {
             self.portal = None;
             let initial = DetachedWindow { panes: det_panes, tabs: vec![detached_tab], next_pane_id };
             if let Err(e) = run_window(cfg, Some(initial), None) {
-                eprintln!("wisp: detached window: {}", e);
+                eprintln!("vesper: detached window: {}", e);
             }
             unsafe {
                 libc::_exit(0);
@@ -2145,7 +2271,7 @@ impl App {
                 self.tabs[tab_idx] = tab;
                 self.active_tab = orig_active;
                 self.relayout();
-                eprintln!("wisp: fork failed for pane detach");
+                eprintln!("vesper: fork failed for pane detach");
             }
         }
     }
@@ -2181,7 +2307,7 @@ impl App {
                 }
                 self.active_tab = idx.min(self.tabs.len().saturating_sub(1));
                 self.relayout();
-                eprintln!("wisp: fork failed for tab detach");
+                eprintln!("vesper: fork failed for tab detach");
             }
         }
     }
@@ -2576,6 +2702,7 @@ impl App {
         if new != cur {
             p.scroll_offset = new as usize;
             self.needs_render = true;
+            self.refresh_url_mode();
         }
     }
 
@@ -2614,18 +2741,26 @@ impl App {
         let frac = ((py - top as f64 - thumb_h as f64 / 2.0) / max_top).clamp(0.0, 1.0);
         let view_start = (frac * sb as f64).round() as usize;
         let off = sb.saturating_sub(view_start).min(sb);
-        if let Some(p) = self.panes.get_mut(&id) {
+        let changed = if let Some(p) = self.panes.get_mut(&id) {
             if p.scroll_offset != off {
                 p.scroll_offset = off;
                 self.needs_render = true;
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if changed {
+            self.refresh_url_mode();
         }
     }
 
     fn tab_title(&self, idx: usize) -> String {
         let Some(tab) = self.tabs.get(idx) else { return String::new() };
         let id = tab.focus;
-        let Some(p) = self.panes.get(&id) else { return "wisp".into() };
+        let Some(p) = self.panes.get(&id) else { return "vesper".into() };
         let base = if !p.title.is_empty() {
             p.title.clone()
         } else if let Some(cwd) = &p.cwd {
@@ -2635,7 +2770,7 @@ impl App {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| cwd.clone())
         } else {
-            "wisp".into()
+            "vesper".into()
         };
         if p.urgency {
             format!("• {}", base)
@@ -2720,7 +2855,7 @@ impl App {
             render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(x, y, w, h), bg);
             render::draw_border(pixels, bw, bh, full, Rect::new(x, y, w, h), border, self.px(1).max(1));
             let base0 = y + pad + baseline_off;
-            let line = format!("> {} = {}_", edit.id.name(), edit.buffer);
+            let line = format!("> {} = {}", edit.id.name(), text_with_cursor(&edit.buffer, edit.cursor));
             self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base0, &line, 0, fg);
             if let Some(e) = err {
                 let maxc = ((w - 2 * pad_x).max(1) / cw) as usize;
@@ -2738,11 +2873,12 @@ impl App {
         render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(x, y, w, h), bg);
         render::draw_border(pixels, bw, bh, full, Rect::new(x, y, w, h), border, self.px(1).max(1));
         let base0 = y + pad + baseline_off;
+        let shown_query = text_with_cursor(&state.query, state.cursor);
         let query = match state.mode {
-            PaletteMode::Commands => format!("> {}", state.query),
-            PaletteMode::Fonts => format!("> font: {}", state.query),
-            PaletteMode::Presets(id) => format!("> {}: {}", id.name(), state.query),
-            PaletteMode::MoveToTab => format!("> move pane to tab: {}", state.query),
+            PaletteMode::Commands => format!("> {}", shown_query),
+            PaletteMode::Fonts => format!("> font: {}", shown_query),
+            PaletteMode::Presets(id) => format!("> {}: {}", id.name(), shown_query),
+            PaletteMode::MoveToTab => format!("> move pane to tab: {}", shown_query),
         };
         self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base0, &query, 0, fg);
         let scroll = if state.selected >= max_rows { state.selected + 1 - max_rows } else { 0 };
@@ -2762,6 +2898,42 @@ impl App {
             let short = fit_text(&text, maxc);
             self.renderer.draw_ui_text(pixels, bw, bh, r, r.x, base, &short, 0, fg);
         }
+    }
+
+    fn draw_copy_editor(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
+        let Some(e) = self.copy_edit.as_ref() else { return };
+        let cw = self.renderer.cell_w().max(1) as i32;
+        let ch = self.renderer.cell_h().max(1) as i32;
+        let pad = self.px(8);
+        let pad_x = self.px(8);
+        let w = self.px(560).min(bw as i32 - self.px(20)).max(self.px(220));
+        let h = pad * 2 + ch * 2 + self.px(4);
+        let full = Rect::new(0, 0, bw as i32, bh as i32);
+        let bg = self.renderer.theme.ui_active_bg;
+        let fg = self.renderer.theme.ui_active_fg;
+        let border = self.renderer.theme.border;
+        let sh = self.px(2).max(1);
+        let x = ((bw as i32 - w) / 2).max(0);
+        let y = (self.px(28)).max(self.tab_bar_h / 2).min((bh as i32 - h).max(0));
+        render::blend_rect(pixels, bw, bh, full, Rect::new(x + sh, y + sh, w, h), 0x000000, 120);
+        render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(x, y, w, h), bg);
+        render::draw_border(pixels, bw, bh, full, Rect::new(x, y, w, h), border, self.px(1).max(1));
+        let base0 = y + pad + self.renderer.fonts.baseline;
+        let maxc = ((w - 2 * pad_x).max(1) / cw) as usize;
+        let title = fit_text("Edit copy (Enter copy, Esc cancel, Alt+Enter newline)", maxc);
+        self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base0, &title, 0, border);
+        let shown: String = e
+            .buffer
+            .chars()
+            .map(|c| match c {
+                '\n' => '␊',
+                '\t' => '→',
+                _ => c,
+            })
+            .collect();
+        let line = fit_text(&text_with_cursor(&shown, e.cursor), maxc);
+        let base1 = base0 + ch + self.px(4);
+        self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base1, &line, 0, fg);
     }
 
     fn binding_text(&self, cmd: Cmd) -> String {
@@ -2861,7 +3033,7 @@ impl App {
                 match self.make_buffer(bw, bh, id) {
                     Ok(b) => b,
                     Err(e) => {
-                        eprintln!("wisp: shm buffer: {}", e);
+                        eprintln!("vesper: shm buffer: {}", e);
                         return;
                     }
                 }
@@ -2884,13 +3056,8 @@ impl App {
         let (qfg, qbg) = (self.renderer.theme.fg, self.renderer.theme.bg);
         for p in self.panes.values_mut() {
             // Applications that set their own OSC 10/11 colors keep them; others
-            // follow the configured theme.
-            if !p.term.fg_explicit {
-                p.term.query_fg = qfg;
-            }
-            if !p.term.bg_explicit {
-                p.term.query_bg = qbg;
-            }
+            // follow the configured theme, including after OSC 110/111 resets.
+            p.term.set_theme_colors(qfg, qbg);
         }
         let theme_alpha = self.renderer.theme.alpha;
         let theme_bg = self.renderer.theme.bg;
@@ -3015,7 +3182,6 @@ impl App {
                 };
                 let inner = self.inner_rect(*rect);
                 self.renderer.render_pane(pixels, bw, bh, inner, &p.term, &view);
-                let sb = p.term.scrollback.len();
                 if let Some((sx, x1, top, track_h, thumb_h, metric_sb, rows)) = self.scrollbar_metrics(*id) {
                     let total = (metric_sb + rows) as i64;
                     let max_top = (track_h - thumb_h).max(0);
@@ -3027,20 +3193,6 @@ impl App {
                     let thumb = self.renderer.theme.cursor;
                     render::blend_rect(pixels, bw, bh, full, Rect::new(sx, top, sw, track_h), track, 150);
                     render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(sx, ty, sw, thumb_h), thumb);
-                }
-                let chh = self.renderer.cell_h() as i32;
-                let rows = p.term.rows();
-                if rows > 0 && !p.term.prompt_marks.is_empty() {
-                    let view_top = sb.saturating_sub(p.scroll_offset.min(sb));
-                    for mark in &p.term.prompt_marks {
-                        if let Some(code) = mark.exit {
-                            if mark.line >= view_top && mark.line < view_top + rows {
-                                let y = inner.y + (mark.line - view_top) as i32 * chh;
-                                let col = if code != 0 { 0xe06c75 } else { self.renderer.theme.split };
-                                render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(inner.x, y, self.px(2).max(2), chh), col);
-                            }
-                        }
-                    }
                 }
             }
             // Inline IME preedit at the focused cursor cell.
@@ -3095,29 +3247,14 @@ impl App {
                     }
                 }
             }
-            if let Some(d) = &self.pane_drag {
-                if let Some(drop) = d.target {
-                    if let Some(rect) = self.pane_rects.get(&drop.target).copied() {
-                        let accent = self.renderer.theme.border;
-                        if drop.zone != DropZone::Swap {
-                            let half = match drop.zone {
-                                DropZone::Left => Rect::new(rect.x, rect.y, rect.w / 2, rect.h),
-                                DropZone::Right => Rect::new(rect.x + (rect.w + 1) / 2, rect.y, rect.w / 2, rect.h),
-                                DropZone::Top => Rect::new(rect.x, rect.y, rect.w, rect.h / 2),
-                                DropZone::Bottom => Rect::new(rect.x, rect.y + (rect.h + 1) / 2, rect.w, rect.h / 2),
-                                DropZone::Swap => rect,
-                            };
-                            render::blend_rect(pixels, bw, bh, full, half, accent, 90);
-                        }
-                        render::draw_border(pixels, bw, bh, full, rect, accent, self.px(2).max(2));
-                    }
-                }
-            }
             if self.status_bar_text().is_some() {
                 self.draw_status_bar(pixels, bw, bh);
             }
             if self.palette.is_some() {
                 self.draw_palette(pixels, bw, bh);
+            }
+            if self.copy_edit.is_some() {
+                self.draw_copy_editor(pixels, bw, bh);
             }
         }
         // Damage only rows that changed since the previous committed frame. We keep
@@ -3189,7 +3326,7 @@ impl App {
         } else if self.activation_token.is_none() {
             let tok = act.get_activation_token(&self.qh, ());
             tok.set_surface(&self.surface);
-            tok.set_app_id("wisp".into());
+            tok.set_app_id("vesper".into());
             tok.commit();
             self.activation_token = Some(tok);
         }
@@ -3215,9 +3352,9 @@ impl App {
             if !clean.is_empty() {
                 if let Some(st) = self.palette.as_mut() {
                     if let Some(e) = st.edit.as_mut() {
-                        e.buffer.push_str(&clean);
+                        insert_text_at(&mut e.buffer, &mut e.cursor, &clean);
                     } else {
-                        st.query.push_str(&clean);
+                        insert_text_at(&mut st.query, &mut st.cursor, &clean);
                         st.selected = 0;
                     }
                     st.edit_error = None;
@@ -3229,8 +3366,21 @@ impl App {
         if self.search_mode {
             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
             if !clean.is_empty() {
-                self.search_query.push_str(&clean);
+                insert_text_at(&mut self.search_query, &mut self.search_cursor, &clean);
                 self.search_query_changed();
+            }
+            return;
+        }
+        if self.copy_edit.is_some() {
+            let clean: String = text
+                .chars()
+                .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+                .collect();
+            if !clean.is_empty() {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    insert_text_at(&mut e.buffer, &mut e.cursor, &clean);
+                }
+                self.needs_render = true;
             }
             return;
         }
@@ -3250,23 +3400,30 @@ impl App {
     /// Handle IME DeleteSurroundingText inside modal inputs; returns true when
     /// consumed by a modal (so the PTY must not receive backspaces).
     fn delete_ime_surrounding(&mut self, before: u32, after: u32) -> bool {
+        let before = before.min(4096) as usize;
+        let after = after.min(4096) as usize;
         if let Some(st) = self.palette.as_mut() {
-            for _ in 0..before.saturating_add(after).min(4096) {
-                if let Some(e) = st.edit.as_mut() {
-                    e.buffer.pop();
-                } else {
-                    st.query.pop();
-                }
+            if let Some(e) = st.edit.as_mut() {
+                delete_chars_before(&mut e.buffer, &mut e.cursor, before);
+                delete_chars_after(&mut e.buffer, &mut e.cursor, after);
+            } else {
+                delete_chars_before(&mut st.query, &mut st.cursor, before);
+                delete_chars_after(&mut st.query, &mut st.cursor, after);
             }
             st.selected = 0;
             self.needs_render = true;
             return true;
         }
         if self.search_mode {
-            for _ in 0..before.saturating_add(after).min(4096) {
-                self.search_query.pop();
-            }
+            delete_chars_before(&mut self.search_query, &mut self.search_cursor, before);
+            delete_chars_after(&mut self.search_query, &mut self.search_cursor, after);
             self.search_query_changed();
+            return true;
+        }
+        if let Some(e) = self.copy_edit.as_mut() {
+            delete_chars_before(&mut e.buffer, &mut e.cursor, before);
+            delete_chars_after(&mut e.buffer, &mut e.cursor, after);
+            self.needs_render = true;
             return true;
         }
         if self.copy_mode || self.pending_confirm.is_some() || self.url_mode {
@@ -3298,6 +3455,7 @@ impl App {
     fn enter_search(&mut self) {
         self.search_mode = true;
         self.search_query.clear();
+        self.search_cursor = 0;
         self.search_pos = None;
         self.search_matches = 0;
         self.search_index = 0;
@@ -3308,6 +3466,7 @@ impl App {
     fn exit_search(&mut self) {
         self.search_mode = false;
         self.search_query.clear();
+        self.search_cursor = 0;
         self.search_pos = None;
         self.search_matches = 0;
         self.search_index = 0;
@@ -3336,8 +3495,28 @@ impl App {
             KEY_Return | KEY_KP_Enter => self.search_step(true),
             KEY_Down => self.search_step(true),
             KEY_Up => self.search_step(false),
+            KEY_Left => {
+                self.search_cursor = self.search_cursor.saturating_sub(1);
+                self.needs_render = true;
+            }
+            KEY_Right => {
+                self.search_cursor = clamp_cursor(&self.search_query, self.search_cursor + 1);
+                self.needs_render = true;
+            }
+            KEY_Home => {
+                self.search_cursor = 0;
+                self.needs_render = true;
+            }
+            KEY_End => {
+                self.search_cursor = self.search_query.chars().count();
+                self.needs_render = true;
+            }
             KEY_BackSpace => {
-                self.search_query.pop();
+                delete_chars_before(&mut self.search_query, &mut self.search_cursor, 1);
+                self.search_query_changed();
+            }
+            KEY_Delete => {
+                delete_chars_after(&mut self.search_query, &mut self.search_cursor, 1);
                 self.search_query_changed();
             }
             _ => {
@@ -3345,7 +3524,7 @@ impl App {
                     let text = String::from_utf8_lossy(&self.clipboard_data).into_owned();
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
-                        self.search_query.push_str(&clean);
+                        insert_text_at(&mut self.search_query, &mut self.search_cursor, &clean);
                         self.search_query_changed();
                     }
                     return;
@@ -3353,7 +3532,7 @@ impl App {
                 if !ev.ctrl && !ev.alt {
                     let clean: String = ev.utf8.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
-                        self.search_query.push_str(&clean);
+                        insert_text_at(&mut self.search_query, &mut self.search_cursor, &clean);
                         self.search_query_changed();
                     }
                 }
@@ -3368,6 +3547,7 @@ impl App {
         if !self.search_mode {
             self.search_mode = true;
             self.search_query = self.search_last.clone();
+            self.search_cursor = self.search_query.chars().count();
             self.search_pos = None;
             self.search_matches = 0;
             self.search_index = 0;
@@ -3464,6 +3644,24 @@ impl App {
         }
     }
 
+    fn copy_mode_refresh_selection(&mut self) {
+        let id = self.focus_id();
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let sel = if self.copy_block {
+            Selection::block(self.copy_anchor, self.copy_pos)
+        } else if self.copy_linewise {
+            let l0 = self.copy_anchor.0.min(self.copy_pos.0);
+            let l1 = self.copy_anchor.0.max(self.copy_pos.0);
+            let end_col = p.term.line_cells(l1).map(|c| c.len().saturating_sub(1)).unwrap_or(0);
+            Selection::ordered((l0, 0), (l1, end_col))
+        } else {
+            Selection::ordered(self.copy_anchor, self.copy_pos)
+        };
+        p.selection = Some(sel);
+        p.select_block = self.copy_block;
+        p.selecting = false;
+    }
+
     fn enter_copy_mode(&mut self) {
         let id = self.focus_id();
         let Some(p) = self.panes.get_mut(&id) else { return };
@@ -3473,6 +3671,9 @@ impl App {
         self.copy_mode = true;
         self.copy_pos = pos;
         self.copy_anchor = pos;
+        self.copy_block = false;
+        self.copy_linewise = false;
+        self.copy_edit = None;
         p.selection = Some(Selection::ordered(pos, pos));
         p.select_block = false;
         p.selecting = false;
@@ -3481,8 +3682,11 @@ impl App {
     }
 
     fn exit_copy_mode(&mut self) {
-        if self.copy_mode {
+        if self.copy_mode || self.copy_edit.is_some() {
             self.copy_mode = false;
+            self.copy_block = false;
+            self.copy_linewise = false;
+            self.copy_edit = None;
             self.relayout();
             self.needs_render = true;
         }
@@ -3490,7 +3694,7 @@ impl App {
 
     fn copy_mode_to(&mut self, line: usize, col: usize) {
         let id = self.focus_id();
-        let Some(p) = self.panes.get_mut(&id) else { return };
+        let Some(p) = self.panes.get(&id) else { return };
         let sb = p.term.scrollback.len();
         let total = sb + p.term.rows();
         if total == 0 { return; }
@@ -3500,10 +3704,147 @@ impl App {
             None => return,
         };
         self.copy_pos = (line, col);
-        p.selection = Some(Selection::ordered(self.copy_anchor, (line, col)));
-        p.select_block = false;
-        p.selecting = false;
+        self.copy_mode_refresh_selection();
         self.scroll_line_into_view(line);
+        self.needs_render = true;
+    }
+
+    fn copy_mode_move_word(&mut self, kind: i32) {
+        let id = self.focus_id();
+        let (line, col) = self.copy_pos;
+        let Some(p) = self.panes.get(&id) else { return };
+        let next = match kind {
+            1 => smart::word_next(&p.term, line, col),
+            -1 => smart::word_prev(&p.term, line, col),
+            _ => smart::word_end(&p.term, line, col),
+        };
+        self.copy_mode_to(next.0, next.1);
+    }
+
+    fn copy_mode_paragraph(&mut self, forward: bool) {
+        let id = self.focus_id();
+        let line = self.copy_pos.0;
+        let Some(p) = self.panes.get(&id) else { return };
+        let total = p.term.scrollback.len() + p.term.rows();
+        let target = if let Some(((sl, _), (el, last))) = smart::paragraph_bounds(&p.term, line) {
+            if forward {
+                if line < el {
+                    (el, last)
+                } else if el + 1 < total {
+                    smart::paragraph_bounds(&p.term, el + 1)
+                        .map(|(_, e)| e)
+                        .unwrap_or((el, last))
+                } else {
+                    (total.saturating_sub(1), p.term.cols().saturating_sub(1))
+                }
+            } else if line > sl {
+                (sl, 0)
+            } else if sl > 0 {
+                smart::paragraph_bounds(&p.term, sl - 1)
+                    .map(|(s, _)| s)
+                    .unwrap_or((sl - 1, 0))
+            } else {
+                (0, 0)
+            }
+        } else {
+            (line, 0)
+        };
+        self.copy_mode_to(target.0, target.1);
+    }
+
+    fn open_copy_editor(&mut self) {
+        let id = self.focus_id();
+        let Some(p) = self.panes.get(&id) else { return };
+        let text = p.selection.map(|sel| p.selected_text(sel)).unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let cursor = text.chars().count();
+        self.copy_edit = Some(CopyEditState { buffer: text, cursor });
+        self.needs_render = true;
+    }
+
+    fn handle_copy_edit_key(&mut self, ev: &KeyEvent) {
+        if self.copy_edit.is_none() { return; }
+        match ev.keysym {
+            KEY_Escape => {
+                self.copy_edit = None;
+            }
+            KEY_Return | KEY_KP_Enter if ev.alt => {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    insert_text_at(&mut e.buffer, &mut e.cursor, "\n");
+                }
+            }
+            KEY_Return | KEY_KP_Enter => {
+                let text = self.copy_edit.take().map(|e| e.buffer).unwrap_or_default();
+                if !text.is_empty() {
+                    let bytes = text.into_bytes();
+                    self.set_clipboard(bytes.clone());
+                    self.set_primary(bytes);
+                }
+                self.exit_copy_mode();
+                return;
+            }
+            KEY_Left => {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    e.cursor = e.cursor.saturating_sub(1);
+                }
+            }
+            KEY_Right => {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    e.cursor = clamp_cursor(&e.buffer, e.cursor + 1);
+                }
+            }
+            KEY_Home => {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    e.cursor = 0;
+                }
+            }
+            KEY_End => {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    e.cursor = e.buffer.chars().count();
+                }
+            }
+            KEY_BackSpace => {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    delete_chars_before(&mut e.buffer, &mut e.cursor, 1);
+                }
+            }
+            KEY_Delete => {
+                if let Some(e) = self.copy_edit.as_mut() {
+                    delete_chars_after(&mut e.buffer, &mut e.cursor, 1);
+                }
+            }
+            _ => {
+                if ev.ctrl && key_is_letter(ev, 'u') {
+                    if let Some(e) = self.copy_edit.as_mut() {
+                        delete_chars_before(&mut e.buffer, &mut e.cursor, usize::MAX);
+                    }
+                } else if ev.ctrl && key_is_letter(ev, 'v') {
+                    let text = String::from_utf8_lossy(&self.clipboard_data).into_owned();
+                    let clean: String = text
+                        .chars()
+                        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+                        .collect();
+                    if !clean.is_empty() {
+                        if let Some(e) = self.copy_edit.as_mut() {
+                            insert_text_at(&mut e.buffer, &mut e.cursor, &clean);
+                        }
+                    }
+                } else if !ev.ctrl && !ev.alt {
+                    let clean: String = ev
+                        .utf8
+                        .chars()
+                        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+                        .collect();
+                    if !clean.is_empty() {
+                        if let Some(e) = self.copy_edit.as_mut() {
+                            insert_text_at(&mut e.buffer, &mut e.cursor, &clean);
+                        }
+                    }
+                }
+            }
+        }
         self.needs_render = true;
     }
 
@@ -3532,7 +3873,11 @@ impl App {
 
     fn copy_mode_yank(&mut self) {
         let id = self.focus_id();
-        let sel = Selection::ordered(self.copy_anchor, self.copy_pos);
+        let sel = self
+            .panes
+            .get(&id)
+            .and_then(|p| p.selection)
+            .unwrap_or_else(|| Selection::ordered(self.copy_anchor, self.copy_pos));
         let text = self.panes.get(&id).map(|p| p.selected_text(sel)).unwrap_or_default();
         if !text.is_empty() {
             let bytes = text.into_bytes();
@@ -3546,6 +3891,19 @@ impl App {
     }
 
     fn handle_copy_key(&mut self, ev: &KeyEvent) {
+        if self.copy_edit.is_some() {
+            self.handle_copy_edit_key(ev);
+            return;
+        }
+        if ev.ctrl && key_is_letter(ev, 'v') {
+            self.copy_block = !self.copy_block;
+            if self.copy_block {
+                self.copy_linewise = false;
+            }
+            self.copy_mode_refresh_selection();
+            self.needs_render = true;
+            return;
+        }
         match ev.keysym {
             KEY_Escape => self.exit_copy_mode(),
             KEY_Left => self.copy_mode_move(0, -1),
@@ -3574,7 +3932,21 @@ impl App {
                     'l' => self.copy_mode_move(0, 1),
                     'k' => self.copy_mode_move(-1, 0),
                     'j' => self.copy_mode_move(1, 0),
+                    'w' => self.copy_mode_move_word(1),
+                    'b' => self.copy_mode_move_word(-1),
+                    'e' => self.copy_mode_move_word(2),
+                    '{' => self.copy_mode_paragraph(false),
+                    '}' => self.copy_mode_paragraph(true),
                     '0' => self.copy_mode_to(line, 0),
+                    '^' => {
+                        let id = self.focus_id();
+                        let first = self
+                            .panes
+                            .get(&id)
+                            .map(|p| smart::line_first_nonblank(&p.term, line))
+                            .unwrap_or(0);
+                        self.copy_mode_to(line, first);
+                    }
                     '$' => {
                         let (el, ec) = self.copy_logical_end_pos(line);
                         self.copy_mode_to(el, ec);
@@ -3588,6 +3960,15 @@ impl App {
                         self.copy_anchor = self.copy_pos;
                         self.copy_mode_to(line, col);
                     }
+                    'V' => {
+                        self.copy_linewise = !self.copy_linewise;
+                        if self.copy_linewise {
+                            self.copy_block = false;
+                        }
+                        self.copy_mode_refresh_selection();
+                        self.needs_render = true;
+                    }
+                    'i' => self.open_copy_editor(),
                     'y' => self.copy_mode_yank(),
                     'q' | 'Q' => self.exit_copy_mode(),
                     _ => {}
@@ -3599,6 +3980,7 @@ impl App {
     fn open_palette(&mut self) {
         self.palette = Some(PaletteState {
             query: String::new(),
+            cursor: 0,
             selected: 0,
             edit: None,
             edit_error: None,
@@ -3673,7 +4055,7 @@ impl App {
         for id in setting_list() {
             let meta = id.meta();
             let name = meta.name;
-            let env_key = format!("WISP_{}", name.to_uppercase());
+            let env_key = format!("VESPER_{}", name.to_uppercase());
             let env_override = self.cfg.env_overrides.iter().any(|k| k.eq_ignore_ascii_case(&env_key));
             let env_tail = if env_override { " [env]" } else { "" };
             let label = format!("{}: {} = {}{}", meta.prefix, name, self.setting_value(id), env_tail);
@@ -4003,7 +4385,7 @@ impl App {
             }
             Err(e) => {
                 let msg = format!("config save: {}: {}", path.display(), e);
-                eprintln!("wisp: {}", msg);
+                eprintln!("vesper: {}", msg);
                 self.set_status(msg, 3500);
             }
         }
@@ -4013,7 +4395,7 @@ impl App {
         let Some(path) = self.cfg.config_file.clone() else { return };
         if let Err(e) = crate::config::remove_setting(&path, key) {
             let msg = format!("config save: {}: {}", path.display(), e);
-            eprintln!("wisp: {}", msg);
+            eprintln!("vesper: {}", msg);
             self.set_status(msg, 3500);
         }
     }
@@ -4031,7 +4413,7 @@ impl App {
         for key in keys {
             if let Err(e) = crate::config::remove_setting(&path, &key) {
                 let msg = format!("config reset: {}: {}", path.display(), e);
-                eprintln!("wisp: {}", msg);
+                eprintln!("vesper: {}", msg);
                 self.set_status(msg, 3500);
                 return;
             }
@@ -4074,10 +4456,38 @@ impl App {
                         }
                     }
                 }
+                KEY_Left => {
+                    if let Some(e) = self.palette.as_mut().and_then(|st| st.edit.as_mut()) {
+                        e.cursor = e.cursor.saturating_sub(1);
+                    }
+                }
+                KEY_Right => {
+                    if let Some(e) = self.palette.as_mut().and_then(|st| st.edit.as_mut()) {
+                        e.cursor = clamp_cursor(&e.buffer, e.cursor + 1);
+                    }
+                }
+                KEY_Home => {
+                    if let Some(e) = self.palette.as_mut().and_then(|st| st.edit.as_mut()) {
+                        e.cursor = 0;
+                    }
+                }
+                KEY_End => {
+                    if let Some(e) = self.palette.as_mut().and_then(|st| st.edit.as_mut()) {
+                        e.cursor = e.buffer.chars().count();
+                    }
+                }
                 KEY_BackSpace => {
                     if let Some(st) = self.palette.as_mut() {
                         if let Some(e) = st.edit.as_mut() {
-                            e.buffer.pop();
+                            delete_chars_before(&mut e.buffer, &mut e.cursor, 1);
+                        }
+                        st.edit_error = None;
+                    }
+                }
+                KEY_Delete => {
+                    if let Some(st) = self.palette.as_mut() {
+                        if let Some(e) = st.edit.as_mut() {
+                            delete_chars_after(&mut e.buffer, &mut e.cursor, 1);
                         }
                         st.edit_error = None;
                     }
@@ -4086,7 +4496,7 @@ impl App {
                     if ev.ctrl && key_is_letter(ev, 'u') {
                         if let Some(st) = self.palette.as_mut() {
                             if let Some(e) = st.edit.as_mut() {
-                                e.buffer.clear();
+                                delete_chars_before(&mut e.buffer, &mut e.cursor, usize::MAX);
                             }
                             st.edit_error = None;
                         }
@@ -4096,7 +4506,7 @@ impl App {
                         if !clean.is_empty() {
                             if let Some(st) = self.palette.as_mut() {
                                 if let Some(e) = st.edit.as_mut() {
-                                    e.buffer.push_str(&clean);
+                                    insert_text_at(&mut e.buffer, &mut e.cursor, &clean);
                                 }
                                 st.edit_error = None;
                             }
@@ -4106,7 +4516,7 @@ impl App {
                         if !clean.is_empty() {
                             if let Some(st) = self.palette.as_mut() {
                                 if let Some(e) = st.edit.as_mut() {
-                                    e.buffer.push_str(&clean);
+                                    insert_text_at(&mut e.buffer, &mut e.cursor, &clean);
                                 }
                                 st.edit_error = None;
                             }
@@ -4124,6 +4534,7 @@ impl App {
                     if let Some(st) = self.palette.as_mut() {
                         st.mode = PaletteMode::Commands;
                         st.query.clear();
+                        st.cursor = 0;
                         st.selected = 0;
                         st.edit_error = None;
                     }
@@ -4132,9 +4543,40 @@ impl App {
                 }
                 self.needs_render = true;
             }
+            KEY_Left => {
+                if let Some(st) = self.palette.as_mut() {
+                    st.cursor = st.cursor.saturating_sub(1);
+                }
+                self.needs_render = true;
+            }
+            KEY_Right => {
+                if let Some(st) = self.palette.as_mut() {
+                    st.cursor = clamp_cursor(&st.query, st.cursor + 1);
+                }
+                self.needs_render = true;
+            }
+            KEY_Home => {
+                if let Some(st) = self.palette.as_mut() {
+                    st.cursor = 0;
+                }
+                self.needs_render = true;
+            }
+            KEY_End => {
+                if let Some(st) = self.palette.as_mut() {
+                    st.cursor = st.query.chars().count();
+                }
+                self.needs_render = true;
+            }
             KEY_BackSpace => {
                 if let Some(st) = self.palette.as_mut() {
-                    st.query.pop();
+                    delete_chars_before(&mut st.query, &mut st.cursor, 1);
+                    st.selected = 0;
+                }
+                self.needs_render = true;
+            }
+            KEY_Delete => {
+                if let Some(st) = self.palette.as_mut() {
+                    delete_chars_after(&mut st.query, &mut st.cursor, 1);
                     st.selected = 0;
                 }
                 self.needs_render = true;
@@ -4159,6 +4601,7 @@ impl App {
                             if let Some(st) = self.palette.as_mut() {
                                 st.mode = PaletteMode::Fonts;
                                 st.query.clear();
+                                st.cursor = 0;
                                 st.selected = sel;
                                 st.edit_error = None;
                             }
@@ -4170,6 +4613,7 @@ impl App {
                             if let Some(st) = self.palette.as_mut() {
                                 st.mode = PaletteMode::Presets(id);
                                 st.query.clear();
+                                st.cursor = 0;
                                 st.selected = sel;
                                 st.edit_error = None;
                             }
@@ -4181,7 +4625,14 @@ impl App {
                         } else {
                             let initial = self.setting_edit_value(id);
                             if let Some(st) = self.palette.as_mut() {
-                                st.edit = Some(SettingEdit { id, buffer: initial });
+                                st.edit = Some(SettingEdit {
+                                    id,
+                                    buffer: initial,
+                                    cursor: 0,
+                                });
+                                if let Some(e) = st.edit.as_mut() {
+                                    e.cursor = e.buffer.chars().count();
+                                }
                                 st.edit_error = None;
                             }
                         }
@@ -4239,7 +4690,7 @@ impl App {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         if let Some(st) = self.palette.as_mut() {
-                            st.query.push_str(&clean);
+                            insert_text_at(&mut st.query, &mut st.cursor, &clean);
                             st.selected = 0;
                         }
                         self.needs_render = true;
@@ -4250,7 +4701,7 @@ impl App {
                     let clean: String = ev.utf8.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         if let Some(st) = self.palette.as_mut() {
-                            st.query.push_str(&clean);
+                            insert_text_at(&mut st.query, &mut st.cursor, &clean);
                             st.selected = 0;
                         }
                         self.needs_render = true;
@@ -4261,6 +4712,7 @@ impl App {
     }
 
     fn handle_key_pressed(&mut self, evdev: u32) {
+        self.had_user_input = true;
         // Any new key press stops key-repeat from a previously held key so a
         // modifier press can't leave the old key repeating with stale mods.
         self.held = None;
@@ -4516,7 +4968,7 @@ impl App {
                     self.set_status("config: no diagnostics".into(), 2500);
                 } else {
                     for d in &diags {
-                        eprintln!("wisp: config: {}", d);
+                        eprintln!("vesper: config: {}", d);
                     }
                     let msg = if diags.len() == 1 {
                         format!("config: {}", diags[0])
@@ -4579,6 +5031,13 @@ impl App {
 
     fn reload_config(&mut self) {
         let mut newcfg = Config::load_with(self.cfg.config_override.as_deref(), self.cfg.cwd.as_deref(), self.cfg.command.as_deref());
+        let errors = newcfg.blocking_errors();
+        if !errors.is_empty() {
+            let preview = errors.join("; ");
+            eprintln!("vesper: config reload rejected: {}", errors.join("\n  "));
+            self.set_status(format!("config error: keeping previous config ({})", preview), 5000);
+            return;
+        }
         newcfg.config_override = self.cfg.config_override.clone();
         let diags = newcfg.diagnostics.clone();
         let dark = self.renderer.theme.dark;
@@ -4592,7 +5051,7 @@ impl App {
                 self.renderer = r;
             }
             None => {
-                eprintln!("wisp: reload-config: no usable font found; keeping current renderer");
+                eprintln!("vesper: reload-config: no usable font found; keeping current renderer");
             }
         }
         self.bindings = build_bindings(&newcfg.key_bindings);
@@ -4757,6 +5216,8 @@ impl App {
                     items.push(MenuAction::Paste);
                     items.push(MenuAction::SelectAll);
                     self.action_menu = Some(ActionMenu { pane: id, x: px, y: py, token, kind, items });
+                    let shown: String = uri.chars().take(80).collect();
+                    self.set_status(format!("link target: {}", shown), 5000);
                     self.needs_render = true;
                     return;
                 }
@@ -4821,7 +5282,22 @@ impl App {
 
     fn menu_layout(&self, bw: i32, bh: i32) -> Option<(Rect, Vec<(Rect, MenuAction, String)>)> {
         let m = self.action_menu.as_ref()?;
-        let labels: Vec<String> = m.items.iter().enumerate().map(|(i, a)| format!("{}. {}", i + 1, m.label(*a))).collect();
+        let labels: Vec<String> = m
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let mut text = format!("{}. {}", i + 1, m.label(*a));
+                if matches!(a, MenuAction::Open) && !m.token.trim().is_empty() {
+                    let shown: String = m.token.chars().take(48).collect();
+                    text.push_str(&format!("  {}", shown));
+                    if m.token.chars().count() > 48 {
+                        text.push('…');
+                    }
+                }
+                text
+            })
+            .collect();
         let (menu, rects) = self.layout_popup(bw, bh, m.x as f32, m.y as f32, &labels, self.px(90));
         let rows = rects.into_iter().zip(m.items.iter().copied().zip(labels)).map(|(r, (a, label))| (r, a, label)).collect();
         Some((menu, rows))
@@ -4975,8 +5451,8 @@ impl App {
                 }
             };
             let abs_s = abs.to_string_lossy().into_owned();
-            let ln = base == "emacs" || base == "gedit" || base == "kate" || base == "gnome-text-editor" || base == "xed";
-            if matches!(base.as_str(), "code" | "codium" | "cursor" | "subl" | "zed") {
+            let ln = base == "emacs" || base == "emacsclient" || base == "gedit" || base == "kate" || base == "gnome-text-editor" || base == "xed";
+            if matches!(base.as_str(), "code" | "code-insiders" | "vscodium" | "codium" | "cursor" | "subl" | "zed" | "zeditor") {
                 cmd.arg("--goto");
                 match col.filter(|c| *c > 0) {
                     Some(c) => cmd.arg(format!("{}:{}:{}", abs_s, l, c)),
@@ -4986,6 +5462,9 @@ impl App {
                 cmd.arg(format!("+{}", l));
                 cmd.arg(&abs_s);
             } else {
+                // Unknown GUI editor: use the widely supported +line form without
+                // assuming a +line:col syntax that most editors reject.
+                cmd.arg(format!("+{}", l));
                 cmd.arg(&abs_s);
             }
         } else {
@@ -5079,6 +5558,7 @@ impl App {
             }
             if let Some(c) = p.term.cwd.take() {
                 p.cwd = Some(c.clone());
+                p.osc_cwd = Some(c.clone());
                 cwd_change = Some(c);
             }
             if p.term.bell {
@@ -5124,7 +5604,7 @@ impl App {
         }
         for (title, body) in notifs {
             let _ = Command::new("notify-send")
-                .arg("-a").arg("wisp").arg("--").arg(&title).arg(&body)
+                .arg("-a").arg("vesper").arg("--").arg(&title).arg(&body)
                 .stdout(Stdio::null()).stderr(Stdio::null())
                 .spawn();
         }
@@ -5175,6 +5655,23 @@ impl App {
         }
     }
 
+    fn collect_exit_statuses(&mut self) {
+        let ids: Vec<(u64, i32, bool, bool)> = self
+            .panes
+            .iter()
+            .map(|(id, p)| (*id, p.pty.pid, p.pty.dead, p.exit_status.is_none()))
+            .collect();
+        for (id, pid, dead, missing) in ids {
+            if dead && missing {
+                if let Some(code) = pty::take_exit_status(pid) {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.exit_status = Some(pty::exit_code_from_status(code));
+                    }
+                }
+            }
+        }
+    }
+
     fn read_pane(&mut self, id: u64) {
         let mut buf = [0u8; 65536];
         let mut dead = false;
@@ -5196,9 +5693,10 @@ impl App {
                     }
                     self.needs_render = true;
                 }
-                Err(_) => {
+                Err(e) => {
                     if let Some(p) = self.panes.get_mut(&id) {
                         p.pty.dead = true;
+                        p.pty_error = Some(format!("pty read: {}", e));
                     }
                     dead = true;
                     break;
@@ -5206,7 +5704,12 @@ impl App {
             }
         }
         self.after_pane_feed(id);
+        if let Some(msg) = self.panes.get_mut(&id).and_then(|p| p.pty_error.take()) {
+            self.set_status(format!("PTY error: {}", msg), 5000);
+        }
         if dead {
+            pty::reap_children();
+            self.collect_exit_statuses();
             // Defer pane removal until after the final frame is drawn/committed so
             // short-lived children (-e) don't lose their trailing output.
             if !self.pending_close.contains(&id) {
@@ -5443,6 +5946,21 @@ impl App {
         }
     }
 
+    fn release_mouse_grab(&mut self) {
+        let Some(pc) = self.mouse_pressed_code.take() else {
+            self.mouse_pressed_pane = 0;
+            return;
+        };
+        let id = if self.mouse_pressed_pane != 0 { self.mouse_pressed_pane } else { self.pointer_pane };
+        self.mouse_pressed_pane = 0;
+        if id != 0 && self.panes.contains_key(&id) {
+            let mods = self.mouse_modifiers();
+            self.mouse_report(id, pc + mods, true);
+        }
+        self.last_mouse_cell = None;
+        self.needs_render = true;
+    }
+
     fn mouse_motion_report(&mut self, px: f64, py: f64) {
         let Some(id) = self.pane_at(px, py) else {
             self.last_mouse_cell = None;
@@ -5550,6 +6068,25 @@ impl App {
             self.mouse_report(id, code, false);
         }
         self.last_mouse_cell = None;
+    }
+
+    fn apply_swipe_gesture(&mut self, dx: f64, dy: f64) {
+        let Some(action) = swipe_action(dx, dy) else { return };
+        match action {
+            SwipeAction::PrevTab => self.cycle_tab(-1),
+            SwipeAction::NextTab => self.cycle_tab(1),
+            SwipeAction::Scroll(lines) => {
+                let id = self.pane_at(self.pointer_pos.0, self.pointer_pos.1).unwrap_or_else(|| self.focus_id());
+                self.zoom_pane_scroll(id, lines);
+            }
+        }
+    }
+
+    fn apply_pinch_gesture(&mut self, scale: f64) {
+        let delta = pinch_font_delta(scale);
+        if delta != 0.0 {
+            self.zoom_font(delta, false);
+        }
     }
 
     // ---- primary selection ----
@@ -5838,14 +6375,22 @@ impl App {
                     }
                     return;
                 }
-                if let Some(id) = self.pane_at(px, py) {
-                    if (py as i32) >= self.tab_bar_h {
-                        self.open_action_menu(id, px, py);
+                let shift = self.kb.mod_active("Shift");
+                let tracking = self
+                    .pane_at(px, py)
+                    .and_then(|id| self.panes.get(&id))
+                    .map(|p| p.term.mouse_tracking())
+                    .unwrap_or(false);
+                if right_click_intercepts(tracking, shift) {
+                    if let Some(id) = self.pane_at(px, py) {
+                        if (py as i32) >= self.tab_bar_h {
+                            self.open_action_menu(id, px, py);
+                        }
+                    } else {
+                        self.close_action_menu();
                     }
-                } else {
-                    self.close_action_menu();
+                    return;
                 }
-                return;
             }
         }
         if pressed && button == 272 {
@@ -5857,7 +6402,7 @@ impl App {
                 }
                 if let Some(id) = self.pane_at(px, py) {
                     if (py as i32) >= self.tab_bar_h {
-                        self.pane_drag = Some(PaneDrag { src: id, target: None });
+                        self.pane_drag = Some(PaneDrag { src: id });
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             tab.focus = id;
                         }
@@ -6004,10 +6549,11 @@ impl App {
                     }
                 }
             }
-            if tracking && !shift && !alt {
+            if tracking && !shift {
                 if let Some(code) = Self::mouse_code_for_button(button) {
                     let mods = self.mouse_modifiers();
                     self.mouse_pressed_code = Some(code);
+                    self.mouse_pressed_pane = id;
                     self.last_mouse_cell = None;
                     self.mouse_report(id, code + mods, false);
                     self.cursor_on = true;
@@ -6099,42 +6645,20 @@ impl App {
                     self.needs_render = true;
                     return;
                 }
-                if let Some(d) = self.pane_drag.take() {
-                    if let Some(drop) = d.target {
-                        let src = d.src;
-                        let target = drop.target;
-                        if target != src && self.panes.contains_key(&target) && self.panes.contains_key(&src) {
-                            if drop.zone == DropZone::Swap {
-                                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                                    swap_leaves(&mut tab.root, src, target);
-                                    tab.focus = src;
-                                }
-                                self.relayout();
-                                self.needs_render = true;
-                            } else {
-                                self.dock_pane(src, target, drop.zone);
-                            }
-                        }
-                    } else {
-                        self.needs_render = true;
-                    }
+                if self.pane_drag.take().is_some() {
+                    self.needs_render = true;
                     return;
                 }
                 if self.split_drag.take().is_some() {
                     return;
                 }
             }
-            let shift = self.kb.mod_active("Shift");
-            if let Some(pc) = self.mouse_pressed_code.take() {
-                let id = self.pane_at(px, py).unwrap_or(self.pointer_pane);
-                let tracking = self.panes.get(&id).map(|p| p.term.mouse_tracking()).unwrap_or(false);
-                if tracking && !shift {
-                    let mods = self.mouse_modifiers();
-                    self.mouse_report(id, pc + mods, true);
-                    self.last_mouse_cell = None;
-                    self.needs_render = true;
-                    return;
-                }
+            if self.mouse_pressed_code.is_some() {
+                self.release_mouse_grab();
+                self.pointer_down = false;
+                self.sel_scroll_dir = 0;
+                self.sel_scroll_at = 0;
+                return;
             }
             if button != 272 {
                 return;
@@ -6297,6 +6821,58 @@ fn digit_tab_index(k: u32) -> Option<usize> {
     }
 }
 
+pub(crate) fn validate_keybinding_entry(id: &str, val: &str) -> Result<(), String> {
+    let norm = id.to_ascii_lowercase().replace('_', "-");
+    let Some(c) = CMD_TABLE.iter().find(|c| c.id == norm) else {
+        return Err(format!("unknown keybinding command `{}`", id));
+    };
+    if val.is_empty() || val.eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    if parse_binding(val, c.cmd).is_none() {
+        return Err(format!("invalid keybinding {} = {}", id, val));
+    }
+    Ok(())
+}
+
+pub(crate) fn keybinding_conflict_diagnostics(overrides: &[(String, String)]) -> Vec<String> {
+    let mut eff: Vec<(String, String, Binding)> = CMD_TABLE
+        .iter()
+        .filter(|c| !c.key.is_empty())
+        .filter_map(|c| parse_binding(c.key, c.cmd).map(|b| (c.id.to_string(), c.key.to_string(), b)))
+        .collect();
+    for (id, val) in overrides {
+        let norm = id.to_ascii_lowercase().replace('_', "-");
+        if let Some(c) = CMD_TABLE.iter().find(|c| c.id == norm) {
+            eff.retain(|(_, _, b)| b.cmd != c.cmd);
+            if !val.is_empty() && !val.eq_ignore_ascii_case("none") {
+                if let Some(b) = parse_binding(val, c.cmd) {
+                    eff.push((norm, val.clone(), b));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for i in 0..eff.len() {
+        for j in (i + 1)..eff.len() {
+            let (ida, speca, a) = &eff[i];
+            let (idb, specb, b) = &eff[j];
+            if a.cmd != b.cmd
+                && a.ctrl == b.ctrl
+                && a.alt == b.alt
+                && a.shift == b.shift
+                && a.key == b.key
+            {
+                out.push(format!(
+                    "config: keybinding conflict: `{}` = {} conflicts with `{}` = {}",
+                    ida, speca, idb, specb
+                ));
+            }
+        }
+    }
+    out
+}
+
 fn build_bindings(overrides: &[(String, String)]) -> Vec<Binding> {
     let mut out: Vec<Binding> = CMD_TABLE
         .iter()
@@ -6310,11 +6886,11 @@ fn build_bindings(overrides: &[(String, String)]) -> Vec<Binding> {
             if !val.is_empty() && !val.eq_ignore_ascii_case("none") {
                 match parse_binding(val, c.cmd) {
                     Some(b) => out.push(b),
-                    None => eprintln!("wisp: invalid keybinding {} = {}", id, val),
+                    None => eprintln!("vesper: invalid keybinding {} = {}", id, val),
                 }
             }
         } else {
-            eprintln!("wisp: unknown keybinding command `{}`", id);
+            eprintln!("vesper: unknown keybinding command `{}`", id);
         }
     }
     out
@@ -6410,6 +6986,13 @@ pub fn run_with(
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|s| !s.is_empty());
     std::env::remove_var("XDG_ACTIVATION_TOKEN");
     let mut cfg = Config::load_with(cli_config, cli_cwd, cli_command);
+    let errors = cfg.blocking_errors();
+    if !errors.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("configuration errors:\n  {}", errors.join("\n  ")),
+        ));
+    }
     if let Some((w, h)) = geometry {
         cfg.init_w = w.clamp(200, 16384);
         cfg.init_h = h.clamp(100, 16384);
@@ -6483,6 +7066,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
     let viewporter: Option<wp_viewporter::WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
     let frac_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let cursor_mgr: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1> = globals.bind(&qh, 1..=2, ()).ok();
+    let pointer_gestures: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1> = globals.bind(&qh, 1..=3, ()).ok();
     let ime_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3> = globals.bind(&qh, 1..=1, ()).ok();
     let text_input = match (&ime_mgr, &seat) {
         (Some(m), Some(s)) => Some(m.get_text_input(s, &qh, ())),
@@ -6503,8 +7087,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
     let surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg_surface.get_toplevel(&qh, ());
-    toplevel.set_title(cfg.title.clone().unwrap_or_else(|| "wisp".into()));
-    toplevel.set_app_id(cfg.app_id.clone().unwrap_or_else(|| "wisp".into()));
+    toplevel.set_title(cfg.title.clone().unwrap_or_else(|| "vesper".into()));
+    toplevel.set_app_id(cfg.app_id.clone().unwrap_or_else(|| "vesper".into()));
     toplevel.set_min_size(200, 100);
     if cfg.fullscreen {
         toplevel.set_fullscreen(None);
@@ -6531,7 +7115,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         let rounded = init_scale.round().clamp(1.0, 4.0);
         if (rounded - init_scale).abs() > 0.001 {
             eprintln!(
-                "wisp: scale {} requires wp_viewporter (unavailable); using integer scale {}",
+                "vesper: scale {} requires wp_viewporter (unavailable); using integer scale {}",
                 init_scale, rounded
             );
         }
@@ -6553,7 +7137,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         let cols = (((cfg.init_w as f32 * init_scale).round() as i32 - 2 * init_pad).max(1) as usize / cw.max(1)).max(1);
         let rows = ((((cfg.init_h as f32 * init_scale).round() as i32 - base_tab_h - 2 * init_pad).max(1) as usize) / ch.max(1)).max(1);
         let initial_cwd = cfg.cwd.clone().or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()));
-        let first = Pane::new(cols, rows, cw as u16, ch as u16, &cfg, initial_cwd.as_deref(), cfg.command.as_deref())?;
+        let mut first = Pane::new(cols, rows, cw as u16, ch as u16, &cfg, initial_cwd.as_deref(), cfg.command.as_deref())?;
+        first.term.set_theme_colors(renderer.theme.fg, renderer.theme.bg);
         panes = HashMap::new();
         panes.insert(1u64, first);
         tabs = vec![Tab { root: Node::Leaf(1), focus: 1, cwd: initial_cwd, zoomed: false }];
@@ -6597,6 +7182,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         pointer_pos: (0.0, 0.0),
         pointer_down: false,
         pointer_pane: 0,
+        mouse_pressed_pane: 0,
         serial: 0,
         last_click: None,
         click_count: 0,
@@ -6647,6 +7233,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         sel_scroll_at: 0,
         url_mode: false,
         url_targets: Vec::new(),
+        hover_link: None,
         action_menu: None,
         tab_menu: None,
         kbd_sel_level: 0,
@@ -6658,6 +7245,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         palette: None,
         search_mode: false,
         search_query: String::new(),
+        search_cursor: 0,
         search_pos: None,
         search_matches: 0,
         search_index: 0,
@@ -6665,10 +7253,15 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         copy_mode: false,
         copy_pos: (0, 0),
         copy_anchor: (0, 0),
+        copy_block: false,
+        copy_linewise: false,
+        copy_edit: None,
         pending_confirm: None,
         status_msg: None,
         bell_flash_at: 0,
         pending_close: Vec::new(),
+        fatal_error: None,
+        had_user_input: false,
         is_fullscreen: cfg.fullscreen,
         is_maximized: false,
         renderer,
@@ -6697,6 +7290,12 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         text_input,
         ime_preedit: String::new(),
         ime_rect: None,
+        pointer_gestures,
+        gesture_swipe: None,
+        gesture_pinch: None,
+        gesture_swipe_dx: 0.0,
+        gesture_swipe_dy: 0.0,
+        gesture_pinch_scale: 1.0,
     };
 
     loop {
@@ -6717,8 +7316,15 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         app.update_ime_cursor_rect();
         app.sync_clipboard_owner();
         app.sync_primary_owner();
+        let mut pty_errs: Vec<String> = Vec::new();
         for p in app.panes.values_mut() {
             p.flush_out();
+            if let Some(msg) = p.pty_error.take() {
+                pty_errs.push(msg);
+            }
+        }
+        if let Some(msg) = pty_errs.pop() {
+            app.set_status(format!("PTY error: {}", msg), 5000);
         }
         let dead_ids: Vec<u64> = app
             .panes
@@ -6735,6 +7341,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
                 p.dirty = false;
             }
         }
+        pty::reap_children();
+        app.collect_exit_statuses();
         // Close panes only after their final frame has been drawn and queued.
         let closing: Vec<u64> = app.pending_close.drain(..).collect();
         for id in closing {
@@ -6839,6 +7447,9 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
     disarm_timer(app.timerfd);
     unsafe {
         libc::close(app.timerfd);
+    }
+    if let Some(err) = app.fatal_error.take() {
+        return Err(io::Error::new(io::ErrorKind::Other, err));
     }
     Ok(())
 }
@@ -7018,6 +7629,51 @@ delegate_noop!(App: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(App: ignore wp_viewporter::WpViewporter);
 delegate_noop!(App: ignore wp_viewport::WpViewport);
 delegate_noop!(App: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+delegate_noop!(App: ignore zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
+
+impl Dispatch<zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1, ()> for App {
+    fn event(state: &mut Self, _swipe: &zwp_pointer_gesture_swipe_v1::ZwpPointerGestureSwipeV1, event: zwp_pointer_gesture_swipe_v1::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
+        match event {
+            zwp_pointer_gesture_swipe_v1::Event::Begin { .. } => {
+                state.gesture_swipe_dx = 0.0;
+                state.gesture_swipe_dy = 0.0;
+            }
+            zwp_pointer_gesture_swipe_v1::Event::Update { dx, dy, .. } => {
+                state.gesture_swipe_dx += dx;
+                state.gesture_swipe_dy += dy;
+            }
+            zwp_pointer_gesture_swipe_v1::Event::End { cancelled, .. } => {
+                if cancelled == 0 {
+                    state.apply_swipe_gesture(state.gesture_swipe_dx, state.gesture_swipe_dy);
+                }
+                state.gesture_swipe_dx = 0.0;
+                state.gesture_swipe_dy = 0.0;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()> for App {
+    fn event(state: &mut Self, _pinch: &zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, event: zwp_pointer_gesture_pinch_v1::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
+        match event {
+            zwp_pointer_gesture_pinch_v1::Event::Begin { .. } => {
+                state.gesture_pinch_scale = 1.0;
+            }
+            zwp_pointer_gesture_pinch_v1::Event::Update { scale, .. } => {
+                state.gesture_pinch_scale = scale;
+            }
+            zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } => {
+                if cancelled == 0 {
+                    let scale = state.gesture_pinch_scale;
+                    state.apply_pinch_gesture(scale);
+                }
+                state.gesture_pinch_scale = 1.0;
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for App {
     fn event(state: &mut Self, ti: &zwp_text_input_v3::ZwpTextInputV3, event: zwp_text_input_v3::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
@@ -7140,15 +7796,51 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for App
 impl Dispatch<wl_seat::WlSeat, ()> for App {
     fn event(state: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _data: &(), _conn: &Connection, qh: &QueueHandle<Self>) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
-            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+            let has_kb = caps.contains(wl_seat::Capability::Keyboard);
+            let has_ptr = caps.contains(wl_seat::Capability::Pointer);
+            if has_kb && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
+            } else if !has_kb && state.keyboard.is_some() {
+                if let Some(kb) = state.keyboard.take() {
+                    kb.release();
+                }
+                state.focused = false;
+                state.held = None;
+                state.cursor_on = true;
+                state.needs_render = true;
             }
-            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+            if has_ptr && state.pointer.is_none() {
                 let ptr = seat.get_pointer(qh, ());
                 if let Some(mgr) = state.cursor_mgr.clone() {
                     state.cursor_dev = Some(mgr.get_pointer(&ptr, qh, ()));
                 }
+                if let Some(mgr) = state.pointer_gestures.clone() {
+                    state.gesture_swipe = Some(mgr.get_swipe_gesture(&ptr, qh, ()));
+                    state.gesture_pinch = Some(mgr.get_pinch_gesture(&ptr, qh, ()));
+                }
                 state.pointer = Some(ptr);
+            } else if !has_ptr && state.pointer.is_some() {
+                state.release_mouse_grab();
+                if let Some(ptr) = state.pointer.take() {
+                    ptr.release();
+                }
+                state.cursor_dev = None;
+                state.gesture_swipe = None;
+                state.gesture_pinch = None;
+                state.pointer_focus_serial = None;
+                state.pointer_down = false;
+                state.mouse_pressed_code = None;
+                state.mouse_pressed_pane = 0;
+                state.last_mouse_cell = None;
+                state.scrollbar_drag = None;
+                state.tab_drag = None;
+                state.pane_drag = None;
+                state.split_drag = None;
+                if let Some(p) = state.panes.get_mut(&state.pointer_pane) {
+                    p.selecting = false;
+                }
+                state.update_cursor_shape();
+                state.needs_render = true;
             }
         }
     }
@@ -7221,11 +7913,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_focus_serial = None;
                 state.current_cursor_shape = None;
+                if state.hover_link.is_some() {
+                    state.hover_link = None;
+                    state.needs_render = true;
+                }
+                state.release_mouse_grab();
                 state.pointer_pos = (-1.0, -1.0);
                 state.pointer_down = false;
                 state.sel_scroll_dir = 0;
                 state.sel_scroll_at = 0;
                 state.mouse_pressed_code = None;
+                state.mouse_pressed_pane = 0;
                 state.last_mouse_cell = None;
                 if let Some(p) = state.panes.get_mut(&state.pointer_pane) {
                     p.selecting = false;
@@ -7235,6 +7933,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 let s = state.scale as f64;
                 let (px, py) = (surface_x * s, surface_y * s);
                 state.pointer_pos = (px, py);
+                if !state.pointer_down {
+                    let link = state
+                        .pane_at(px, py)
+                        .and_then(|id| state.pixel_to_cell(id, px, py).map(|cell| (id, cell)))
+                        .and_then(|(id, cell)| {
+                            state.panes.get(&id).and_then(|p| p.term.link_at(cell.0, cell.1)).map(|s| s.to_string())
+                        });
+                    if link != state.hover_link {
+                        state.hover_link = link;
+                        state.needs_render = true;
+                    }
+                } else if state.hover_link.is_some() {
+                    state.hover_link = None;
+                    state.needs_render = true;
+                }
                 if let Some(id) = state.scrollbar_drag {
                     state.scrollbar_set_from_y(id, py);
                     return;
@@ -7251,16 +7964,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     return;
                 }
                 if let Some(src) = state.pane_drag.as_ref().map(|d| d.src) {
-                    let target = state.pane_at(px, py).filter(|t| *t != src).and_then(|id| {
-                        let rect = *state.pane_rects.get(&id)?;
-                        Some(PaneDrop { target: id, zone: drop_zone(rect, px, py) })
-                    });
-                    let changed = state.pane_drag.as_ref().map(|d| d.target != target).unwrap_or(false);
-                    if changed {
-                        if let Some(d) = state.pane_drag.as_mut() {
-                            d.target = target;
-                        }
-                        state.needs_render = true;
+                    if let Some(id) = state.pane_at(px, py).filter(|t| *t != src) {
+                        state.swap_panes(src, id);
                     }
                     state.update_cursor_shape();
                     return;
@@ -7272,6 +7977,28 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 }
                 if state.pointer_down {
                     let id = state.pointer_pane;
+                    let plain_drag = !state.kb.mod_active("Control")
+                        && !state.kb.mod_active("Ctrl")
+                        && !state.kb.mod_active("Shift")
+                        && !state.kb.mod_active("Alt")
+                        && !state.kb.mod_active("Mod1");
+                    if plain_drag {
+                        if let Some(target) = state.pane_at(px, py).filter(|t| *t != id) {
+                            if state.swap_panes(id, target) {
+                                for pane in [id, target] {
+                                    if let Some(p) = state.panes.get_mut(&pane) {
+                                        p.selection = None;
+                                        p.selecting = false;
+                                    }
+                                }
+                                state.pointer_down = false;
+                                state.sel_scroll_dir = 0;
+                                state.sel_scroll_at = 0;
+                                state.update_cursor_shape();
+                                return;
+                            }
+                        }
+                    }
                     if state.panes.get(&id).map(|p| p.selecting).unwrap_or(false) {
                         if let Some(pos) = state.pixel_to_cell(id, px, py) {
                             if let Some(p) = state.panes.get_mut(&id) {
@@ -7404,32 +8131,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drop_zone_edges_and_center() {
-        let r = Rect::new(0, 0, 100, 100);
-        assert_eq!(drop_zone(r, 5.0, 50.0), DropZone::Left);
-        assert_eq!(drop_zone(r, 95.0, 50.0), DropZone::Right);
-        assert_eq!(drop_zone(r, 50.0, 5.0), DropZone::Top);
-        assert_eq!(drop_zone(r, 50.0, 95.0), DropZone::Bottom);
-        assert_eq!(drop_zone(r, 50.0, 50.0), DropZone::Swap);
-    }
-
-    #[test]
-    fn dock_splits_target_into_two() {
-        let root = Node::Split {
-            axis: Axis::LeftRight,
-            ratio: 0.5,
-            a: Box::new(Node::Leaf(1)),
-            b: Box::new(Node::Leaf(2)),
-        };
-        let mut rest = remove_leaf(root, 2).unwrap();
-        assert!(dock_leaf(&mut rest, 1, 2, DropZone::Bottom));
-        let mut rects = HashMap::new();
-        layout_node(&rest, Rect::new(0, 0, 100, 100), &mut rects, 1);
-        assert_eq!(rects.len(), 2);
-        assert!(rects[&1].y < rects[&2].y);
-    }
-
-    #[test]
     fn swap_leaves_swaps_positions() {
         let mut root = Node::Split {
             axis: Axis::LeftRight,
@@ -7507,6 +8208,27 @@ mod tests {
         };
         assert!((ratio - 0.7).abs() < 0.02, "ratio={}", ratio);
     }
+}
+
+/// Remove control characters from pasted text so it cannot terminate a
+/// bracketed-paste sequence or inject terminal control sequences.
+fn right_click_intercepts(mouse_tracking: bool, shift: bool) -> bool {
+    !(mouse_tracking && !shift)
+}
+
+pub fn sanitize_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let c = ch as u32;
+        if ch == '\t' || ch == '\n' {
+            out.push(ch);
+        } else if c < 0x20 || (0x7f..=0x9f).contains(&c) {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -7618,6 +8340,36 @@ mod extra_tests {
     }
 
     #[test]
+    fn paste_sanitizer_strips_control_bytes() {
+        let out = sanitize_paste("a\x1b[201~echo PWNED\n\x1b]0;x\x07b\tc\u{9b}");
+        assert_eq!(out, "a[201~echo PWNED\n]0;xb\tc");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\x07'));
+        assert!(out.contains('\n') && out.contains('\t'));
+    }
+
+    #[test]
+    fn mouse_tracking_right_click_gating() {
+        assert!(right_click_intercepts(false, false));
+        assert!(right_click_intercepts(false, true));
+        assert!(!right_click_intercepts(true, false));
+        assert!(right_click_intercepts(true, true));
+    }
+
+    #[test]
+    fn keybinding_validation_and_conflicts() {
+        assert!(validate_keybinding_entry("new_tab", "ctrl+shift+t").is_ok());
+        assert!(validate_keybinding_entry("bogus_x", "ctrl+x").is_err());
+        assert!(validate_keybinding_entry("new_tab", "ctrl+").is_err());
+        let conflicts = keybinding_conflict_diagnostics(&[
+            ("copy".to_string(), "ctrl+shift+v".to_string()),
+            ("paste".to_string(), "ctrl+shift+v".to_string()),
+        ]);
+        assert!(conflicts.iter().any(|c| c.contains("conflict") && c.contains("copy") && c.contains("paste")), "{:?}", conflicts);
+        assert!(keybinding_conflict_diagnostics(&[]).is_empty());
+    }
+
+    #[test]
     fn clipboard_offer_read_has_timeout_and_reads_data() {
         // Data available, writer closed -> returns content.
         let mut fds = [0i32; 2];
@@ -7639,6 +8391,19 @@ mod extra_tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
         drop(w);
+    }
+
+    #[test]
+    fn mouse_gestures_map_swipe_and_pinch() {
+        assert_eq!(swipe_action(-80.0, 4.0), Some(SwipeAction::NextTab));
+        assert_eq!(swipe_action(80.0, 4.0), Some(SwipeAction::PrevTab));
+        assert_eq!(swipe_action(2.0, 64.0), Some(SwipeAction::Scroll(8)));
+        assert_eq!(swipe_action(2.0, -64.0), Some(SwipeAction::Scroll(-8)));
+        assert_eq!(swipe_action(4.0, 5.0), None);
+        assert!(pinch_font_delta(1.0) == 0.0);
+        assert!(pinch_font_delta(1.3) > 0.0);
+        assert!(pinch_font_delta(0.7) < 0.0);
+        assert!(pinch_font_delta(0.85).abs() <= 1.0);
     }
 
     #[test]

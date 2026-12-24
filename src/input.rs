@@ -231,12 +231,11 @@ impl Keyboard {
             }
             if let Some(d) = self.dead {
                 let base = raw_utf8.chars().next();
-                // Modifier-only presses or Ctrl/Alt chords don't consume a pending
-                // dead key: keep it armed for the next printable key.
-                if is_modifier_keysym(ks) || (base.is_none() && (ev.ctrl || ev.alt)) {
+                // Modifier-only presses and Ctrl/Alt chords don't consume a
+                // pending dead key: keep it armed for the next printable key.
+                if is_modifier_keysym(ks) || ev.ctrl || ev.alt || (base.is_none() && ev.shift) {
                     return ev;
                 }
-                self.dead = None;
                 let mut composed = None;
                 if let Some(cs) = self.ensure_compose() {
                     cs.reset();
@@ -250,11 +249,13 @@ impl Keyboard {
                     cs.reset();
                 }
                 if let Some((ch, sym)) = composed {
+                    self.dead = None;
                     ev.keysym = sym.map(|k| k.raw()).unwrap_or(ch as u32);
                     ev.utf8 = ch.to_string();
                     return ev;
                 }
                 if let Some(base) = base {
+                    self.dead = None;
                     if let Some(ch) = compose_dead(d, base) {
                         ev.keysym = ch as u32;
                         ev.utf8 = ch.to_string();
@@ -265,12 +266,10 @@ impl Keyboard {
                         ev.keysym = accent as u32;
                         ev.utf8 = format!("{}{}", accent, base);
                     }
-                } else {
-                    // Non-composable non-modifier key: emit the spacing accent.
-                    let accent = dead_spacing(d).unwrap_or(' ');
-                    ev.keysym = accent as u32;
-                    ev.utf8 = accent.to_string();
+                    return ev;
                 }
+                // Non-printable key (navigation/function): keep the dead key armed
+                // and pass the key through unchanged.
                 return ev;
             }
             if self.compose.is_some() || ks == KEY_Multi_key {
@@ -912,6 +911,31 @@ mod tests {
         assert_eq!(compose_dead(KEY_dead_acute, 'q'), None);
         assert_eq!(dead_spacing(KEY_dead_acute), Some('´'));
         assert!(is_dead_key(KEY_dead_acute));
+    }
+
+    #[test]
+    fn dead_key_survives_modifier_and_non_printable_keys() {
+        let Some(mut kb) = layout_keyboard("us") else { return };
+        kb.dead = Some(KEY_dead_acute);
+        kb.update_mods(1, 0, 0, 0);
+        let shift_press = kb.key_event(42, true); // Left Shift
+        assert!(is_modifier_keysym(shift_press.keysym));
+        assert_eq!(kb.dead, Some(KEY_dead_acute), "Shift press must not consume dead key");
+        kb.update_mods(0, 0, 0, 0);
+        kb.key_event(42, false);
+        let right_press = kb.key_event(106, true); // Right arrow
+        assert_eq!(right_press.keysym, KEY_Right);
+        assert_eq!(kb.dead, Some(KEY_dead_acute), "navigation key must not consume dead key");
+        kb.key_event(106, false);
+        let e = kb.key_event(18, true); // E
+        assert_eq!(e.utf8, "é");
+        assert_eq!(kb.dead, None, "printable key consumes dead key");
+        kb.dead = Some(KEY_dead_acute);
+        kb.update_mods(4, 0, 0, 0); // Control
+        assert!(kb.key_event(18, true).ctrl);
+        assert_eq!(kb.dead, Some(KEY_dead_acute), "Ctrl chord must not consume dead key");
+        kb.update_mods(0, 0, 0, 0);
+        assert_eq!(kb.key_event(18, true).utf8, "é");
     }
 
     #[test]

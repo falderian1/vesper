@@ -1,4 +1,4 @@
-# wisp — design (as built)
+# vesper — design (as built)
 
 Wayland-only terminal emulator in Rust, resource footprint first. Companion to
 `README.md`; this file records the architecture and the numbers actually measured.
@@ -72,13 +72,13 @@ Optional: `zxdg_decoration_manager_v1` (SSD negotiation), `wp_viewporter`,
 `wp_fractional_scale_manager_v1`, `wp_cursor_shape_manager_v1`, `wl_region` (opaque
 region), `wl_output` (per-output integer scale fallback), `wl_data_manager` data source
 for drag-out, `zwp_primary_selection_device_manager_v1`, `zwp_text_input_manager_v3`
-(IME). Blur not used.
+(IME), `zwp_pointer_gestures_v1` (swipe tabs/scroll, pinch font zoom). Blur not used.
 
 ## Module map (actual files)
 
 ```
-src/config.rs   defaults <- config file ($XDG_CONFIG_HOME/wisp/config or
-                WISP_CONFIG) <- WISP_* env; parser + precedence + diagnostics +
+src/config.rs   defaults <- config file ($XDG_CONFIG_HOME/vesper/config or
+                VESPER_CONFIG) <- VESPER_* env; parser + precedence + diagnostics +
                 relative-to-config path resolution + tests
 src/main.rs     entry point
 src/term.rs     vte::Perform handler, Screen/Terminal, packed Cell, scrollback,
@@ -116,16 +116,18 @@ src/wayland.rs  window/shm buffers, xdg-shell + decoration, input dispatch, tabs
   `Ctrl+Shift+Enter` splits the focused pane and alternates left/right → top/bottom →
   left/right on each press, focusing the new pane.
   `Ctrl+Shift`+LMB on a divider walks the split tree to that node and drags its ratio
-  (0.1..0.9), updating layout and PTYs live. `Ctrl+Shift`+LMB dragging a pane onto
-  another: center swaps leaf ids, edge (left/right/top/bottom) detaches source and docks
-  it around the target as a new 50/50 split; the drop zone is previewed by an accent
-  half-pane highlight and target outline. `Ctrl+Shift+N` cycles focus through panes in
-  tree order.
+  (0.1..0.9), updating layout and PTYs live. Dragging a pane with the left mouse
+  button into another pane swaps them as soon as the cursor enters it; `Ctrl+Shift`+LMB
+  grabs a pane explicitly without modifiers being required for the swap.
+  `Ctrl+Shift+N` cycles focus through panes in tree order.
 - Selection uses history coordinates `(line, col)` where lines index scrollback then
   active screen; rendering and text extraction share `Terminal::line_cells`. Linear
   selections span rows; block (Alt+drag) selections keep row range and column range and
-  render/extract per row. Right-click action menus and URL hint overlays are drawn last
-  over panes.
+  render/extract per row. Copy mode adds word/paragraph motions, linewise/block modes and
+  an edit-before-copy modal. Right-click action menus and URL hint overlays are drawn
+  last over panes. Reflow is a two-pass streaming transform: pass 1 maps source rows and
+  the cursor without copying cells, pass 2 rebuilds one logical line at a time into a
+  reusable chunk buffer and pushes output rows straight into scrollback or the screen.
 
 ## Rendering pipeline
 
@@ -198,7 +200,7 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
 
 ## Tests & verification
 
-- `cargo test`: 100 unit + 3 CLI integration tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
+- `cargo test`: 112 unit + 3 CLI integration + 2 mock-Wayland tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
   wide chars and wide-pair edit invariants (1-col insert, overwrite, ICH/DCH/ECH),
   resize/cap, reflow widening/narrowing/scrollback/cursor mapping, selection
   text/block columns and last-line trim, OSC title/52/7/10/11/4/104 palette & color
@@ -219,8 +221,11 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
   All pass.
 - Shutdown: SIGTERM/SIGHUP handlers set an exit flag that interrupts poll; the loop exits
   cleanly, sends SIGHUP to each pane process group, closes PTY masters and reaps children.
-- Headless mock-Wayland verification: held key repeat bytes + redraws, URL hint mode
-  opening via `xdg-open`, buffer release pacing. No real windows created.
+- Headless mock-Wayland verification (`tests/mock_wayland.rs`): an in-process
+  `wayland-backend` server over a real Unix socket advertises compositor/shm/xdg-shell,
+  sends configure, optionally holds the first buffer to force pool rotation, observes
+  PTY-output redraws and sends `xdg_toplevel.close`; the real `vesper` binary runs the
+  full event loop with no compositor or visible window.
 - Manual Wayland verification: configure/buffer commit logs, rendered frame dumps
   (screenshots via temporary debug PPM, removed) for colors, bold/italic faces,
   ligatures, unicode, split panes with focus border and tab strip, server-side
@@ -236,7 +241,9 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
 3. Color bitmap emoji (Noto Color Emoji), sixel/basic kitty PNG graphics, and grapheme
    clusters (combining/ZWJ/emoji modifiers/regional indicators) are supported; arbitrary
    Unicode segmentation edge cases remain approximate; alt screen is clipped instead of
-   reflowed. IME uses text-input-v3 when offered, inline preedit at cursor.
+   reflowed. IME uses text-input-v3 when offered, inline preedit at cursor. Touchpad
+   swipe/pinch gestures use `pointer-gestures-v1` when offered; horizontal wheel reporting
+   and vertical/horizontal swipe actions are line-based.
 4. Config palette edits persist back to the active config file (comments preserved).
 4. Scrollback fills the 1 MB cap -> RSS grows up to +1 MiB over the idle numbers.
 5. Tab detach forks the process and runs a fresh Wayland window on the inherited panes

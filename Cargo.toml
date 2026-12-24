@@ -1,5 +1,5 @@
 [package]
-name = "wisp"
+name = "vesper"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
@@ -14,6 +14,9 @@ ab_glyph = "0.2"
 unicode-width = "0.2"
 libc = "0.2"
 png = "0.18"
+
+[dev-dependencies]
+wayland-backend = "0.3"
 
 [profile.release]
 lto = "fat"

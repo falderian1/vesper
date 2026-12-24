@@ -30,6 +30,10 @@ fn is_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | '`' | '|' | ';' | ',')
 }
 
+fn is_broad_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '|' | ';')
+}
+
 fn is_email(s: &str) -> bool {
     let Some((user, host)) = s.split_once('@') else { return false };
     !user.is_empty() && !host.is_empty() && host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
@@ -95,10 +99,38 @@ pub fn parse_file_pos(s: &str) -> Option<(String, u32, Option<u32>)> {
     None
 }
 
+/// Return the lower-case URI scheme if `s` starts with one.
+pub fn scheme_of(s: &str) -> Option<String> {
+    let i = s.find(':')?;
+    if i == 0 { return None; }
+    let scheme = &s[..i];
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() { return None; }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+/// Scheme allowlist for opening targets with xdg-open. Plain local paths
+/// (no scheme) are allowed; risky URI schemes are rejected.
+pub fn target_allowed(target: &str) -> bool {
+    match scheme_of(target.trim()) {
+        None => true,
+        Some(s) => matches!(s.as_str(), "http" | "https" | "mailto" | "ftp"),
+    }
+}
+
 pub fn classify(s: &str) -> TokenKind {
     let lower = s.to_ascii_lowercase();
+    let risky_scheme = matches!(
+        scheme_of(&lower).as_deref(),
+        Some("javascript" | "data" | "ssh" | "tel" | "about" | "blob" | "vbscript")
+    );
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ftp://")
         || lower.starts_with("file://") || lower.starts_with("mailto:") || lower.starts_with("www.")
+        || risky_scheme
     {
         TokenKind::Url
     } else if is_ip(s) {
@@ -141,7 +173,7 @@ fn logical_flat(term: &Terminal, line: usize) -> Option<(Vec<char>, Vec<(usize, 
     for l in start..=end {
         let cells = term.line_cells(l)?;
         for (col, c) in cells.iter().enumerate() {
-            if c.is_widecont() {
+            if c.is_widecont() || c.is_pad() {
                 continue;
             }
             chars.push(c.ch());
@@ -170,7 +202,7 @@ pub fn find_matches(term: &Terminal, query: &str) -> Vec<((usize, usize), (usize
         for l in sl..=el {
             let Some(cells) = term.line_cells(l) else { break };
             for (col, c) in cells.iter().enumerate() {
-                if c.is_widecont() {
+                if c.is_widecont() || c.is_pad() {
                     continue;
                 }
                 for lc in c.ch().to_lowercase() {
@@ -206,7 +238,7 @@ pub fn token_at(term: &Terminal, line: usize, col: usize) -> Option<SmartToken> 
     if idx >= chars.len() {
         idx = chars.len() - 1;
     }
-    if is_delim(chars[idx]) {
+    if is_delim(chars[idx]) && !matches!(chars[idx], '(' | ')' | '[' | ']' | '{' | '}') {
         return Some(SmartToken {
             text: chars[idx].to_string(),
             kind: TokenKind::Word,
@@ -216,17 +248,85 @@ pub fn token_at(term: &Terminal, line: usize, col: usize) -> Option<SmartToken> 
             end_line: map[idx].0,
         });
     }
-    let mut a = idx;
-    while a > 0 && !is_delim(chars[a - 1]) {
-        a -= 1;
+    // Try a broad scan first so URLs containing balanced (), [], {} stay intact.
+    let mut ba = idx;
+    while ba > 0 && !is_broad_delim(chars[ba - 1]) {
+        ba -= 1;
     }
-    let mut b = idx;
-    while b + 1 < chars.len() && !is_delim(chars[b + 1]) {
-        b += 1;
+    let mut bb = idx;
+    while bb + 1 < chars.len() && !is_broad_delim(chars[bb + 1]) {
+        bb += 1;
     }
-    while b > a && matches!(chars[b], '.' | ':' | '!' | '?') {
-        b -= 1;
+    // Strip wrapping opening brackets/quotes from the broad candidate.
+    while ba <= bb && matches!(chars[ba], '(' | '[' | '{' | '<' | '"' | '\'' | '`') {
+        ba += 1;
     }
+    while bb >= ba && matches!(chars[bb], '"' | '\'' | '`' | '<' | '>') {
+        bb -= 1;
+    }
+    let broad: String = if ba <= bb { chars[ba..=bb].iter().collect() } else { String::new() };
+    let broad_is_url = {
+        let lower = broad.to_ascii_lowercase();
+        lower.starts_with("www.")
+            || scheme_of(&lower).map(|sc| sc != "file" || lower.starts_with("file://")).unwrap_or(false)
+                && (matches!(scheme_of(&lower).as_deref(),
+                    Some("http" | "https" | "ftp" | "mailto" | "file" | "javascript" | "data" | "ssh"
+                        | "tel" | "about" | "blob" | "vbscript"))
+                    || lower.contains("://"))
+    };
+    let (a, b) = if broad_is_url && ba <= bb && idx >= ba && idx <= bb {
+        let (mut a, mut b) = (ba, bb);
+        loop {
+            if b <= a { break; }
+            let c = chars[b];
+            if matches!(c, '.' | ',' | ':' | ';' | '!' | '?') {
+                b -= 1;
+                continue;
+            }
+            let paired = match c {
+                ')' => Some('('),
+                ']' => Some('['),
+                '}' => Some('{'),
+                _ => None,
+            };
+            if let Some(open) = paired {
+                let closes = chars[a..=b].iter().filter(|&&x| x == c).count();
+                let opens = chars[a..=b].iter().filter(|&&x| x == open).count();
+                if closes > opens {
+                    b -= 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        while a <= b && matches!(chars[a], '(' | '[' | '{') {
+            a += 1;
+        }
+        (a, b)
+    } else {
+        if is_delim(chars[idx]) {
+            return Some(SmartToken {
+                text: chars[idx].to_string(),
+                kind: TokenKind::Word,
+                start_col: map[idx].1,
+                end_col: map[idx].1,
+                start_line: map[idx].0,
+                end_line: map[idx].0,
+            });
+        }
+        let mut a = idx;
+        while a > 0 && !is_delim(chars[a - 1]) {
+            a -= 1;
+        }
+        let mut b = idx;
+        while b + 1 < chars.len() && !is_delim(chars[b + 1]) {
+            b += 1;
+        }
+        while b > a && matches!(chars[b], '.' | ':' | '!' | '?') {
+            b -= 1;
+        }
+        (a, b)
+    };
     let text: String = chars[a..=b].iter().collect();
     let kind = classify(&text);
     Some(SmartToken {
@@ -239,27 +339,34 @@ pub fn token_at(term: &Terminal, line: usize, col: usize) -> Option<SmartToken> 
     })
 }
 
-/// Whitespace-delimited word bounds around `col`.
+/// Whitespace-delimited word bounds around `col`, across soft wraps.
 pub fn word_range(term: &Terminal, line: usize, col: usize) -> Option<((usize, usize), (usize, usize))> {
     let cells = term.line_cells(line)?;
     if cells.is_empty() { return None; }
     let col = col.min(cells.len() - 1);
-    let ch_at = |x: usize| -> char {
-        let c = cells[x];
-        if c.is_widecont() { ' ' } else { c.ch() }
-    };
-    if ch_at(col).is_whitespace() {
+    let (chars, map) = logical_flat(term, line)?;
+    if chars.is_empty() || map.is_empty() {
         return Some(((line, col), (line, col)));
     }
-    let mut a = col;
-    while a > 0 && !ch_at(a - 1).is_whitespace() {
+    let mut idx = map
+        .iter()
+        .position(|&(l, c)| l == line && c >= col)
+        .unwrap_or(chars.len() - 1);
+    if idx >= chars.len() {
+        idx = chars.len() - 1;
+    }
+    if chars[idx].is_whitespace() {
+        return Some((map[idx], map[idx]));
+    }
+    let mut a = idx;
+    while a > 0 && !chars[a - 1].is_whitespace() {
         a -= 1;
     }
-    let mut b = col;
-    while b + 1 < cells.len() && !ch_at(b + 1).is_whitespace() {
+    let mut b = idx;
+    while b + 1 < chars.len() && !chars[b + 1].is_whitespace() {
         b += 1;
     }
-    Some(((line, a), (line, b)))
+    Some((map[a], map[b]))
 }
 
 /// Logical line bounds across soft wraps.
@@ -285,7 +392,7 @@ pub fn logical_line_bounds(term: &Terminal, line: usize) -> Option<((usize, usiz
     }
     let cells = term.line_cells(end)?;
     let mut last = cells.len().saturating_sub(1);
-    while last > 0 && cells[last].ch() == ' ' && !cells[last].is_wrapped() {
+    while last > 0 && (cells[last].is_pad() || (cells[last].ch() == ' ' && !cells[last].is_wrapped())) {
         last -= 1;
     }
     Some(((start, 0), (end, last)))
@@ -320,6 +427,131 @@ pub fn paragraph_bounds(term: &Terminal, line: usize) -> Option<((usize, usize),
     Some(((start, 0), (end, last)))
 }
 
+fn copy_cell_at(term: &Terminal, line: usize, col: usize) -> Option<crate::term::Cell> {
+    let cells = term.line_cells(line)?;
+    cells.get(col).copied()
+}
+
+fn copy_class(c: crate::term::Cell) -> u8 {
+    let ch = c.ch();
+    if ch.is_whitespace() {
+        0
+    } else if ch.is_alphanumeric() || ch == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+fn copy_step_right(term: &Terminal, line: usize, col: usize) -> Option<(usize, usize)> {
+    let total = term.scrollback.len() + term.rows();
+    let mut l = line;
+    let mut c = col + 1;
+    loop {
+        if l >= total {
+            return None;
+        }
+        let cells = term.line_cells(l)?;
+        while c < cells.len() && cells[c].is_widecont() {
+            c += 1;
+        }
+        if c < cells.len() {
+            return Some((l, c));
+        }
+        l += 1;
+        c = 0;
+    }
+}
+
+fn copy_step_left(term: &Terminal, line: usize, col: usize) -> Option<(usize, usize)> {
+    let mut l = line;
+    let mut c = col;
+    loop {
+        if c == 0 {
+            if l == 0 {
+                return None;
+            }
+            l -= 1;
+            c = term.line_cells(l)?.len();
+            continue;
+        }
+        c -= 1;
+        let cells = term.line_cells(l)?;
+        if c < cells.len() && cells[c].is_widecont() && c > 0 {
+            c -= 1;
+        }
+        return Some((l, c));
+    }
+}
+
+/// First non-blank cell column on a row, or 0 for an all-blank row.
+pub fn line_first_nonblank(term: &Terminal, line: usize) -> usize {
+    let Some(cells) = term.line_cells(line) else { return 0 };
+    cells
+        .iter()
+        .position(|c| !c.is_widecont() && !c.ch().is_whitespace())
+        .unwrap_or(0)
+}
+
+/// Next word start (vi `w`).
+pub fn word_next(term: &Terminal, line: usize, col: usize) -> (usize, usize) {
+    let Some(first) = copy_cell_at(term, line, col) else { return (line, col) };
+    let mut cls = copy_class(first);
+    let mut cur = (line, col);
+    while let Some(next) = copy_step_right(term, cur.0, cur.1) {
+        cur = next;
+        if let Some(cell) = copy_cell_at(term, cur.0, cur.1) {
+            let ncls = copy_class(cell);
+            if cls == 0 {
+                if ncls != 0 {
+                    return cur;
+                }
+            } else if ncls == 0 {
+                cls = 0;
+            } else if ncls != cls {
+                return cur;
+            }
+        }
+    }
+    cur
+}
+
+/// Previous word start (vi `b`).
+pub fn word_prev(term: &Terminal, line: usize, col: usize) -> (usize, usize) {
+    let Some(mut cur) = copy_step_left(term, line, col) else { return (line, col) };
+    while copy_cell_at(term, cur.0, cur.1).map(|c| copy_class(c) == 0).unwrap_or(true) {
+        let Some(prev) = copy_step_left(term, cur.0, cur.1) else { return cur };
+        cur = prev;
+    }
+    let cls = copy_cell_at(term, cur.0, cur.1).map(copy_class).unwrap_or(0);
+    while let Some(prev) = copy_step_left(term, cur.0, cur.1) {
+        if copy_cell_at(term, prev.0, prev.1).map(copy_class) == Some(cls) {
+            cur = prev;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// End of the current/next word (vi `e`).
+pub fn word_end(term: &Terminal, line: usize, col: usize) -> (usize, usize) {
+    let Some(mut cur) = copy_step_right(term, line, col) else { return (line, col) };
+    while copy_cell_at(term, cur.0, cur.1).map(|c| copy_class(c) == 0).unwrap_or(false) {
+        let Some(next) = copy_step_right(term, cur.0, cur.1) else { return cur };
+        cur = next;
+    }
+    let cls = copy_cell_at(term, cur.0, cur.1).map(copy_class).unwrap_or(0);
+    while let Some(next) = copy_step_right(term, cur.0, cur.1) {
+        if copy_cell_at(term, next.0, next.1).map(copy_class) == Some(cls) {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,7 +568,7 @@ mod tests {
     fn classifies_tokens() {
         assert_eq!(classify("https://example.com/a"), TokenKind::Url);
         assert_eq!(classify("src/render.rs:42:5"), TokenKind::FilePos);
-        assert_eq!(classify("/usr/bin/wisp"), TokenKind::Path);
+        assert_eq!(classify("/usr/bin/vesper"), TokenKind::Path);
         assert_eq!(classify("a@b.test"), TokenKind::Email);
         assert_eq!(classify("deadbeef1234"), TokenKind::Hash);
         assert_eq!(classify("550e8400-e29b-41d4-a716-446655440000"), TokenKind::Uuid);
@@ -345,6 +577,35 @@ mod tests {
         assert_eq!(classify("12345"), TokenKind::Number);
         let (p, l, c) = parse_file_pos("src/main.rs:12:3").unwrap();
         assert_eq!((p.as_str(), l, c), ("src/main.rs", 12, Some(3)));
+    }
+
+    #[test]
+    fn token_at_keeps_balanced_parens_and_risky_schemes() {
+        let t = term_with(120, 2, "see https://en.wikipedia.org/wiki/Foo_(bar) ok");
+        let tok = token_at(&t, 0, 30).unwrap();
+        assert_eq!(tok.kind, TokenKind::Url);
+        assert_eq!(tok.text, "https://en.wikipedia.org/wiki/Foo_(bar)");
+        let tok = token_at(&t, 0, 40).unwrap();
+        assert_eq!(tok.text, "https://en.wikipedia.org/wiki/Foo_(bar)");
+
+        let t = term_with(80, 2, "(https://example.com/a_(b)) tail");
+        let tok = token_at(&t, 0, 12).unwrap();
+        assert_eq!(tok.text, "https://example.com/a_(b)");
+
+        let t = term_with(80, 2, "x javascript:alert(1) and file:///etc/passwd ssh://h/x");
+        let tok = token_at(&t, 0, 5).unwrap();
+        assert!(!target_allowed(&open_target(&tok.text, tok.kind)));
+        let tok = token_at(&t, 0, 30).unwrap();
+        assert!(!target_allowed(&open_target(&tok.text, tok.kind)));
+        let tok = token_at(&t, 0, 52).unwrap();
+        assert!(!target_allowed(&open_target(&tok.text, tok.kind)));
+        assert!(target_allowed("https://example.com/ok"));
+        assert!(target_allowed("http://example.com/ok?x=1"));
+
+        let mut t = term_with(16, 2, "");
+        t.feed(&mut vte::Parser::new(), "https://example.com/very/long/path/(x)".as_bytes());
+        let tok = token_at(&t, 0, 5).unwrap();
+        assert!(tok.text.ends_with("(x)"), "tok={}", tok.text);
     }
 
     #[test]
@@ -400,5 +661,19 @@ mod tests {
         let tok = token_at(&t, 0, 3).unwrap();
         assert_eq!(tok.text, "abcdefghijkl");
         assert_eq!((tok.start_line, tok.start_col, tok.end_line, tok.end_col), (0, 0, 1, 3));
+    }
+
+    #[test]
+    fn copy_word_motions_and_first_nonblank() {
+        let t = term_with(24, 3, "  foo.bar baz\r\nnext line");
+        assert_eq!(line_first_nonblank(&t, 0), 2);
+        assert_eq!(word_next(&t, 0, 2), (0, 5)); // foo -> .bar
+        assert_eq!(word_next(&t, 0, 5), (0, 6)); // . -> bar
+        assert_eq!(word_next(&t, 0, 6), (0, 10)); // bar -> baz
+        assert_eq!(word_next(&t, 0, 10), (1, 0)); // baz -> next line
+        assert_eq!(word_prev(&t, 1, 0), (0, 10)); // back to baz
+        assert_eq!(word_prev(&t, 0, 10), (0, 6));
+        assert_eq!(word_end(&t, 0, 6), (0, 8)); // end of bar
+        assert_eq!(word_end(&t, 0, 2), (0, 4)); // end of foo
     }
 }

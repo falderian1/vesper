@@ -1,4 +1,4 @@
-# wisp
+# vesper
 
 Lightweight Wayland-native terminal emulator in Rust. Single window per process,
 software-rendered via `wl_shm`, no GPU, no toolkit.
@@ -7,15 +7,18 @@ software-rendered via `wl_shm`, no GPU, no toolkit.
 
 ```sh
 cargo build --release
-./target/release/wisp
+./target/release/vesper
 ```
 
 CLI options: `--help`, `--version`, `--config PATH`, `--cwd PATH`, `--command CMD`
 (`-d`, `-e` short forms; `--command` runs via `shell -c` in the initial pane),
 `--geometry WxH`, `--fullscreen`, `--title TITLE`, `--class CLASS` / `--app-id ID`,
 and `--check-config` (validate config, report diagnostics, exit non-zero on issues).
-Run `cargo test` for the unit tests (VT grid, reflow, fuzz/golden checks, selection,
-key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol replies).
+Run `cargo test` for unit tests (VT grid, reflow, fuzz/golden checks, selection,
+key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol replies)
+and integration tests (`tests/cli.rs`, plus the headless mock Wayland harness in
+`tests/mock_wayland.rs` that drives the real binary through configure, shm buffer
+rotation, PTY output redraws and close).
 
 ## Features
 
@@ -26,11 +29,12 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
 - Font variants: regular / bold / italic / bold-italic files, mmap'd and lazily loaded.
 - HiDPI: `wp_fractional_scale_v1` + `wp_viewporter` (fractional scales crisp, e.g. 1.5),
   per-output integer `wl_output` scale tracking and output hotplug; without viewporter
-  fractional requests fall back to integer buffer scale. `WISP_SCALE=1.5` forces a scale.
+  fractional requests fall back to integer buffer scale. `VESPER_SCALE=1.5` forces a scale.
 - Mouse reporting: DEC modes 1000 / 1002 / 1003 with SGR (1006), legacy X10, UTF-8 (1005),
   urxvt (1015) and SGR-Pixels (1016) encoding; horizontal wheel reporting; Shift+drag
   keeps local selection; wheel sends arrow keys in alternate screen; fractional trackpad
-  deltas accumulate into smooth scrolling.
+  deltas accumulate into smooth scrolling. Optional `pointer-gestures-v1`: two-finger
+  swipe left/right cycles tabs, vertical swipe scrolls scrollback, pinch zooms font size.
 - Cursor shapes via `wp_cursor_shape_v1` (I-beam over text, hand on tab controls, resize
   cursors on CSD edges); CSD edge drag starts `xdg_toplevel.resize`.
 - Primary selection (`zwp_primary_selection_device_manager_v1`) + middle-click paste.
@@ -39,7 +43,7 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   `kanso` (each with dark and light palettes). Default `theme = auto` follows the desktop
   color scheme through the XDG portal and updates live; `Ctrl+Shift+L` toggles manual
   dark/light, `Ctrl+Shift+A` returns to auto. Schemes switch via config `scheme`,
-  `WISP_SCHEME`, or command palette.
+  `VESPER_SCHEME`, or command palette.
 - Command palette (`Ctrl+Shift+P`): filter commands with typing, Up/Down select, Enter
   runs; includes tabs/panes, theme modes, schemes, search, copy mode, URL hints, etc.
   Also lists runtime-configurable settings (`Setting: key = value`): Enter cycles
@@ -53,9 +57,12 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
 - Search (`Ctrl+Shift+F`): type query, live match count and highlight (Unicode
   case-insensitive, joins soft wraps, maps wide cells), Enter/Down next, Up previous,
   Esc close; optional `search_scope = all` searches every pane/tab. Paste with Ctrl+V.
-- Keyboard copy mode (`Ctrl+Shift+G`): vi-style h/j/k/l/arrows move, g/G top/bottom,
-  0/$ logical line ends across soft wraps, PgUp/PgDn page, v/space set anchor, y/Enter
-  copy and exit; view scrolls to keep the cursor visible.
+- Keyboard copy mode (`Ctrl+Shift+G`): vi-style h/j/k/l/arrows move, w/b/e word motion,
+  `^` first non-blank, `{`/`}` paragraph, g/G top/bottom, 0/$ logical line ends across soft
+  wraps, PgUp/PgDn page, v/space set anchor, V linewise selection, Ctrl+V block selection,
+  y/Enter copy and exit; `i` opens an Edit copy modal to tweak the selection before
+  copying (Enter copies, Alt+Enter inserts newline, Esc returns). View scrolls to keep
+  the cursor visible.
 - Scrollbar indicator in a reserved gutter (no overlap of the last column); XKB Compose
   table (Multi_key sequences) plus dead-key composition (XKB + expanded table incl.
   Vietnamese accents, spacing-accent fallback, pending dead key shown in status bar) and
@@ -63,12 +70,12 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   DECSCUSR cursor shapes (block/underline/bar, blink/steady); OSC 4 palette overrides,
   OSC 10/11/12 color set/query/reset; OSC 7 cwd tracking for new tabs/splits; per-tab
   cwd; configurable keybindings (`key_<command>`).
-- Configurable inner padding around the grid (`WISP_PADDING`, default 8 px) and
-  gap between split panes (`WISP_PANE_GAP`, default 1 px).
+- Configurable inner padding around the grid (`VESPER_PADDING`, default 8 px) and
+  gap between split panes (`VESPER_PANE_GAP`, default 1 px).
 - Tabs and split panes (binary split tree, per-pane PTY, active-pane border).
 - Server-side decorations via `xdg-decoration` when the compositor provides them;
   falls back to a built-in tab/title strip (CSD) with minimize/maximize/close buttons
-  (opaque region set when alpha=255); title falls back to pane title → cwd basename → `wisp`.
+  (opaque region set when alpha=255); title falls back to pane title → cwd basename → `vesper`.
   Commands: fullscreen (F11, or palette), maximize, minimize, reload-config, config-errors.
 - Mouse selection: drag / double-click smart token (URL, path, `file:line:col`, email,
   git hash, UUID, IP, number, flag) / triple-click logical line across soft wraps /
@@ -99,10 +106,11 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   one-key hints; press the displayed key to open with `xdg-open` (Esc cancels). Wrapped
   URLs and `www.` links are joined/detected, trailing punctuation trimmed; when more than
   36 URLs are visible a status note reports how many are shown (scroll to reveal more).
-- OSC 0/2 window title, OSC 52 clipboard set/query (writes clipboard/primary, replies to
+- OSC 0/2 window title (including `?` query replies), OSC 7 working-directory
+  reporting preferred over process cwd, OSC 10/11/110/111/112 colors, OSC 52 clipboard set/query (writes clipboard/primary, replies to
   `?` queries), OSC 8 hyperlinks (underlined, Ctrl+click/right-click/URL hints, relative
   URI open), OSC 9/777 desktop notifications (`notify-send`), OSC 133 shell prompt marks
-  with exit-status gutter markers and prompt-jump commands, bracketed paste, DEC private
+  and prompt-jump commands, bracketed paste, DEC private
   modes (alt screen, cursor, autowrap, origin, focus reporting `?1004`, blink `?12`),
   xterm `modifyOtherKeys` (`>4;2m`, CSI 27 encoding), DSR/DA1/DA2 replies (only advertised
   capabilities), DEC 2026 synchronized output (per-pane gating with a 1.5 s timeout, reset on
@@ -111,7 +119,7 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   `text-input-v3` (inline preedit drawn at cursor, commit routed to modals/PTY,
   delete-surrounding bounded in modals, UTF-8 safe), grapheme-cluster storage (combining
   marks, ZWJ sequences, emoji modifiers/regional indicators), sixel and minimal
-  kitty/wisp PNG graphics placements, Wayland drag-and-drop of text/uri-list (paths
+  kitty/vesper PNG graphics placements, Wayland drag-and-drop of text/uri-list (paths
   shell-quoted into the target pane; DnD target pane is previewed while dragging).
 - Scrollbar is interactive (click/drag track and thumb); `Shift+PageUp/PageDown` scrolls
   the scrollback; `F3`/`Shift+F3` repeats last search; palette commands for select-all,
@@ -120,7 +128,9 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
   non-empty selections to clipboard automatically.
 - `wl_output.transform` is applied to the surface via `set_buffer_transform`; double-click
   empty CSD titlebar maximizes the window.
-- Packaging: `wisp.1` man page, `wisp.ti` terminfo source, `wisp.desktop`, `PKGBUILD`.
+- Packaging: `vesper.1` man page, `vesper.ti` terminfo source, `vesper.desktop`, Arch
+  `PKGBUILD`, RPM spec (`packaging/vesper.spec`) and Debian packaging recipe
+  (`packaging/debian/`).
 
 ## Keybindings
 
@@ -151,14 +161,14 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
 - `Ctrl+Shift+Q` — quit.
 - Mouse: drag selects; double-click smart token; triple-click logical line (soft wraps);
   quadruple-click paragraph; `Alt`+drag rectangular block; `Alt`+double-click URL/path;
-  `Ctrl`+click opens URL/path/email; `Ctrl+Shift`+drag a pane: drop in center swaps,
-  drop on left/right/top/bottom edge docks it there and splits the target pane in two
-  (half-pane preview); `Ctrl+Shift`+drag a split divider resizes
-  panes (divider shows resize cursor); edge drag auto-scrolls; middle click pastes
+  `Ctrl`+click opens URL/path/email; drag a pane into another pane swaps them
+  immediately without holding a modifier (`Ctrl+Shift`+drag also grabs a pane
+  explicitly); `Ctrl+Shift`+drag a divider resizes panes (divider shows resize
+  cursor); edge drag auto-scrolls; middle click pastes
   primary; `Shift`+mouse forces local selection while an app grabs the mouse;
   right-click opens the smart action menu.
 - Tab strip: click to switch, click `x` or middle-click to close, click `+` to open a tab,
-  drag a tab to reorder, drag a tab out of the strip to detach it to a new wisp window
+  drag a tab to reorder, drag a tab out of the strip to detach it to a new vesper window
   (forked child inherits the running panes/PTYs, preserving live shell state);
   focused pane can also be detached to a new window via palette `Detach focused pane`
   (`key_detach_pane`); long tab
@@ -170,8 +180,8 @@ key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol rep
 
 ## Configuration
 
-Optional config file at `$XDG_CONFIG_HOME/wisp/config` (normally
-`~/.config/wisp/config`). Set `WISP_CONFIG=/path/to/file` to use another path, or set it
+Optional config file at `$XDG_CONFIG_HOME/vesper/config` (normally
+`~/.config/vesper/config`). Set `VESPER_CONFIG=/path/to/file` to use another path, or set it
 empty to disable file loading. Format is `key = value`, `#` starts a comment (a leading
 `#rrggbb` color value is recognized), quotes are optional, `~/` expands in paths and
 relative `font`/`shell` paths resolve against the config file's directory. Unknown keys
@@ -197,7 +207,7 @@ disables; ids: `new-tab`, `close-pane`, `split-lr`, `split-tb`, `split-auto`,
 `maximize`, `minimize`, `config-errors`, `reload-config`, `merge-tab`,
 `pane-move-tab`, `pane-next-tab`, `pane-prev-tab`, `detach-pane`, `detach-tab`,
 `select-all`, `clear-scrollback`, `reset-terminal`, `prompt-prev`, `prompt-next`, `quit`).
-Precedence: `WISP_*` environment variables > config file > defaults.
+Precedence: `VESPER_*` environment variables > config file > defaults.
 
 - Shortcut matching falls back to the physical US key position (`evdev`), so
   `Ctrl`/`Alt` keybindings and `Alt+1..9` keep working across keyboard layouts
@@ -208,29 +218,29 @@ Precedence: `WISP_*` environment variables > config file > defaults.
 
 ## Environment
 
-- `WISP_CONFIG` — config file path (empty disables the config file).
-- `WISP_FONT` — path to a TTF/OTF; `Regular` in the name is swapped for `Bold`, `Italic`,
-  `BoldItalic`; `WISP_FONT_BOLD`, `WISP_FONT_ITALIC`, `WISP_FONT_BOLD_ITALIC` set style
+- `VESPER_CONFIG` — config file path (empty disables the config file).
+- `VESPER_FONT` — path to a TTF/OTF; `Regular` in the name is swapped for `Bold`, `Italic`,
+  `BoldItalic`; `VESPER_FONT_BOLD`, `VESPER_FONT_ITALIC`, `VESPER_FONT_BOLD_ITALIC` set style
   faces explicitly. Missing files produce a diagnostic and fall back to default search.
-- `WISP_FONT_SIZE` — ab_glyph pixel height 6–96, default `18`.
-- `WISP_ALPHA` — background opacity 0.1–1.0, default `0.92`; `1.0` sets opaque region.
-- `WISP_PADDING` — inner padding in logical pixels, 0–64, default `8`.
-- `WISP_PANE_GAP` — gap between split panes in logical pixels, 0–64, default `1`.
-- `WISP_MARGIN` — outer margin around the pane grid, 0–64, default `0`.
-- `WISP_THEME` — `auto` (default), `dark` or `light`. `auto` follows the desktop
+- `VESPER_FONT_SIZE` — ab_glyph pixel height 6–96, default `18`.
+- `VESPER_ALPHA` — background opacity 0.1–1.0, default `0.92`; `1.0` sets opaque region.
+- `VESPER_PADDING` — inner padding in logical pixels, 0–64, default `8`.
+- `VESPER_PANE_GAP` — gap between split panes in logical pixels, 0–64, default `1`.
+- `VESPER_MARGIN` — outer margin around the pane grid, 0–64, default `0`.
+- `VESPER_THEME` — `auto` (default), `dark` or `light`. `auto` follows the desktop
   portal color-scheme (`org.freedesktop.appearance/color-scheme`) and falls back to dark.
-- `WISP_SCHEME` — `default`, `flexoki`, `vscode`, or `kanso` color scheme.
-- `WISP_COLOR_FG`, `WISP_COLOR_BG`, `WISP_COLOR_CURSOR`, `WISP_COLOR_SELECTION`,
-  `WISP_COLOR_0`..`WISP_COLOR_15` — color overrides (same formats as config).
-- `WISP_CURSOR_BLINK`, `WISP_BELL`, `WISP_SCROLLBAR`, `WISP_CONFIRM_CLOSE`,
-  `WISP_COPY_ON_SELECT`, `WISP_OSC52_WRITE` — booleans (`true`/`false`);
-  `WISP_SEARCH_SCOPE` — `pane`/`all`.
-- `WISP_WINDOW_WIDTH`, `WISP_WINDOW_HEIGHT`, `WISP_GEOMETRY` (`WxH`), `WISP_FULLSCREEN`,
-  `WISP_TITLE`, `WISP_APP_ID` — initial window properties.
-- `WISP_KEY_REPEAT_RATE`, `WISP_KEY_REPEAT_DELAY` — override compositor repeat info.
-- `WISP_SCALE` — force output scale factor (0.5–4.0) or `auto`; default follows compositor.
-- `WISP_SCROLLBACK_KB` — scrollback byte cap in KB, default `1024` (1 MB), max `65536`.
-- `WISP_SHELL` — shell override (beats config `shell` and `$SHELL`).
+- `VESPER_SCHEME` — `default`, `flexoki`, `vscode`, or `kanso` color scheme.
+- `VESPER_COLOR_FG`, `VESPER_COLOR_BG`, `VESPER_COLOR_CURSOR`, `VESPER_COLOR_SELECTION`,
+  `VESPER_COLOR_0`..`VESPER_COLOR_15` — color overrides (same formats as config).
+- `VESPER_CURSOR_BLINK`, `VESPER_BELL`, `VESPER_SCROLLBAR`, `VESPER_CONFIRM_CLOSE`,
+  `VESPER_COPY_ON_SELECT`, `VESPER_OSC52_WRITE` — booleans (`true`/`false`);
+  `VESPER_SEARCH_SCOPE` — `pane`/`all`.
+- `VESPER_WINDOW_WIDTH`, `VESPER_WINDOW_HEIGHT`, `VESPER_GEOMETRY` (`WxH`), `VESPER_FULLSCREEN`,
+  `VESPER_TITLE`, `VESPER_APP_ID` — initial window properties.
+- `VESPER_KEY_REPEAT_RATE`, `VESPER_KEY_REPEAT_DELAY` — override compositor repeat info.
+- `VESPER_SCALE` — force output scale factor (0.5–4.0) or `auto`; default follows compositor.
+- `VESPER_SCROLLBACK_KB` — scrollback byte cap in KB, default `1024` (1 MB), max `65536`.
+- `VESPER_SHELL` — shell override (beats config `shell` and `$SHELL`).
 - `SHELL` — shell to spawn when no override is set, default `/bin/sh`.
 
 Default font search scans `~/.local/share/fonts`, `~/.fonts`, `$XDG_DATA_HOME/fonts`,
@@ -247,7 +257,7 @@ See `DESIGN.md` § "Budget vs measured" for build size and RSS numbers.
 - `wp_fractional_scale_v1` + `wp_viewporter` are used when present; integer
   `wl_output.scale` and `wl_output.transform` are tracked per output (surface buffer
   transform applied).
-- Graphics support covers sixel and basic kitty/wisp PNG placements; advanced kitty
+- Graphics support covers sixel and basic kitty/vesper PNG placements; advanced kitty
   graphics (animation, cropping, z-layer semantics) and full 24-bit sixel palettes have
   limits. Grapheme clusters store combining marks/ZWJ/emoji modifiers/regional
   indicators, but arbitrary Unicode segmentation edge cases (Indic conjuncts, etc.) and
@@ -260,5 +270,11 @@ See `DESIGN.md` § "Budget vs measured" for build size and RSS numbers.
   maximize, and no snap zones.
 - Copy/paste supports `text/plain;charset=utf-8`, `text/plain`, `UTF8_STRING`, `TEXT`;
   foreign paste reads time out after 500 ms.
+- Capability/mode queries: DECRQM replies are provided for DEC private modes
+  advertised by vesper (e.g. 2026, 2004); other private modes reply `0` (not
+  recognized). XTWINOPS window queries such as `CSI 18 t` / `CSI 14 t` and the
+  kitty `CSI ? u` flag query are answered with current values where applicable;
+  unsupported Kitty/XTWINOPS extensions are intentionally not implemented.
 - Scrollback cap default 1 MB (max 64 MB) adds up to ~1 MiB over idle RSS when full;
-  reflow of large scrollback allocates a temporary logical-line buffer.
+  reflow streams source rows through two passes and only holds one output chunk per
+  logical line.

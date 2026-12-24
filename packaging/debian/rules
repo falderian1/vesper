@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+	cargo test --locked
+
+override_dh_auto_install:
+	install -Dm755 target/release/vesper debian/vesper/usr/bin/vesper
+	install -Dm644 vesper.desktop debian/vesper/usr/share/applications/vesper.desktop
+	install -Dm644 icons/vesper.svg debian/vesper/usr/share/icons/hicolor/scalable/apps/vesper.svg
+	install -Dm644 config.example debian/vesper/usr/share/doc/vesper/config.example
+	install -Dm644 vesper.1 debian/vesper/usr/share/man/man1/vesper.1
+	install -Dm644 LICENSE debian/vesper/usr/share/doc/vesper/copyright
+	install -Dm644 vesper.ti debian/vesper/usr/share/doc/vesper/vesper.ti
+	tic -x -o debian/vesper/usr/share/terminfo vesper.ti
+
+override_dh_auto_clean:
+	cargo clean

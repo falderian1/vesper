@@ -36,7 +36,16 @@ impl Pty {
             Some(c) => Some(CString::new(c).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "command"))?),
             None => None,
         };
-        let term_name = if terminfo_has("wisp") { "wisp" } else { "xterm-256color" };
+        if let Some(dir) = cwd {
+            let p = std::path::Path::new(dir);
+            if !p.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("working directory not found: {}", dir),
+                ));
+            }
+        }
+        let term_name = if terminfo_has("vesper") { "vesper" } else { "xterm-256color" };
         let term_c = CString::new(term_name).unwrap();
         let bash = base == "bash";
         let zsh = base == "zsh";
@@ -71,7 +80,7 @@ impl Pty {
                 let ctv = CString::new("truecolor").unwrap();
                 libc::setenv(ct.as_ptr(), ctv.as_ptr(), 1);
                 let tp = CString::new("TERM_PROGRAM").unwrap();
-                let tpv = CString::new("wisp").unwrap();
+                let tpv = CString::new("vesper").unwrap();
                 libc::setenv(tp.as_ptr(), tpv.as_ptr(), 1);
                 let tpv = CString::new("TERM_PROGRAM_VERSION").unwrap();
                 let tpvval = CString::new(env!("CARGO_PKG_VERSION")).unwrap();
@@ -90,7 +99,7 @@ impl Pty {
 
                 if let Some(c) = &cwd_c {
                     if libc::chdir(c.as_ptr()) != 0 {
-                        let msg = b"wisp: cannot chdir to requested working directory; falling back to HOME\n";
+                        let msg = b"vesper: cannot chdir to requested working directory; falling back to HOME\n";
                         libc::write(2, msg.as_ptr() as *const _, msg.len());
                         if let Ok(home) = std::env::var("HOME") {
                             if let Ok(h) = CString::new(home) {
@@ -112,7 +121,7 @@ impl Pty {
                     libc::execvp(shell_c.as_ptr(), args.as_ptr());
                 }
                 // exec failed
-                let msg = b"wisp: exec shell failed\n";
+                let msg = b"vesper: exec shell failed\n";
                 libc::write(2, msg.as_ptr() as *const _, msg.len());
                 libc::_exit(127);
             }
@@ -233,7 +242,7 @@ fn terminfo_has(name: &str) -> bool {
 fn setup_zsh_integration() -> Option<String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!("wisp-zdot-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let dir = std::env::temp_dir().join(format!("vesper-zdot-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).ok()?;
     let orig = std::env::var("ZDOTDIR").ok().filter(|s| !s.is_empty())
         .or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.zshrc", h.trim_end_matches('/'))))
@@ -243,8 +252,8 @@ fn setup_zsh_integration() -> Option<String> {
     rc.push_str(" ]]; then source ");
     rc.push_str(&crate::util::shell_quote(&orig));
     rc.push_str("; fi\n");
-    rc.push_str("__wisp_prompt() { local s=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$s\"; }\n");
-    rc.push_str("precmd_functions+=(__wisp_prompt)\n");
+    rc.push_str("__vesper_prompt() { local s=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$s\"; }\n");
+    rc.push_str("precmd_functions+=(__vesper_prompt)\n");
     std::fs::write(dir.join(".zshrc"), rc).ok()?;
     Some(dir.to_string_lossy().into_owned())
 }
@@ -259,13 +268,61 @@ fn shell_command(override_shell: Option<&str>) -> (String, String) {
     (shell, format!("-{}", base))
 }
 
+static EXIT_STATUSES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i32, i32>>> =
+    std::sync::OnceLock::new();
+static PANE_PIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i32>>> =
+    std::sync::OnceLock::new();
+
+fn exit_statuses() -> &'static std::sync::Mutex<std::collections::HashMap<i32, i32>> {
+    EXIT_STATUSES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pane_pids() -> &'static std::sync::Mutex<std::collections::HashSet<i32>> {
+    PANE_PIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub fn register_pane(pid: i32) {
+    if let Ok(mut pids) = pane_pids().lock() {
+        pids.insert(pid);
+    }
+}
+
+pub fn unregister_pane(pid: i32) {
+    if let Ok(mut pids) = pane_pids().lock() {
+        pids.remove(&pid);
+    }
+    if let Ok(mut statuses) = exit_statuses().lock() {
+        statuses.remove(&pid);
+    }
+}
+
+pub fn exit_code_from_status(status: i32) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
+pub fn take_exit_status(pid: i32) -> Option<i32> {
+    exit_statuses().lock().ok().and_then(|mut m| m.remove(&pid))
+}
+
 pub fn reap_children() -> Vec<(i32, i32)> {
     let mut exited = Vec::new();
     loop {
         let mut status = 0;
         let pid = unsafe { libc::waitpid(-1, &mut status as *mut _, libc::WNOHANG) };
         if pid > 0 {
-            exited.push((pid, status));
+            let tracked = pane_pids().lock().map(|pids| pids.contains(&pid)).unwrap_or(false);
+            if tracked {
+                if let Ok(mut m) = exit_statuses().lock() {
+                    m.insert(pid, status);
+                }
+                exited.push((pid, status));
+            }
         } else {
             break;
         }
@@ -373,6 +430,18 @@ mod tests {
             }
         }
         assert!(String::from_utf8_lossy(&out).contains("reaped-ok"));
+        p.close();
+    }
+
+    #[test]
+    fn pty_io_errors_set_dead_and_surface_error() {
+        let mut p = Pty { master: -1, pid: 0, dead: false };
+        assert!(p.write(b"x").is_err());
+        assert!(p.dead);
+        let mut p = Pty { master: -1, pid: 0, dead: false };
+        let mut buf = [0u8; 4];
+        assert!(p.read(&mut buf).is_err());
+        assert!(p.dead);
         p.close();
     }
 

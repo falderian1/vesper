@@ -1,4 +1,4 @@
-wisp|wisp Wayland terminal,
+vesper|vesper Wayland terminal,
 	use=xterm-256color,
 	RGB,
 	Tc,

@@ -1,4 +1,4 @@
-//! Configuration: defaults <- config file <- WISP_* environment variables.
+//! Configuration: defaults <- config file <- VESPER_* environment variables.
 
 use std::path::{Path, PathBuf};
 
@@ -44,7 +44,7 @@ pub struct Config {
     pub theme: ThemePref,
     pub scheme: Scheme,
     pub force_scale: Option<f32>,
-    /// Extra shell override (WISP_SHELL / config `shell`); falls back to $SHELL in pty.rs.
+    /// Extra shell override (VESPER_SHELL / config `shell`); falls back to $SHELL in pty.rs.
     pub shell: Option<String>,
     pub cwd: Option<String>,
     pub command: Option<String>,
@@ -118,14 +118,22 @@ struct Settings {
 impl Config {
     pub fn load_with(config_override: Option<&str>, cwd: Option<&str>, command: Option<&str>) -> Config {
         let mut s = Settings::default();
+        let explicit = match config_override {
+            Some(p) => !p.is_empty(),
+            None => std::env::var_os("VESPER_CONFIG").map(|v| !v.is_empty()).unwrap_or(false),
+        };
         let cfg_path = config_path(config_override);
         if let Some(path) = &cfg_path {
             match std::fs::read_to_string(path) {
                 Ok(text) => apply_text(&mut s, &text, path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {}
                 Err(e) => {
-                    let msg = format!("config: {}: {}", path.display(), e);
-                    eprintln!("wisp: {}", msg);
+                    let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                        format!("config: {}: file not found", path.display())
+                    } else {
+                        format!("config: {}: {}", path.display(), e)
+                    };
+                    eprintln!("vesper: {}", msg);
                     s.diagnostics.push(msg);
                 }
             }
@@ -141,6 +149,23 @@ impl Config {
         cfg.config_override = config_override.map(|s| s.to_string());
         cfg.config_file = cfg_path;
         cfg
+    }
+}
+
+impl Config {
+    /// Diagnostics that should block GUI startup / reload (as opposed to soft
+    /// warnings such as a missing optional font file).
+    pub fn blocking_errors(&self) -> Vec<String> {
+        self.diagnostics
+            .iter()
+            .filter(|d| {
+                d.starts_with("config:")
+                    || d.starts_with("VESPER_")
+                    || d.starts_with("keybinding ")
+                    || d.contains("keybinding conflict")
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -327,29 +352,29 @@ fn config_path(cli_override: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = cli_override {
         return if p.is_empty() { None } else { Some(PathBuf::from(p)) };
     }
-    if let Some(v) = std::env::var_os("WISP_CONFIG") {
-        // An empty WISP_CONFIG disables config file loading.
+    if let Some(v) = std::env::var_os("VESPER_CONFIG") {
+        // An empty VESPER_CONFIG disables config file loading.
         return if v.is_empty() { None } else { Some(PathBuf::from(v)) };
     }
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
         if !x.is_empty() {
-            return Some(PathBuf::from(x).join("wisp").join("config"));
+            return Some(PathBuf::from(x).join("vesper").join("config"));
         }
     }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config").join("wisp").join("config"))
+        .map(|h| PathBuf::from(h).join(".config").join("vesper").join("config"))
 }
 
 fn warn(s: &mut Settings, path: &Path, line: usize, msg: &str) {
-    let text = format!("{}:{}: {}", path.display(), line, msg);
+    let text = format!("config: {}:{}: {}", path.display(), line, msg);
     s.diagnostics.push(text.clone());
-    eprintln!("wisp: config: {}", text);
+    eprintln!("vesper: {}", text);
 }
 
 fn push_warn(s: &mut Settings, msg: String) {
     s.diagnostics.push(msg.clone());
-    eprintln!("wisp: config: {}", msg);
+    eprintln!("vesper: config: {}", msg);
 }
 
 fn parse_i32_into(v: &str, dst: &mut Option<i32>) -> Result<(), String> {
@@ -435,15 +460,22 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 s.font_bold_italic = if value.is_empty() { None } else { Some(resolve_file_path(value, path)) };
                 Ok(())
             }
-            "font_size" => parse_f32(value).map(|v| s.font_size = Some(v)),
-            "alpha" => parse_f32(value).map(|v| s.alpha = Some(v)),
-            "padding" => parse_i32_into(value, &mut s.padding),
-            "pane_gap" => parse_i32_into(value, &mut s.pane_gap),
-            "margin" => parse_i32_into(value, &mut s.margin),
+            "font_size" => parse_f32_range(value, 6.0, 96.0, "font_size").map(|v| s.font_size = Some(v)),
+            "alpha" => parse_f32_range(value, 0.1, 1.0, "alpha").map(|v| s.alpha = Some(v)),
+            "padding" => parse_i32_range(value, 0, 64, "padding").map(|v| s.padding = Some(v)),
+            "pane_gap" => parse_i32_range(value, 0, 64, "pane_gap").map(|v| s.pane_gap = Some(v)),
+            "margin" => parse_i32_range(value, 0, 64, "margin").map(|v| s.margin = Some(v)),
             "scrollback_kb" => value
                 .parse::<usize>()
-                .map(|v| s.scrollback_kb = Some(v))
-                .map_err(|_| format!("invalid integer `{}`", value)),
+                .map_err(|_| format!("invalid integer `{}`", value))
+                .and_then(|v| {
+                    if v <= 65536 {
+                        s.scrollback_kb = Some(v);
+                        Ok(())
+                    } else {
+                        Err(format!("invalid scrollback_kb `{}` (allowed 0..65536)", value))
+                    }
+                }),
             "theme" => match value.to_ascii_lowercase().as_str() {
                 "auto" => {
                     s.theme = Some(ThemePref::Auto);
@@ -464,7 +496,7 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                     s.scale = Some(None);
                     Ok(())
                 } else {
-                    parse_f32(value).map(|v| s.scale = Some(Some(v)))
+                    parse_f32_range(value, 0.5, 4.0, "scale").map(|v| s.scale = Some(Some(v)))
                 }
             }
             "shell" => {
@@ -503,18 +535,21 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 let idx = key[5..].parse::<usize>().unwrap_or(0);
                 parse_opt_color(value).map(|v| s.color_ansi[idx] = v)
             }
-            "window_width" => parse_i32_into(value, &mut s.window_width),
-            "window_height" => parse_i32_into(value, &mut s.window_height),
+            "window_width" => parse_i32_range(value, 200, 32768, "window_width").map(|v| s.window_width = Some(v)),
+            "window_height" => parse_i32_range(value, 100, 32768, "window_height").map(|v| s.window_height = Some(v)),
             "geometry" => (|| -> Result<(), String> {
                 let (w, h) = value.split_once(['x', 'X']).ok_or_else(|| format!("invalid geometry `{}` (want WxH)", value))?;
                 let w = w.trim().parse::<i32>().map_err(|_| format!("invalid geometry `{}` (want WxH)", value))?;
                 let h = h.trim().parse::<i32>().map_err(|_| format!("invalid geometry `{}` (want WxH)", value))?;
+                if !(200..=32768).contains(&w) || !(100..=32768).contains(&h) {
+                    return Err(format!("invalid geometry `{}` (allowed 200..32768 x 100..32768)", value));
+                }
                 s.window_width = Some(w);
                 s.window_height = Some(h);
                 Ok(())
             })(),
-            "key_repeat_rate" => parse_i32_into(value, &mut s.key_repeat_rate),
-            "key_repeat_delay" => parse_i32_into(value, &mut s.key_repeat_delay),
+            "key_repeat_rate" => parse_i32_range(value, 0, 500, "key_repeat_rate").map(|v| s.key_repeat_rate = Some(v)),
+            "key_repeat_delay" => parse_i32_range(value, 0, 10000, "key_repeat_delay").map(|v| s.key_repeat_delay = Some(v)),
             "fullscreen" => parse_bool(value).map(|v| s.fullscreen = Some(v)),
             "title" => {
                 s.title = if value.is_empty() { None } else { Some(value.to_string()) };
@@ -525,12 +560,18 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                 Ok(())
             }
             _ if key.starts_with("key_") => {
-                s.key_bindings.push((key[4..].to_string(), value.to_string()));
-                Ok(())
+                let id = &key[4..];
+                crate::wayland::validate_keybinding_entry(id, value)
+                    .map(|_| s.key_bindings.push((id.to_string(), value.to_string())))
             }
             _ => Err(format!("unknown key `{}`", key)),
         };
         if let Err(msg) = res {
+            let msg = if msg.contains(&key) {
+                msg
+            } else {
+                format!("{}: {}", key, msg)
+            };
             warn(s, path, line_no, &msg);
         }
     }
@@ -543,11 +584,27 @@ fn parse_f32(s: &str) -> Result<f32, String> {
     }
 }
 
+fn parse_f32_range(s: &str, lo: f32, hi: f32, name: &str) -> Result<f32, String> {
+    let v = parse_f32(s)?;
+    if v < lo || v > hi {
+        return Err(format!("invalid {} `{}` (allowed {}..{})", name, s, lo, hi));
+    }
+    Ok(v)
+}
+
+fn parse_i32_range(s: &str, lo: i32, hi: i32, name: &str) -> Result<i32, String> {
+    let v = s.parse::<i32>().map_err(|_| format!("invalid integer `{}`", s))?;
+    if v < lo || v > hi {
+        return Err(format!("invalid {} `{}` (allowed {}..{})", name, s, lo, hi));
+    }
+    Ok(v)
+}
+
 fn apply_env(s: &mut Settings) {
     let mut vars: Vec<(String, String)> = Vec::new();
     for (k, v) in std::env::vars_os() {
         if let (Some(k), Some(v)) = (k.to_str(), v.to_str()) {
-            if k.starts_with("WISP_") {
+            if k.starts_with("VESPER_") {
                 vars.push((k.to_string(), v.to_string()));
             }
         }
@@ -555,10 +612,10 @@ fn apply_env(s: &mut Settings) {
     vars.sort();
     for (k, v) in vars {
         if apply_env_var(s, &k, &v) {
-            if k != "WISP_CONFIG" {
+            if k != "VESPER_CONFIG" {
                 s.env_keys.push(k);
             }
-        } else if !v.is_empty() && k != "WISP_CONFIG" {
+        } else if !v.is_empty() && k != "VESPER_CONFIG" {
             push_warn(s, format!("{}: invalid value `{}`", k, v));
         }
     }
@@ -569,129 +626,132 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
         return false;
     }
     match key {
-        "WISP_FONT" => s.font = Some(value.to_string()),
-        "WISP_FONT_SIZE" => match parse_f32(value) {
+        "VESPER_FONT" => s.font = Some(value.to_string()),
+        "VESPER_FONT_SIZE" => match parse_f32_range(value, 6.0, 96.0, "font_size") {
             Ok(v) => s.font_size = Some(v),
             Err(_) => return false,
         },
-        "WISP_ALPHA" => match parse_f32(value) {
+        "VESPER_ALPHA" => match parse_f32_range(value, 0.1, 1.0, "alpha") {
             Ok(v) => s.alpha = Some(v),
             Err(_) => return false,
         },
-        "WISP_PADDING" => match value.parse::<i32>() {
+        "VESPER_PADDING" => match parse_i32_range(value, 0, 64, "padding") {
             Ok(v) => s.padding = Some(v),
             Err(_) => return false,
         },
-        "WISP_PANE_GAP" => match value.parse::<i32>() {
+        "VESPER_PANE_GAP" => match parse_i32_range(value, 0, 64, "pane_gap") {
             Ok(v) => s.pane_gap = Some(v),
             Err(_) => return false,
         },
-        "WISP_MARGIN" => match value.parse::<i32>() {
+        "VESPER_MARGIN" => match parse_i32_range(value, 0, 64, "margin") {
             Ok(v) => s.margin = Some(v),
             Err(_) => return false,
         },
-        "WISP_SCROLLBACK_KB" => match value.parse::<usize>() {
-            Ok(v) => s.scrollback_kb = Some(v),
-            Err(_) => return false,
+        "VESPER_SCROLLBACK_KB" => match value.parse::<usize>() {
+            Ok(v) if v <= 65536 => s.scrollback_kb = Some(v),
+            _ => return false,
         },
-        "WISP_THEME" => match value.to_ascii_lowercase().as_str() {
+        "VESPER_THEME" => match value.to_ascii_lowercase().as_str() {
             "auto" => s.theme = Some(ThemePref::Auto),
             "dark" => s.theme = Some(ThemePref::Dark),
             "light" => s.theme = Some(ThemePref::Light),
             _ => return false,
         },
-        "WISP_SCALE" => {
+        "VESPER_SCALE" => {
             if value.eq_ignore_ascii_case("auto") {
                 s.scale = Some(None);
             } else {
-                match parse_f32(value) {
+                match parse_f32_range(value, 0.5, 4.0, "scale") {
                     Ok(v) => s.scale = Some(Some(v)),
                     Err(_) => return false,
                 }
             }
         }
-        "WISP_SHELL" => s.shell = Some(value.to_string()),
-        "WISP_FONT_BOLD" => s.font_bold = Some(value.to_string()),
-        "WISP_FONT_ITALIC" => s.font_italic = Some(value.to_string()),
-        "WISP_FONT_BOLD_ITALIC" => s.font_bold_italic = Some(value.to_string()),
-        "WISP_CURSOR_BLINK" => match parse_bool(value) {
+        "VESPER_SHELL" => s.shell = Some(value.to_string()),
+        "VESPER_FONT_BOLD" => s.font_bold = Some(value.to_string()),
+        "VESPER_FONT_ITALIC" => s.font_italic = Some(value.to_string()),
+        "VESPER_FONT_BOLD_ITALIC" => s.font_bold_italic = Some(value.to_string()),
+        "VESPER_CURSOR_BLINK" => match parse_bool(value) {
             Ok(v) => s.cursor_blink = Some(v),
             Err(_) => return false,
         },
-        "WISP_BELL" => match parse_bool(value) {
+        "VESPER_BELL" => match parse_bool(value) {
             Ok(v) => s.bell = Some(v),
             Err(_) => return false,
         },
-        "WISP_SCROLLBAR" => match parse_bool(value) {
+        "VESPER_SCROLLBAR" => match parse_bool(value) {
             Ok(v) => s.scrollbar = Some(v),
             Err(_) => return false,
         },
-        "WISP_CONFIRM_CLOSE" => match parse_bool(value) {
+        "VESPER_CONFIRM_CLOSE" => match parse_bool(value) {
             Ok(v) => s.confirm_close = Some(v),
             Err(_) => return false,
         },
-        "WISP_COPY_ON_SELECT" => match parse_bool(value) {
+        "VESPER_COPY_ON_SELECT" => match parse_bool(value) {
             Ok(v) => s.copy_on_select = Some(v),
             Err(_) => return false,
         },
-        "WISP_OSC52_WRITE" => match parse_bool(value) {
+        "VESPER_OSC52_WRITE" => match parse_bool(value) {
             Ok(v) => s.osc52_write = Some(v),
             Err(_) => return false,
         },
-        "WISP_SEARCH_SCOPE" => match value.to_ascii_lowercase().as_str() {
+        "VESPER_SEARCH_SCOPE" => match value.to_ascii_lowercase().as_str() {
             "pane" | "focused" => s.search_all = Some(false),
             "all" | "all_panes" => s.search_all = Some(true),
             _ => return false,
         },
-        "WISP_COLOR_FG" => match parse_color(value) {
+        "VESPER_COLOR_FG" => match parse_color(value) {
             Some(v) => s.color_fg = Some(v),
             None => return false,
         },
-        "WISP_COLOR_BG" => match parse_color(value) {
+        "VESPER_COLOR_BG" => match parse_color(value) {
             Some(v) => s.color_bg = Some(v),
             None => return false,
         },
-        "WISP_COLOR_CURSOR" => match parse_color(value) {
+        "VESPER_COLOR_CURSOR" => match parse_color(value) {
             Some(v) => s.color_cursor = Some(v),
             None => return false,
         },
-        "WISP_COLOR_SELECTION" => match parse_color(value) {
+        "VESPER_COLOR_SELECTION" => match parse_color(value) {
             Some(v) => s.color_selection = Some(v),
             None => return false,
         },
-        "WISP_WINDOW_WIDTH" => match value.parse::<i32>() {
+        "VESPER_WINDOW_WIDTH" => match parse_i32_range(value, 200, 32768, "window_width") {
             Ok(v) => s.window_width = Some(v),
             Err(_) => return false,
         },
-        "WISP_WINDOW_HEIGHT" => match value.parse::<i32>() {
+        "VESPER_WINDOW_HEIGHT" => match parse_i32_range(value, 100, 32768, "window_height") {
             Ok(v) => s.window_height = Some(v),
             Err(_) => return false,
         },
-        "WISP_GEOMETRY" => {
+        "VESPER_GEOMETRY" => {
             let Some((w, h)) = value.split_once(['x', 'X']) else { return false };
             let (Ok(w), Ok(h)) = (w.trim().parse::<i32>(), h.trim().parse::<i32>()) else { return false };
+            if !(200..=32768).contains(&w) || !(100..=32768).contains(&h) {
+                return false;
+            }
             s.window_width = Some(w);
             s.window_height = Some(h);
         }
-        "WISP_KEY_REPEAT_RATE" => match value.parse::<i32>() {
+        "VESPER_KEY_REPEAT_RATE" => match parse_i32_range(value, 0, 500, "key_repeat_rate") {
             Ok(v) => s.key_repeat_rate = Some(v),
             Err(_) => return false,
         },
-        "WISP_KEY_REPEAT_DELAY" => match value.parse::<i32>() {
+        "VESPER_KEY_REPEAT_DELAY" => match parse_i32_range(value, 0, 10000, "key_repeat_delay") {
             Ok(v) => s.key_repeat_delay = Some(v),
             Err(_) => return false,
         },
-        "WISP_FULLSCREEN" => match parse_bool(value) {
+        "VESPER_FULLSCREEN" => match parse_bool(value) {
             Ok(v) => s.fullscreen = Some(v),
             Err(_) => return false,
         },
-        "WISP_TITLE" => s.title = Some(value.to_string()),
-        "WISP_APP_ID" => s.app_id = Some(value.to_string()),
-        "WISP_SCHEME" => match parse_scheme(value) {
+        "VESPER_TITLE" => s.title = Some(value.to_string()),
+        "VESPER_APP_ID" => s.app_id = Some(value.to_string()),
+        "VESPER_SCHEME" => match parse_scheme(value) {
             Some(v) => s.scheme = Some(v),
             None => return false,
         },
-        _ if key.strip_prefix("WISP_COLOR_").and_then(|n| n.parse::<usize>().ok()).map(|i| i < 16).unwrap_or(false) => {
+        _ if key.strip_prefix("VESPER_COLOR_").and_then(|n| n.parse::<usize>().ok()).map(|i| i < 16).unwrap_or(false) => {
             let idx = key[11..].parse::<usize>().unwrap_or(0);
             match parse_color(value) {
                 Some(v) => s.color_ansi[idx] = Some(v),
@@ -723,10 +783,14 @@ impl Settings {
             if let Some(path) = value {
                 if !std::path::Path::new(path).exists() {
                     let msg = format!("{}: `{}` not found", label, path);
-                    eprintln!("wisp: config: {}", msg);
+                    eprintln!("vesper: config: {}", msg);
                     diagnostics.push(msg);
                 }
             }
+        }
+        for msg in crate::wayland::keybinding_conflict_diagnostics(&self.key_bindings) {
+            eprintln!("vesper: config: {}", msg);
+            diagnostics.push(msg);
         }
         Config {
             font,
@@ -828,24 +892,27 @@ mod tests {
     }
 
     #[test]
-    fn clamps_and_auto_scale() {
+    fn validates_ranges_and_auto_scale() {
         let c = parse("font_size = 999\nalpha = 0\npadding = -5\nscale = auto\nscrollback_kb = 0\n")
             .into_config();
-        assert_eq!(c.font_px, 96.0);
-        assert_eq!(c.alpha, 26);
-        assert_eq!(c.padding, 0);
+        // Out-of-range values are rejected (left at defaults), not clamped.
+        assert_eq!(c.font_px, 18.0);
+        assert_eq!(c.alpha, 235);
+        assert_eq!(c.padding, 8);
         assert!(c.force_scale.is_none());
         assert_eq!(c.scrollback_cap, 0);
+        assert_eq!(c.diagnostics.len(), 3);
+        assert!(c.blocking_errors().len() == 3);
     }
 
     #[test]
     fn env_overrides_file() {
         let mut s = parse("font_size = 14\ntheme = light\nscale = 1.5\npadding = 4\n");
-        assert!(apply_env_var(&mut s, "WISP_FONT_SIZE", "22"));
-        assert!(apply_env_var(&mut s, "WISP_THEME", "dark"));
-        assert!(apply_env_var(&mut s, "WISP_SCALE", "auto"));
-        assert!(apply_env_var(&mut s, "WISP_PADDING", "2"));
-        assert!(!apply_env_var(&mut s, "WISP_PADDING", "oops"));
+        assert!(apply_env_var(&mut s, "VESPER_FONT_SIZE", "22"));
+        assert!(apply_env_var(&mut s, "VESPER_THEME", "dark"));
+        assert!(apply_env_var(&mut s, "VESPER_SCALE", "auto"));
+        assert!(apply_env_var(&mut s, "VESPER_PADDING", "2"));
+        assert!(!apply_env_var(&mut s, "VESPER_PADDING", "oops"));
         let c = s.into_config();
         assert_eq!(c.font_px, 22.0);
         assert_eq!(c.theme, ThemePref::Dark);
@@ -857,11 +924,11 @@ mod tests {
     fn theme_auto_and_env() {
         let mut s = parse("theme = auto\n");
         assert_eq!(s.clone().into_config().theme, ThemePref::Auto);
-        assert!(apply_env_var(&mut s, "WISP_THEME", "light"));
+        assert!(apply_env_var(&mut s, "VESPER_THEME", "light"));
         assert_eq!(s.into_config().theme, ThemePref::Light);
         let mut s = Settings::default();
-        assert!(apply_env_var(&mut s, "WISP_THEME", "auto"));
-        assert!(!apply_env_var(&mut s, "WISP_THEME", "blue"));
+        assert!(apply_env_var(&mut s, "VESPER_THEME", "auto"));
+        assert!(!apply_env_var(&mut s, "VESPER_THEME", "blue"));
         assert_eq!(s.into_config().theme, ThemePref::Auto);
     }
 
@@ -886,12 +953,13 @@ mod extra_tests {
         let c = s.into_config();
         assert_eq!(c.scheme, Scheme::Flexoki);
         assert!(c.key_bindings.iter().any(|(k, v)| k == "new_tab" && v == "alt+n"));
-        assert!(c.key_bindings.iter().any(|(k, _)| k == "bogus_x"));
+        assert!(!c.key_bindings.iter().any(|(k, _)| k == "bogus_x"));
+        assert!(c.diagnostics.iter().any(|d| d.contains("unknown keybinding")));
         assert_eq!(parse_scheme("vscode"), Some(Scheme::Vscode));
         assert_eq!(parse_scheme("kanagawa"), Some(Scheme::Kanso));
         assert_eq!(parse_scheme("nope"), None);
         let mut s = Settings::default();
-        assert!(apply_env_var(&mut s, "WISP_SCHEME", "kanso"));
+        assert!(apply_env_var(&mut s, "VESPER_SCHEME", "kanso"));
         assert_eq!(s.into_config().scheme, Scheme::Kanso);
     }
 
@@ -914,21 +982,25 @@ mod extra_tests {
         assert_eq!(c.color_ansi[1], Some(0xff0000));
         assert_eq!(c.color_fg, Some(0x112233));
         assert!(c.search_all && c.confirm_close);
-        assert_eq!(c.scrollback_cap, 64 * 1024 * 1024);
+        assert_eq!(c.scrollback_cap, 1024 * 1024);
         // Missing font paths are reported as diagnostics, not silently dropped.
         assert!(c.diagnostics.iter().any(|d| d.contains("fonts/My.ttf")));
+        assert!(c.diagnostics.iter().any(|d| d.contains("scrollback_kb")));
+        // Out-of-range value is a blocking config error; missing font is soft.
+        assert!(c.blocking_errors().iter().any(|d| d.contains("scrollback_kb")));
+        assert!(!c.blocking_errors().iter().any(|d| d.contains("fonts/My.ttf")));
 
         let mut s = Settings::default();
         apply_text(&mut s, "bogus = 1\nalpha = nope\n", Path::new("t"));
         let c = s.into_config();
         assert_eq!(c.diagnostics.len(), 2);
-        assert!(!apply_env_var(&mut Settings::default(), "WISP_ALPHA", "nope"));
+        assert!(!apply_env_var(&mut Settings::default(), "VESPER_ALPHA", "nope"));
         assert_eq!(parse_color("rgb:ff/00/80"), Some(0xff0080));
     }
 
     #[test]
     fn save_setting_updates_and_appends_preserving_comments() {
-        let path = std::env::temp_dir().join(format!("wisp-save-test-{}.conf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("vesper-save-test-{}.conf", std::process::id()));
         std::fs::write(&path, "# comment line\ntheme = dark\nkey_new_tab = alt+n\ntheme = auto\n").unwrap();
         save_setting(&path, "theme", "light").unwrap();
         save_setting(&path, "padding", "12").unwrap();
@@ -948,7 +1020,7 @@ mod extra_tests {
 
     #[test]
     fn remove_setting_deletes_key_and_preserves_comments() {
-        let path = std::env::temp_dir().join(format!("wisp-remove-test-{}.conf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("vesper-remove-test-{}.conf", std::process::id()));
         let _ = std::fs::remove_file(&path);
         std::fs::write(&path, "# c\ntheme = light\ntitle = x\ntheme = dark\n").unwrap();
         remove_setting(&path, "theme").unwrap();
@@ -968,15 +1040,15 @@ mod extra_tests {
         assert_eq!(c.pane_gap, 8);
         assert_eq!(c.margin, 12);
         let mut s = Settings::default();
-        assert!(apply_env_var(&mut s, "WISP_PANE_GAP", "4"));
-        assert!(apply_env_var(&mut s, "WISP_MARGIN", "16"));
-        assert!(apply_env_var(&mut s, "WISP_COPY_ON_SELECT", "false"));
+        assert!(apply_env_var(&mut s, "VESPER_PANE_GAP", "4"));
+        assert!(apply_env_var(&mut s, "VESPER_MARGIN", "16"));
+        assert!(apply_env_var(&mut s, "VESPER_COPY_ON_SELECT", "false"));
         assert!(!s.clone().into_config().copy_on_select);
         let mut s2 = Settings::default();
         apply_text(&mut s2, "copy_on_select = false\n", Path::new("t"));
         assert!(!s2.into_config().copy_on_select);
         let mut s3 = Settings::default();
-        assert!(apply_env_var(&mut s3, "WISP_OSC52_WRITE", "false"));
+        assert!(apply_env_var(&mut s3, "VESPER_OSC52_WRITE", "false"));
         let c3 = s3.into_config();
         assert!(!c3.osc52_write);
         let mut s4 = Settings::default();

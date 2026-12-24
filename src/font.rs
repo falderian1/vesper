@@ -120,7 +120,7 @@ impl FontSet {
         };
         if fs.ensure_face(STYLE_REGULAR).is_none() {
             if let Some(custom) = font.filter(|s| !s.is_empty()) {
-                eprintln!("wisp: font: cannot load configured font `{}`; falling back to default search", custom);
+                eprintln!("vesper: font: cannot load configured font `{}`; falling back to default search", custom);
                 fs.paths = resolve_paths(None, None, None, None);
                 if fs.paths[0].is_none() {
                     return None;
@@ -738,7 +738,7 @@ fn resolve_paths(
                             out[i + 1] = Some(e.to_string());
                             continue;
                         }
-                        eprintln!("wisp: font: configured style font `{}` not found", e);
+                        eprintln!("vesper: font: configured style font `{}` not found", e);
                     }
                     let desired = ["Bold", "Italic", "BoldItalic"][i];
                     let candidate = if custom.contains("Regular") {
@@ -757,12 +757,12 @@ fn resolve_paths(
                 }
                 for (i, label) in ["bold", "italic", "bold-italic"].iter().enumerate() {
                     if out[i + 1].is_none() {
-                        eprintln!("wisp: font: no {} face found for `{}`; using synthetic style", label, custom);
+                        eprintln!("vesper: font: no {} face found for `{}`; using synthetic style", label, custom);
                     }
                 }
                 return out;
             }
-            eprintln!("wisp: font: configured font `{}` not found; falling back to default search", custom);
+            eprintln!("vesper: font: configured font `{}` not found; falling back to default search", custom);
         }
     }
     let files = all_font_files();

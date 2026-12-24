@@ -815,7 +815,7 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 }
             }
         }
-        // wisp graphics placements: decode once per frame, draw once in z-order.
+        // vesper graphics placements: decode once per frame, draw once in z-order.
         if !term.images.is_empty() {
             let mut imgs: Vec<&crate::term::ImagePlacement> = term.images.iter().collect();
             imgs.sort_by_key(|img| img.z);

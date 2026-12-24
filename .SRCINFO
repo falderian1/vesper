@@ -1,8 +1,8 @@
-pkgbase = wisp
+pkgbase = vesper
 	pkgdesc = Lightweight Wayland-native terminal emulator in Rust
 	pkgver = 0.2.0
 	pkgrel = 1
-	url = https://codeberg.org/falderian/wisp
+	url = https://codeberg.org/falderian/vesper
 	arch = x86_64
 	arch = aarch64
 	license = MIT
@@ -15,4 +15,4 @@ pkgbase = wisp
 	options = !lto
 	options = !debug
 
-pkgname = wisp
+pkgname = vesper

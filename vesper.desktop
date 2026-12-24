@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=wisp
+Name=vesper
 Comment=Lightweight Wayland-native terminal emulator
-Exec=wisp
-TryExec=wisp
-Icon=wisp
+Exec=vesper
+TryExec=vesper
+Icon=vesper
 Terminal=false
 Categories=System;TerminalEmulator;
 Keywords=shell;prompt;command;commandline;terminal;wayland;

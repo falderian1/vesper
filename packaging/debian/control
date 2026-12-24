@@ -1,0 +1,17 @@
+Source: vesper
+Section: x11
+Priority: optional
+Maintainer: vesper maintainers <vesper@localhost>
+Build-Depends: debhelper-compat (= 13), cargo, rustc, libxkbcommon-dev, libncurses-dev
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://codeberg.org/falderian/vesper
+
+Package: vesper
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, ncurses-base
+Recommends: xdg-utils
+Description: lightweight Wayland-native terminal emulator in Rust
+ Wayland-only terminal emulator with tabs, split panes, search, keyboard copy
+ mode, smart selection, URL hints, themes and low memory use. Software rendering
+ via wl_shm; no winit, smithay-client-toolkit or X11 dependencies.

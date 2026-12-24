@@ -5,7 +5,7 @@
 #   # or:
 #   yay -Bi .
 
-pkgname=wisp
+pkgname=vesper
 _root="${startdir:-$PWD}"
 pkgver=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$_root/Cargo.toml" | head -n 1)
 if [[ -z $pkgver ]]; then
@@ -15,7 +15,7 @@ fi
 pkgrel=1
 pkgdesc="Lightweight Wayland-native terminal emulator in Rust"
 arch=('x86_64' 'aarch64')
-url="https://codeberg.org/falderian/wisp"
+url="https://codeberg.org/falderian/vesper"
 license=('MIT')
 depends=('libxkbcommon' 'glibc' 'gcc-libs' 'ncurses')
 makedepends=('rust' 'ncurses')
@@ -41,13 +41,13 @@ check() {
 
 package() {
   cd "$_root"
-  install -Dm755 "target/release/wisp" "$pkgdir/usr/bin/wisp"
-  install -Dm644 "wisp.desktop" "$pkgdir/usr/share/applications/wisp.desktop"
-  install -Dm644 "icons/wisp.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/wisp.svg"
-  install -Dm644 "config.example" "$pkgdir/usr/share/doc/wisp/config.example"
-  install -Dm644 "wisp.1" "$pkgdir/usr/share/man/man1/wisp.1"
-  sed -i "s/\"wisp [^\"]*\"/\"wisp $pkgver\"/" "$pkgdir/usr/share/man/man1/wisp.1"
+  install -Dm755 "target/release/vesper" "$pkgdir/usr/bin/vesper"
+  install -Dm644 "vesper.desktop" "$pkgdir/usr/share/applications/vesper.desktop"
+  install -Dm644 "icons/vesper.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/vesper.svg"
+  install -Dm644 "config.example" "$pkgdir/usr/share/doc/vesper/config.example"
+  install -Dm644 "vesper.1" "$pkgdir/usr/share/man/man1/vesper.1"
+  sed -i "s/\"vesper [^\"]*\"/\"vesper $pkgver\"/" "$pkgdir/usr/share/man/man1/vesper.1"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 "wisp.ti" "$pkgdir/usr/share/doc/wisp/wisp.ti"
-  tic -x -o "$pkgdir/usr/share/terminfo" "wisp.ti"
+  install -Dm644 "vesper.ti" "$pkgdir/usr/share/doc/vesper/vesper.ti"
+  tic -x -o "$pkgdir/usr/share/terminfo" "vesper.ti"
 }

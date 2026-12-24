@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Vesper</title>
+  <defs>
+    <linearGradient id="bg" x1="40" y1="18" x2="224" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#152a42"/>
+      <stop offset="0.55" stop-color="#0a1525"/>
+      <stop offset="1" stop-color="#05080f"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="140" cy="112" r="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#67e8f9" stop-opacity="0.26"/>
+      <stop offset="0.52" stop-color="#6366f1" stop-opacity="0.11"/>
+      <stop offset="1" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="flame" x1="94" y1="196" x2="176" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="0.42" stop-color="#38bdf8"/>
+      <stop offset="0.76" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#c4b5fd"/>
+    </linearGradient>
+    <linearGradient id="core" x1="118" y1="190" x2="164" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ccfbf1"/>
+      <stop offset="0.55" stop-color="#e0f2fe"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#halo)"/>
+  <rect x="9" y="9" width="238" height="238" rx="57" fill="none"
+        stroke="#ffffff" stroke-opacity="0.11" stroke-width="2"/>
+
+  <g>
+    <path d="M149 39 C 160 67 193 87 193 128 C 193 167 163 197 125 197
+             C 86 197 58 169 58 135 C 58 107 76 84 98 66
+             C 92 87 99 106 114 111 C 131 116 144 104 149 84
+             C 153 67 146 52 149 39 Z" fill="url(#flame)"/>
+    <path d="M128 115 C 139 130 159 139 161 159 C 163 179 146 191 125 191
+             C 103 191 90 178 93 159 C 96 142 111 132 116 117
+             C 120 127 125 125 128 115 Z" fill="url(#core)" opacity="0.92"/>
+  </g>
+</svg>
