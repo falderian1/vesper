@@ -72,7 +72,8 @@ Optional: `zxdg_decoration_manager_v1` (SSD negotiation), `wp_viewporter`,
 `wp_fractional_scale_manager_v1`, `wp_cursor_shape_manager_v1`, `wl_region` (opaque
 region), `wl_output` (per-output integer scale fallback), `wl_data_manager` data source
 for drag-out, `zwp_primary_selection_device_manager_v1`, `zwp_text_input_manager_v3`
-(IME), `zwp_pointer_gestures_v1` (swipe tabs/scroll, pinch font zoom). Blur not used.
+(IME), `zwp_pointer_gestures_v1` (swipe tabs/scroll, pinch font zoom),
+`ext_background_effect_manager_v1` (blur behind translucent surface when offered).
 
 ## Module map (actual files)
 
@@ -140,7 +141,10 @@ the only one is busy) instead of waiting for a release before committing; the se
 buffer is trimmed after ~250 ms idle to keep idle RSS at one buffer. Stale-size buffers
 are destroyed on release. The active frame is rasterized into a shm buffer and compared
 row-by-row against per-row hashes of the previous committed frame; damage_buffer covers
-the changed row spans, falling back to the full frame on first draw/resize. No full-frame
+the changed row spans, falling back to the full frame on first draw/resize. Partial
+repaints skip the full-frame hash: damage comes from the repainted row bands (hashes
+refreshed inside bands only), the last committed buffer is reused when free, and
+signature/changed-row vectors are recycled App-owned scratch. No full-frame
 shadow copy is retained. Panes with DEC 2026
 synchronized output skip their content updates for up to 1.5 s (other panes/UI keep
 drawing), then force a draw and clear the mode; focus/tab changes reset it. URL hint mode
@@ -236,11 +240,19 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
 
 1. Fullscreen 1080p trimmed idle RSS is 11.4-11.7 MiB in the headless 1920x1080 mock
    (target <= 12 MiB met); cursor blink/active frames still transiently rotate a second
-   shm buffer (HWM ~23.9 MiB), and fractional scale multiplies the buffer cost.
-2. Per-output transform is applied via surface buffer transform; single logical scale is shared.
+   shm buffer (HWM ~23.9 MiB), and fractional scale multiplies the buffer cost. Blink
+   flips are cheap: the previous frame is reused and only cursor/blink rows repaint
+   (`blink_pending` partial draw, full-draw fallback on any other change). Plain
+   frames likewise repaint only rows whose signature changed (cells + theme/
+   palette/query colors + cursor + blink state, per pane): full-screen TUIs
+   that redraw the whole screen per keystroke skip shaping/blitting unchanged rows.
+   `ligatures = false` skips rustybuzz shaping entirely (per-cell glyphs).
+2. Per-output transform is applied via surface buffer transform. Integer scale follows
+   the most recently entered output; fractional scale is compositor-driven per surface.
 3. Color bitmap emoji (Noto Color Emoji), sixel/basic kitty PNG graphics, and grapheme
-   clusters (combining/ZWJ/emoji modifiers/regional indicators) are supported; arbitrary
-   Unicode segmentation edge cases remain approximate; alt screen is clipped instead of
+   clusters (combining/ZWJ/emoji modifiers/regional indicators, Indic virama conjuncts)
+   are supported; arbitrary Unicode segmentation edge cases remain approximate; alt
+   screen is clipped instead of
    reflowed. IME uses text-input-v3 when offered, inline preedit at cursor. Touchpad
    swipe/pinch gestures use `pointer-gestures-v1` when offered; horizontal wheel reporting
    and vertical/horizontal swipe actions are line-based.

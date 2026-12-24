@@ -17,12 +17,18 @@ Possible / QoL / nice-to-have work. Effort: `S` < 1 day, `M` 1-4 days,
 - **Packaging** — Arch `PKGBUILD`, RPM spec, Debian packaging recipe, man page,
   terminfo, desktop file and icon.
 - **Footprint** — memory trimming only after idle; reflow buffer reuse.
+- **Cheap blink** — blink flips reuse the previous frame and repaint only
+  cursor/blink rows; background blur via `ext-background-effect-v1` when
+  the compositor offers it and alpha < 255; fish OSC 133 prompt marks.
+- **Dirty-row repaint** — per-pane row signatures (cells, theme/palette,
+  cursor, blink) repaint only changed rows on plain frames; damage from
+  known bands (no full-frame pixel hash on partials), last-committed
+  buffer reused when free, scratch vectors recycled; `ligatures =
+  false` fast path; minimal-resource profile in `config.example`.
 
 ## Later (months)
 
 - Text: full grapheme cluster storage (ZWJ emoji), color bitmap emoji
-- Rendering: cursor-only blink redraw, dirty row cache across frames
-- Visual: background blur via ext-background-effect-v1 when compositor offers
 - Mouse: horizontal wheel gestures beyond line/axis reporting
 - Shell: OSC 133 prompt marks, exits and remote prompt navigation refinements
 
@@ -49,5 +55,5 @@ config scripting language.
 ## Rough sizing snapshot
 
 - Quick wins (S): packaging polish, mouse gesture refinements.
-- Medium (M): dirty-row cache, kitty graphics extensions.
+- Medium (M): kitty graphics extensions.
 - Large (L): full grapheme storage, daemon/server mode, kitty exclusives, GPU backend.

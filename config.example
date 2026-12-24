@@ -56,9 +56,11 @@
 
 # Cursor blink, audible/visual bell, scrollbar gutter, window close confirmation,
 # copy non-empty selections to clipboard automatically, allow OSC 52 clipboard writes.
-# Defaults: cursor_blink=true, bell=true, scrollbar=true, confirm_close=false,
-# copy_on_select=false, osc52_write=true.
+# ligatures=false skips rustybuzz shaping (per-cell glyphs: less CPU, no ligatures).
+# Defaults: cursor_blink=true, ligatures=true, bell=true, scrollbar=true,
+# confirm_close=false, copy_on_select=false, osc52_write=true.
 # cursor_blink = true
+# ligatures = true
 # bell = true
 # scrollbar = true
 # confirm_close = false
@@ -104,3 +106,16 @@
 
 # Shell override. Precedence: VESPER_SHELL > shell here > $SHELL > /bin/sh.
 # shell = /bin/bash
+
+# --- Minimal-resource profile (any full-screen TUI workload) ---
+# Editors, pagers, tmux/htop and shells redraw most of the screen per
+# keystroke/output burst; the row-signature cache repaints only changed
+# rows, and these settings remove the rest of the avoidable per-frame
+# work: no shaping, no blink wakeups, opaque surface (compositor fast
+# path), no scrollbar gutter, small scrollback.
+# alpha = 1.0
+# ligatures = false
+# cursor_blink = false
+# scrollbar = false
+# bell = false
+# scrollback_kb = 256

@@ -49,7 +49,13 @@ impl Pty {
         let term_c = CString::new(term_name).unwrap();
         let bash = base == "bash";
         let zsh = base == "zsh";
+        let fish = base == "fish";
         let zdot_dir = if zsh { setup_zsh_integration() } else { None };
+        let fish_init_c = if fish && command.is_none() {
+            CString::new(fish_init_command()).ok()
+        } else {
+            None
+        };
 
         let mut ws = WinSize {
             ws_row: rows.max(1),
@@ -115,6 +121,10 @@ impl Pty {
                 if let Some(cmd) = &cmd_c {
                     let flag = CString::new("-c").unwrap();
                     let args = [base_c.as_ptr(), flag.as_ptr(), cmd.as_ptr(), ptr::null()];
+                    libc::execvp(shell_c.as_ptr(), args.as_ptr());
+                } else if let Some(init) = &fish_init_c {
+                    let flag = CString::new("-C").unwrap();
+                    let args = [argv0_c.as_ptr(), flag.as_ptr(), init.as_ptr(), ptr::null()];
                     libc::execvp(shell_c.as_ptr(), args.as_ptr());
                 } else {
                     let args = [argv0_c.as_ptr(), ptr::null()];
@@ -237,6 +247,14 @@ fn terminfo_has(name: &str) -> bool {
     }
     let prefix = name.chars().next().map(|c| c.to_string()).unwrap_or_default();
     dirs.iter().any(|d| d.join(&prefix).join(name).is_file() || d.join(name).is_file())
+}
+
+/// Fish OSC 133 prompt marks, injected via `fish -C` at spawn.
+const FISH_INIT: &str = "function __vesper_prompt --on-event fish_prompt; \
+printf '\\033]133;D;%s\\007\\033]133;A\\007' $status; end";
+
+fn fish_init_command() -> &'static str {
+    FISH_INIT
 }
 
 fn setup_zsh_integration() -> Option<String> {
@@ -380,6 +398,14 @@ impl Pty {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn fish_init_emits_osc133_prompt_marks() {
+        let init = fish_init_command();
+        assert!(init.contains("fish_prompt"));
+        assert!(init.contains("133;D"));
+        assert!(init.contains("133;A"));
+    }
 
     #[test]
     fn pty_spawn_command_and_eof() {

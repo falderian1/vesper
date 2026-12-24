@@ -232,7 +232,8 @@ Precedence: `VESPER_*` environment variables > config file > defaults.
 - `VESPER_SCHEME` — `default`, `flexoki`, `vscode`, or `kanso` color scheme.
 - `VESPER_COLOR_FG`, `VESPER_COLOR_BG`, `VESPER_COLOR_CURSOR`, `VESPER_COLOR_SELECTION`,
   `VESPER_COLOR_0`..`VESPER_COLOR_15` — color overrides (same formats as config).
-- `VESPER_CURSOR_BLINK`, `VESPER_BELL`, `VESPER_SCROLLBAR`, `VESPER_CONFIRM_CLOSE`,
+- `VESPER_CURSOR_BLINK`, `VESPER_LIGATURES` (false skips rustybuzz shaping),
+  `VESPER_BELL`, `VESPER_SCROLLBAR`, `VESPER_CONFIRM_CLOSE`,
   `VESPER_COPY_ON_SELECT`, `VESPER_OSC52_WRITE` — booleans (`true`/`false`);
   `VESPER_SEARCH_SCOPE` — `pane`/`all`.
 - `VESPER_WINDOW_WIDTH`, `VESPER_WINDOW_HEIGHT`, `VESPER_GEOMETRY` (`WxH`), `VESPER_FULLSCREEN`,

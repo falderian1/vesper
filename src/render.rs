@@ -286,6 +286,7 @@ pub struct Renderer {
     pub theme: Theme,
     pub scheme: Scheme,
     pub overrides: Overrides,
+    pub ligatures: bool,
     shapes: HashMap<ShapeKey, Rc<Shaped>>,
     image_cache: HashMap<(usize, usize), Rc<DecodedImage>>,
 }
@@ -347,6 +348,7 @@ impl Renderer {
             theme: Theme::new(alpha, dark),
             scheme: Scheme::Default,
             overrides: Overrides::default(),
+            ligatures: true,
             shapes: HashMap::new(),
             image_cache: HashMap::new(),
         }
@@ -357,7 +359,7 @@ impl Renderer {
     #[cfg(test)]
     pub fn new(px: f32, alpha: u8, dark: bool, font: Option<&str>) -> Option<Renderer> {
         let fonts = FontSet::new(px, 1.0, font)?;
-        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, overrides: Overrides::default(), shapes: HashMap::new(), image_cache: HashMap::new() })
+        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, overrides: Overrides::default(), ligatures: true, shapes: HashMap::new(), image_cache: HashMap::new() })
     }
 
     pub fn new_with_config(cfg: &Config, dark: bool) -> Option<Renderer> {
@@ -380,6 +382,7 @@ impl Renderer {
                 selection: cfg.color_selection,
                 ansi: cfg.color_ansi,
             },
+            ligatures: cfg.ligatures,
             shapes: HashMap::new(),
             image_cache: HashMap::new(),
         };
@@ -570,7 +573,16 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
     }
 
 /// Render one pane's terminal into the buffer. `pane` is the pixel rect of the pane.
-    pub fn render_pane(&mut self, buf: &mut [u32], bw: usize, bh: usize, pane: Rect, term: &Terminal, view: &View) {
+    pub fn render_pane(
+        &mut self,
+        buf: &mut [u32],
+        bw: usize,
+        bh: usize,
+        pane: Rect,
+        term: &Terminal,
+        view: &View,
+        only_rows: Option<&[usize]>,
+    ) {
         let (cw, chh) = (self.fonts.cell_w as i32, self.fonts.cell_h as i32);
         if pane.w <= 0 || pane.h <= 0 || cw <= 0 || chh <= 0 {
             return;
@@ -587,8 +599,12 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
         let selection_color = self.theme.selection;
         let dpi = self.fonts.dpi.max(1.0);
         let thick = dpi.round().max(1.0) as i32;
-        // Pane base background with configured alpha.
-        fill_rect(buf, bw, bh, clip, pane, bg_default, self.theme.alpha);
+        // Pane base background with configured alpha. Skipped in partial
+        // (blink-only) mode: the caller pre-filled buf from the last frame,
+        // and only the listed rows are repainted.
+        if only_rows.is_none() {
+            fill_rect(buf, bw, bh, clip, pane, bg_default, self.theme.alpha);
+        }
 
         let sb = term.scrollback.len();
         let cursor = term.cursor();
@@ -598,6 +614,12 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
         let base_bg_alpha = self.theme.alpha;
 
         for y in 0..rows {
+            // Partial mode: only_rows is a sorted list of visible row indices.
+            if let Some(only) = only_rows {
+                if only.binary_search(&y).is_err() {
+                    continue;
+                }
+            }
             let line_idx_signed = sb as isize - view.scroll_offset as isize + y as isize;
             if line_idx_signed < 0 {
                 continue;
@@ -759,7 +781,18 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                     }
                 }
 
-                if rx - run_start >= 2 {
+                if rx - run_start >= 2 && !self.ligatures {
+                    // Fast path: per-cell glyph blits, no rustybuzz shaping.
+                    // Run gathering already ensured one style/fg for the run.
+                    for cx in run_start..rx {
+                        let c = line[cx];
+                        let rch = c.ch();
+                        if rch.is_whitespace() {
+                            continue;
+                        }
+                        self.draw_cell_cluster(buf, bw, bh, clip, pane.x + cx as i32 * cw, row_y, baseline_y, &rch.to_string(), style, fg_rgb, false, dpi);
+                    }
+                } else if rx - run_start >= 2 {
                     let shaped = self.shape(style, &run_text);
                     let synth = self.fonts.synthetic(style);
                     let cw_i = cw as i32;
@@ -816,7 +849,9 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
             }
         }
         // vesper graphics placements: decode once per frame, draw once in z-order.
-        if !term.images.is_empty() {
+        // Skipped in partial mode: placements are multi-row and unchanged
+        // since the copied frame.
+        if only_rows.is_none() && !term.images.is_empty() {
             let mut imgs: Vec<&crate::term::ImagePlacement> = term.images.iter().collect();
             imgs.sort_by_key(|img| img.z);
             let top_line = sb.saturating_sub(view.scroll_offset.min(sb));
@@ -1082,7 +1117,7 @@ mod tests {
             blink_on: true,
         };
         let pane = Rect::new(0, 0, bw as i32, bh as i32);
-        r.render_pane(&mut buf, bw, bh, pane, &term, &view);
+        r.render_pane(&mut buf, bw, bh, pane, &term, &view, None);
         draw_border(&mut buf, bw, bh, pane, Rect::new(0, 0, bw as i32, bh as i32), 0x61afef, 2);
         let mut hash: u64 = 0xcbf29ce484222325;
         for &px in &buf {
@@ -1090,6 +1125,55 @@ mod tests {
             hash = hash.wrapping_mul(0x100000001b3);
         }
         assert_eq!(hash, 16055529433019686800);
+    }
+
+    #[test]
+    fn partial_rows_match_full_render_on_blink_toggle() {
+        let (cw, ch) = (8usize, 16usize);
+        let (cols, rows) = (24usize, 4usize);
+        let (bw, bh) = (cw * cols, ch * rows);
+        let mut r = Renderer::with_test_font(cw, ch, 12, 235, true);
+        let mut term = Terminal::new(cols, rows, 4096);
+        let mut p = vte::Parser::new();
+        term.feed(&mut p, b"ab\x1b[5mX\x1b[0m\r\ncd");
+        let pane = Rect::new(0, 0, bw as i32, bh as i32);
+        let view_on = View {
+            cursor_on: true,
+            scroll_offset: 0,
+            selection: None,
+            cursor_style: 0,
+            blink_on: true,
+        };
+        let mut buf_on = vec![0u32; bw * bh];
+        r.render_pane(&mut buf_on, bw, bh, pane, &term, &view_on, None);
+
+        let view_off = View { blink_on: false, ..view_on };
+        let mut buf_full = vec![0u32; bw * bh];
+        r.render_pane(&mut buf_full, bw, bh, pane, &term, &view_off, None);
+
+        // Blink-only redraw: start from the previous frame, repaint only
+        // the blink row (0) and the cursor row (1).
+        let mut buf_part = buf_on.clone();
+        r.render_pane(&mut buf_part, bw, bh, pane, &term, &view_off, Some(&[0, 1]));
+        assert_eq!(buf_part, buf_full);
+    }
+
+    #[test]
+    fn ligatures_off_fast_path_still_draws_runs() {
+        let (cw, ch) = (8usize, 16usize);
+        let (cols, rows) = (24usize, 4usize);
+        let (bw, bh) = (cw * cols, ch * rows);
+        let mut r = Renderer::with_test_font(cw, ch, 12, 255, true);
+        r.ligatures = false;
+        let mut term = Terminal::new(cols, rows, 4096);
+        let mut p = vte::Parser::new();
+        term.feed(&mut p, b"abcdefghij");
+        let pane = Rect::new(0, 0, bw as i32, bh as i32);
+        let view = View { cursor_on: false, ..Default::default() };
+        let mut buf = vec![0u32; bw * bh];
+        r.render_pane(&mut buf, bw, bh, pane, &term, &view, None);
+        // Not a uniform background: the run was drawn cell by cell.
+        assert!(buf.iter().any(|&px| px != buf[0]));
     }
 
     #[test]

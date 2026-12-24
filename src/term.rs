@@ -918,6 +918,14 @@ impl Terminal {
         cell.ch().to_string()
     }
 
+    /// Cluster text by reference, for hashing without allocating.
+    pub fn cluster_str(&self, cell: &Cell) -> Option<&str> {
+        if cell.cluster == 0 {
+            return None;
+        }
+        self.clusters.get(cell.cluster as usize - 1).map(|s| s.as_str())
+    }
+
     pub fn link_at(&self, line: usize, col: usize) -> Option<&str> {
         let cells = self.line_cells(line)?;
         let id = cells.get(col)?.link;
@@ -1162,6 +1170,7 @@ impl Terminal {
         // ZWJ sequence continuation: append to the previous cell's cluster.
         if let Some(prev) = self.prev_cluster() {
             let join = prev.ends_with('\u{200D}')
+                || prev.chars().last().map(is_virama).unwrap_or(false)
                 || matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
                 || (is_regional_indicator(c) && prev.chars().count() == 1 && prev.chars().next().map(is_regional_indicator).unwrap_or(false));
             if join {
@@ -2836,6 +2845,31 @@ fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
+/// Indic virama/linker marks: a consonant following one joins the previous
+/// cell's cluster (conjunct), instead of starting a new cell.
+fn is_virama(c: char) -> bool {
+    matches!(
+        c,
+        '\u{094D}' // Devanagari
+            | '\u{09CD}' // Bengali
+            | '\u{0A4D}' // Gurmukhi
+            | '\u{0ACD}' // Gujarati
+            | '\u{0B4D}' // Oriya
+            | '\u{0BCD}' // Tamil
+            | '\u{0C4D}' // Telugu
+            | '\u{0CCD}' // Kannada
+            | '\u{0D4D}' // Malayalam
+            | '\u{0F84}' // Tibetan halanta
+            | '\u{11046}' // Brahmi virama
+            | '\u{11133}' // Chakma virama
+            | '\u{111C0}' // Sharada virama
+            | '\u{11241}' // Grantha virama
+            | '\u{11722}' // Ahom virama
+            | '\u{1BAA}' // Balinese adeg adeg
+            | '\u{A98B}' // Javanese pangkon
+    )
+}
+
 fn compose_mark(base: char, mark: char) -> Option<char> {
     let lower = base.to_ascii_lowercase();
     let pairs: &[(char, char)] = match mark {
@@ -3252,6 +3286,13 @@ mod extra_tests {
         let (mut t, mut p) = term(1, 3);
         run(&mut t, &mut p, "a\u{301}");
         assert_eq!(t.line_cells(0).unwrap()[0].ch(), 'á');
+
+        // Indic conjunct: consonant after a virama joins the previous cell.
+        let (mut t, mut p) = term(4, 2);
+        run(&mut t, &mut p, "\u{915}\u{94D}\u{937}");
+        assert_eq!(t.cursor(), (1, 0));
+        let cell = t.line_cells(0).unwrap()[0];
+        assert_eq!(t.cluster_text(&cell), "\u{915}\u{94D}\u{937}");
     }
 
     #[test]

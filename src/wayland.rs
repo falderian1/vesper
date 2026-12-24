@@ -6,7 +6,7 @@ use crate::pty::{self, Pty};
 use crate::render::{self, Rect, Renderer, Selection, View};
 use crate::smart::{self, TokenKind};
 use crate::syscolor::{self, ColorScheme};
-use crate::term::Terminal;
+use crate::term::{Terminal, A_BLINK};
 use crate::util::{editor_available, proc_cwd, shell_quote, split_command_args, uri_to_path};
 use crate::url::UrlSpan;
 use std::collections::HashMap;
@@ -42,6 +42,9 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+};
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
@@ -914,6 +917,11 @@ pub struct App {
     last_committed: Option<u64>,
     row_hashes: Vec<u64>,
     needs_render: bool,
+    blink_pending: bool,
+    pane_sigs: HashMap<u64, Vec<u64>>,
+    sigs_scratch: HashMap<u64, Vec<u64>>,
+    changed_buf: HashMap<u64, Vec<usize>>,
+    frame_clean: bool,
     running: bool,
     // Seat
     seat: Option<wl_seat::WlSeat>,
@@ -954,6 +962,8 @@ pub struct App {
     primary_dirty: bool,
     // HiDPI / fractional scale
     _frac_scale_obj: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
+    _bg_mgr: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+    _bg_effect: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     force_scale: Option<f32>,
     use_viewport_scale: bool,
     viewport: Option<wp_viewport::WpViewport>,
@@ -1078,6 +1088,71 @@ fn swipe_action(dx: f64, dy: f64) -> Option<SwipeAction> {
         }
     }
     None
+}
+
+/// Scale of the most recently entered output that has a known scale.
+fn latest_scale<K: Eq + std::hash::Hash>(
+    entered: &[K],
+    scales: &HashMap<K, i32>,
+) -> Option<i32> {
+    entered.iter().rev().find_map(|id| scales.get(id).copied())
+}
+
+fn sig_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100000001b3)
+}
+
+fn hash_row(p: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &px in p {
+        h ^= px as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn palette_sig(term: &Terminal) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for o in term.palette_override {
+        h = sig_mix(h, o.map(|c| c as u64 + 1).unwrap_or(0));
+    }
+    h
+}
+
+/// Signature of one visible row: its cells under the given base
+/// (theme/palette/query colors/visible cols), absolute history line,
+/// blink state for blink rows, and cursor placement when shown.
+fn row_sig(term: &Terminal, abs_line: usize, y: usize, base: u64, cursor_on: bool, blink_on: bool) -> u64 {
+    let mut h = sig_mix(0xcbf29ce484222325, base);
+    h = sig_mix(h, abs_line as u64);
+    let mut has_blink = false;
+    if let Some(line) = term.line_cells(abs_line) {
+        for c in line {
+            h = sig_mix(h, c.ch_attrs as u64);
+            h = sig_mix(h, c.fg as u64);
+            h = sig_mix(h, c.bg as u64);
+            h = sig_mix(h, (c.link != 0) as u64);
+            if c.attrs() & A_BLINK != 0 {
+                has_blink = true;
+            }
+            if let Some(s) = term.cluster_str(c) {
+                for b in s.bytes() {
+                    h = sig_mix(h, b as u64);
+                }
+            }
+        }
+    }
+    if has_blink {
+        h = sig_mix(h, blink_on as u64 + 2);
+    }
+    if cursor_on && term.cursor_visible {
+        let (cx, cy) = term.cursor();
+        if cy == y {
+            h = sig_mix(h, cx as u64 + 10);
+            h = sig_mix(h, term.cursor_shape() as u64 + 20);
+        }
+    }
+    h
 }
 
 /// Map the final relative pinch scale to a font pixel delta (0 = no zoom).
@@ -1687,6 +1762,20 @@ impl App {
         Rect::new(c.x, c.y, (c.w - g).max(0), c.h)
     }
 
+    /// Ask the compositor to blur behind the surface when translucent,
+    /// via ext-background-effect-v1. NULL region removes the effect.
+    fn update_background_blur(&self) {
+        let Some(effect) = &self._bg_effect else { return };
+        if self.renderer.theme.alpha < 255 && self.width > 0 && self.height > 0 {
+            let region = self._compositor.create_region(&self.qh, ());
+            region.add(0, 0, self.width, self.height);
+            effect.set_blur_region(Some(&region));
+            region.destroy();
+        } else {
+            effect.set_blur_region(None);
+        }
+    }
+
     fn update_opaque_region(&self, bw: i32, bh: i32) {
         if self.renderer.theme.alpha == 255 && bw > 0 && bh > 0 {
             let region = self._compositor.create_region(&self.qh, ());
@@ -1734,6 +1823,9 @@ impl App {
             self.surface.set_buffer_scale(self.scale.round().max(1.0) as i32);
         }
         self.update_opaque_region(bw, bh);
+        self.update_background_blur();
+        self.pane_sigs.clear();
+        self.frame_clean = false;
         self.needs_render = true;
     }
 
@@ -2665,15 +2757,8 @@ impl App {
         if self.use_viewport_scale {
             return;
         }
-        let scale = if self.entered_outputs.is_empty() {
-            self.output_scale
-        } else {
-            self.entered_outputs
-                .iter()
-                .filter_map(|id| self.output_scales.get(id).copied())
-                .max()
-                .unwrap_or(self.output_scale)
-        };
+        let scale = latest_scale(&self.entered_outputs, &self.output_scales)
+            .unwrap_or(self.output_scale);
         self.set_scale(scale.max(1) as f32);
         self.update_output_transform();
     }
@@ -3009,6 +3094,40 @@ impl App {
         self.renderer.draw_ui_text(pixels, bw, bh, r, self.px(4), base, &short, 0, fg);
     }
 
+    /// Rows that change when only the blink state flips: the focused
+    /// cursor row plus rows holding blink-attribute cells, per pane.
+    fn blink_rows(&self, rects: &[(u64, Rect)], focus: u64) -> HashMap<u64, Vec<usize>> {
+        let chh = (self.renderer.fonts.cell_h as i32).max(1);
+        let mut out: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (id, rect) in rects {
+            let Some(p) = self.panes.get(id) else { continue };
+            let inner = self.inner_rect(*rect);
+            let vis_rows = ((inner.h / chh).max(0) as usize).min(p.term.rows());
+            let sb = p.term.scrollback.len();
+            let top = sb.saturating_sub(p.scroll_offset.min(sb));
+            let mut rows: Vec<usize> = Vec::new();
+            if *id == focus && p.scroll_offset == 0 && p.term.cursor_visible {
+                rows.push(p.term.cursor().1);
+            }
+            for y in 0..vis_rows {
+                let has_blink = p
+                    .term
+                    .line_cells(top + y)
+                    .map(|line| line.iter().any(|c| c.attrs() & A_BLINK != 0))
+                    .unwrap_or(false);
+                if has_blink && !rows.contains(&y) {
+                    rows.push(y);
+                }
+            }
+            rows.sort_unstable();
+            rows.dedup();
+            if !rows.is_empty() {
+                out.insert(*id, rows);
+            }
+        }
+        out
+    }
+
     fn draw(&mut self) {
         if !self.configured || self.width <= 0 || self.height <= 0 {
             return;
@@ -3017,7 +3136,18 @@ impl App {
         if bw <= 0 || bh <= 0 {
             return;
         }
-        let mut buf = match self.buffers.iter().position(|b| !b.busy && !b.retired && b.width == bw && b.height == bh) {
+        // Prefer the last committed buffer when free: partial redraws
+        // then skip the whole-frame copy from the previous frame.
+        let preferred = self.last_committed.and_then(|id| {
+            self.buffers.iter().position(|b| {
+                b.id == id && !b.busy && !b.retired && b.width == bw && b.height == bh
+            })
+        });
+        let mut buf = match preferred.or_else(|| {
+            self.buffers
+                .iter()
+                .position(|b| !b.busy && !b.retired && b.width == bw && b.height == bh)
+        }) {
             Some(i) => self.buffers.remove(i),
             None => {
                 // Keep up to two live buffers: compositors may hold the current
@@ -3097,9 +3227,176 @@ impl App {
             }
         }
         let have_sync_snap = sync_snaps.len() == synced_rects.len();
+        // Blink-only partial redraw: when nothing but the blink state
+        // changed, reuse the previous frame and repaint only cursor /
+        // blink rows. Any other change falls back to a full draw.
+        let prev_ok = match self.last_committed {
+            Some(id) if id == buf.id => true,
+            Some(id) => self.buffers.iter().any(|b| {
+                b.id == id && b.width == bw as i32 && b.height == bh as i32 && !b.retired
+            }),
+            None => false,
+        };
+        // Row signatures for this frame: changed rows vs the stored
+        // ones are exactly what a dirty-row partial repaint must redo.
+        // Full-screen TUIs rewrite the whole screen per keystroke but
+        // change only a few rows, so this skips most shaping/blitting.
+        let no_overlay = self.palette.is_none()
+            && !self.search_mode
+            && !self.url_mode
+            && self.action_menu.is_none()
+            && self.tab_menu.is_none()
+            && self.copy_edit.is_none()
+            && !self.copy_mode
+            && self.ime_preedit.is_empty()
+            && self.dnd_offer.is_none()
+            && self.pending_confirm.is_none()
+            && self.status_bar_text().is_none();
+        let bell_now = now_ms(self.start) < self.bell_flash_at;
+        let panes_plain = rects.iter().all(|(id, _)| {
+            self.panes.get(id).map(|p| {
+                p.selection.is_none() && p.scroll_offset == 0 && p.term.images.is_empty()
+            }).unwrap_or(false)
+        });
+        let frame_clean_now = no_overlay && panes_plain && synced_rects.is_empty() && !bell_now;
+        let cell_wi = (self.renderer.fonts.cell_w as i32).max(1);
+        let cell_hi = (self.renderer.fonts.cell_h as i32).max(1);
+        let mut theme_sig: u64 = 0xcbf29ce484222325;
         {
+            let t = &self.renderer.theme;
+            theme_sig = sig_mix(theme_sig, t.fg as u64);
+            theme_sig = sig_mix(theme_sig, t.bg as u64);
+            theme_sig = sig_mix(theme_sig, t.cursor as u64);
+            theme_sig = sig_mix(theme_sig, t.selection as u64);
+            theme_sig = sig_mix(theme_sig, t.alpha as u64);
+            theme_sig = sig_mix(theme_sig, t.dark as u64);
+            theme_sig = sig_mix(theme_sig, match self.renderer.scheme {
+                Scheme::Default => 0,
+                Scheme::Flexoki => 1,
+                Scheme::Vscode => 2,
+                Scheme::Kanso => 3,
+            });
+            theme_sig = sig_mix(theme_sig, self.renderer.fonts.cell_w as u64);
+            theme_sig = sig_mix(theme_sig, self.renderer.fonts.cell_h as u64);
+            theme_sig = sig_mix(theme_sig, self.renderer.fonts.baseline as u64);
+            for o in self.renderer.overrides.ansi {
+                theme_sig = sig_mix(theme_sig, o.map(|c| c as u64 + 1).unwrap_or(0));
+            }
+        }
+        // Reuse last frame's scratch vectors instead of allocating
+        // fresh maps/vecs per draw; only live pane ids survive.
+        let mut pending_sigs = std::mem::take(&mut self.sigs_scratch);
+        pending_sigs.retain(|id, _| rects.iter().any(|(r, _)| r == id));
+        let mut changed_map = std::mem::take(&mut self.changed_buf);
+        changed_map.retain(|id, _| rects.iter().any(|(r, _)| r == id));
+        for (id, rect) in &rects {
+            let Some(p) = self.panes.get(id) else { continue };
+            let inner = self.inner_rect(*rect);
+            let vis_rows = ((inner.h / cell_hi).max(0) as usize).min(p.term.rows());
+            let vis_cols = ((inner.w / cell_wi).max(0) as usize).min(p.term.cols());
+            let mut base = theme_sig;
+            base = sig_mix(base, palette_sig(&p.term));
+            base = sig_mix(base, vis_cols as u64);
+            base = sig_mix(base, p.term.query_fg as u64);
+            base = sig_mix(base, p.term.query_bg as u64);
+            base = sig_mix(base, p.term.fg_explicit as u64);
+            base = sig_mix(base, p.term.bg_explicit as u64);
+            base = sig_mix(base, p.term.cursor_override.map(|c| c as u64 + 1).unwrap_or(0));
+            let sb = p.term.scrollback.len();
+            let top = sb.saturating_sub(p.scroll_offset.min(sb));
+            let cursor_on = self.cursor_on && self.focused && *id == focus;
+            let mut sigs = pending_sigs.remove(id).unwrap_or_default();
+            sigs.clear();
+            for y in 0..vis_rows {
+                sigs.push(row_sig(&p.term, top + y, y, base, cursor_on, self.cursor_on));
+            }
+            let mut changed = changed_map.remove(id).unwrap_or_default();
+            changed.clear();
+            match self.pane_sigs.get(id) {
+                Some(old) if old.len() == sigs.len() => {
+                    changed.extend((0..vis_rows).filter(|&y| old[y] != sigs[y]));
+                }
+                _ => changed.extend(0..vis_rows),
+            }
+            changed_map.insert(*id, changed);
+            pending_sigs.insert(*id, sigs);
+        }
+        let partial_rows: Option<HashMap<u64, Vec<usize>>> = if self.blink_pending
+            && !self.needs_render
+            && self.focused
+            && prev_ok
+            && !self.panes.values().any(|p| p.dirty)
+            && synced_rects.is_empty()
+            && no_overlay
+        {
+            Some(self.blink_rows(&rects, focus))
+        } else if !self.needs_render
+            && self.focused
+            && prev_ok
+            && self.frame_clean
+            && frame_clean_now
+        {
+            Some(changed_map)
+        } else {
+            None
+        };
+        // Damage bands for partials come from the rows just repainted,
+        // so no full-frame pixel hash is needed on this path.
+        let partial_damage: Option<Vec<(i32, i32)>> = partial_rows.as_ref().map(|map| {
+            let mut bands: Vec<(i32, i32)> = Vec::new();
+            if !self.blink_pending && tab_h > 0 {
+                bands.push((0, tab_h));
+            }
+            for (id, rect) in &rects {
+                let inner = self.inner_rect(*rect);
+                if let Some(rows) = map.get(id) {
+                    for y in rows {
+                        bands.push((inner.y + *y as i32 * cell_hi, cell_hi));
+                    }
+                }
+                if let Some((_, _, top, track_h, _, _, _)) = self.scrollbar_metrics(*id) {
+                    bands.push((top, track_h));
+                }
+            }
+            bands.sort_unstable();
+            let mut merged: Vec<(i32, i32)> = Vec::with_capacity(bands.len());
+            for (y0, h) in bands {
+                if h <= 0 {
+                    continue;
+                }
+                match merged.last_mut() {
+                    Some(last) if y0 <= last.0 + last.1 => {
+                        let end = (last.0 + last.1).max(y0 + h);
+                        last.1 = end - last.0;
+                    }
+                    _ => merged.push((y0, h)),
+                }
+            }
+            merged
+        });
+        let partial = partial_rows.is_some();
+        {
+            let buf_id = buf.id;
             let pixels = buf.pixels();
-            pixels.fill(base_bg);
+            if partial {
+                // Start from the previous committed frame; repainted
+                // rows below overwrite the blink-affected cells. When
+                // the chosen buffer is that frame, it is already in place.
+                if Some(buf_id) != self.last_committed {
+                    let copied = self.buffers.iter().find(|b| {
+                        Some(b.id) == self.last_committed
+                            && b.width == bw as i32
+                            && b.height == bh as i32
+                            && !b.retired
+                    });
+                    match copied {
+                        Some(prev) => pixels.copy_from_slice(prev.pixels_ref()),
+                        None => pixels.fill(base_bg),
+                    }
+                }
+            } else {
+                pixels.fill(base_bg);
+            }
             // Preserve the last rendered pixels of panes holding DEC sync so updates
             // to other panes don't blank them during the sync window.
             for (c, data) in &sync_snaps {
@@ -3111,8 +3408,10 @@ impl App {
                     di += row_w;
                 }
             }
-            // Tab bar / CSD title strip.
-            if tab_h > 0 {
+            // Tab bar / CSD title strip. Skipped on blink-only partials
+            // (previous frame holds it); dirty-row partials repaint it
+            // because tab titles change with pane output.
+            if !(partial && self.blink_pending) && tab_h > 0 {
                 let ui_bg = self.renderer.theme.ui_bg;
                 let ui_fg = self.renderer.theme.ui_fg;
                 let active_bg = self.renderer.theme.ui_active_bg;
@@ -3181,7 +3480,10 @@ impl App {
                     blink_on: self.cursor_on,
                 };
                 let inner = self.inner_rect(*rect);
-                self.renderer.render_pane(pixels, bw, bh, inner, &p.term, &view);
+                let only = partial_rows.as_ref().map(|m| {
+                    m.get(id).map(|v| v.as_slice()).unwrap_or(&[])
+                });
+                self.renderer.render_pane(pixels, bw, bh, inner, &p.term, &view, only);
                 if let Some((sx, x1, top, track_h, thumb_h, metric_sb, rows)) = self.scrollbar_metrics(*id) {
                     let total = (metric_sb + rows) as i64;
                     let max_top = (track_h - thumb_h).max(0);
@@ -3189,6 +3491,11 @@ impl App {
                     let denom = (total - rows as i64).max(1);
                     let ty = top + (max_top as i64 * view_start / denom) as i32;
                     let sw = (x1 - sx).max(1);
+                    if partial {
+                        // Erase the copied track first: it is alpha-blended,
+                        // so drawing it over the previous frame would darken it.
+                        render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(sx, top, sw, track_h), base_bg);
+                    }
                     let track = self.renderer.theme.split;
                     let thumb = self.renderer.theme.cursor;
                     render::blend_rect(pixels, bw, bh, full, Rect::new(sx, top, sw, track_h), track, 150);
@@ -3259,8 +3566,25 @@ impl App {
         }
         // Damage only rows that changed since the previous committed frame. We keep
         // one 64-bit hash per row instead of a full-frame shadow buffer.
+        // Partial redraws already know their bands, so they skip the
+        // full-frame hash and only refresh hashes inside those bands.
         let mut spans: Vec<(i32, i32)> = Vec::new();
-        {
+        if let Some(bands) = &partial_damage {
+            let cur = buf.pixels_ref();
+            let bw_u = buf.width as usize;
+            for &(y0, h) in bands.iter() {
+                for y in y0..y0 + h {
+                    if y < 0 {
+                        continue;
+                    }
+                    let yu = y as usize;
+                    if yu < self.row_hashes.len() {
+                        self.row_hashes[yu] = hash_row(&cur[yu * bw_u..(yu + 1) * bw_u]);
+                    }
+                }
+            }
+            spans.clone_from(bands);
+        } else {
             let cur = buf.pixels_ref();
             let bw_u = buf.width as usize;
             let rows = buf.height as usize;
@@ -3271,12 +3595,7 @@ impl App {
             let mut in_span = false;
             let mut span_start = 0i32;
             for y in 0..rows {
-                let row = &cur[y * bw_u..(y + 1) * bw_u];
-                let mut h: u64 = 0xcbf29ce484222325;
-                for &p in row {
-                    h ^= p as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
+                let h = hash_row(&cur[y * bw_u..(y + 1) * bw_u]);
                 let changed = first_frame || self.row_hashes[y] != h;
                 if first_frame {
                     self.row_hashes.push(h);
@@ -3305,6 +3624,11 @@ impl App {
         buf.busy = true;
         self.last_committed = Some(buf.id);
         self.needs_render = false;
+        self.blink_pending = false;
+        std::mem::swap(&mut self.pane_sigs, &mut pending_sigs);
+        self.sigs_scratch = pending_sigs;
+        self.changed_buf = partial_rows.unwrap_or_default();
+        self.frame_clean = frame_clean_now;
         surface.commit();
         self.buffers.push(buf);
         if self.buffers.len() > 1 {
@@ -5729,10 +6053,10 @@ impl App {
         if self.focused && blinks && now >= self.blink_at {
             self.cursor_on = !self.cursor_on;
             self.blink_at = now + 530;
-            self.needs_render = true;
+            self.blink_pending = true;
         } else if !blinks && !self.cursor_on {
             self.cursor_on = true;
-            self.needs_render = true;
+            self.blink_pending = true;
         }
         // DEC 2026 sync timeout per pane: never freeze a pane forever.
         let mut ended_sync = false;
@@ -7073,6 +7397,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         _ => None,
     };
     let psdm: Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let bg_mgr: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1> =
+        globals.bind(&qh, 1..=1, ()).ok();
     let primary_device = match (&psdm, &seat) {
         (Some(m), Some(s)) => Some(m.get_device(s, &qh, ())),
         _ => None,
@@ -7099,6 +7425,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         d
     });
     let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, ()));
+    let bg_effect = bg_mgr.as_ref().map(|m| m.get_background_effect(&surface, &qh, ()));
     let frac_scale_obj = frac_mgr.as_ref().map(|m| m.get_fractional_scale(&surface, &qh, ()));
     let use_viewport_scale = frac_scale_obj.is_some() && viewport.is_some();
     let viewport = if use_viewport_scale { viewport } else { None };
@@ -7173,6 +7500,11 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         last_committed: None,
         row_hashes: Vec::new(),
         needs_render: true,
+        blink_pending: false,
+        pane_sigs: HashMap::new(),
+        sigs_scratch: HashMap::new(),
+        changed_buf: HashMap::new(),
+        frame_clean: false,
         running: true,
         seat,
         keyboard: None,
@@ -7210,6 +7542,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         primary_data: Vec::new(),
         primary_dirty: false,
         _frac_scale_obj: frac_scale_obj,
+        _bg_mgr: bg_mgr,
+        _bg_effect: bg_effect,
         force_scale: cfg.force_scale,
         use_viewport_scale,
         viewport,
@@ -7335,7 +7669,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         for id in dead_ids {
             app.read_pane(id);
         }
-        if app.needs_render || app.panes.values().any(|p| p.dirty) {
+        if app.needs_render || app.blink_pending || app.panes.values().any(|p| p.dirty) {
             app.draw();
             for p in app.panes.values_mut() {
                 p.dirty = false;
@@ -7488,9 +7822,8 @@ impl Dispatch<wl_surface::WlSurface, ()> for App {
         match event {
             wl_surface::Event::Enter { output } => {
                 let id = output.id();
-                if !state.entered_outputs.contains(&id) {
-                    state.entered_outputs.push(id);
-                }
+                state.entered_outputs.retain(|x| *x != id);
+                state.entered_outputs.push(id);
                 state.update_scale_from_outputs();
             }
             wl_surface::Event::Leave { output } => {
@@ -7733,6 +8066,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for App {
     }
 }
 delegate_noop!(App: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(App: ignore ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1);
+delegate_noop!(App: ignore ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1);
 delegate_noop!(App: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(App: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(App: ignore zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1);
@@ -8129,6 +8464,37 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_scale_prefers_most_recent_entered() {
+        let mut scales = HashMap::new();
+        scales.insert(1u32, 1);
+        scales.insert(2u32, 2);
+        assert_eq!(latest_scale(&[1, 2], &scales), Some(2));
+        assert_eq!(latest_scale(&[2, 1], &scales), Some(1));
+        assert_eq!(latest_scale(&[9, 2], &scales), Some(2));
+        assert_eq!(latest_scale(&[9], &scales), None);
+        assert_eq!(latest_scale(&[] as &[u32], &scales), None);
+    }
+
+    #[test]
+    fn row_sig_tracks_cells_cursor_and_base() {
+        let mut t = Terminal::new(8, 2, 4096);
+        let mut p = vte::Parser::new();
+        t.feed(&mut p, b"ab\x1b[5mX\x1b[0m\r\ncd");
+        let s = row_sig(&t, 0, 0, 7, false, true);
+        assert_eq!(s, row_sig(&t, 0, 0, 7, false, true));
+        assert_ne!(s, row_sig(&t, 0, 0, 7, false, false));
+        assert_ne!(s, row_sig(&t, 0, 0, 8, false, true));
+        assert_ne!(s, row_sig(&t, 1, 0, 7, false, true));
+        // Cursor sits on row 1: its signature depends on cursor_on.
+        assert_ne!(
+            row_sig(&t, 1, 1, 7, true, true),
+            row_sig(&t, 1, 1, 7, false, true)
+        );
+        t.feed(&mut p, b"\x1b[Hzz");
+        assert_ne!(s, row_sig(&t, 0, 0, 7, false, true));
+    }
 
     #[test]
     fn swap_leaves_swaps_positions() {
