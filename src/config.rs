@@ -9,6 +9,23 @@ pub enum ThemePref {
     Light,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TabBarPref {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+pub fn parse_tab_bar(v: &str) -> Option<TabBarPref> {
+    match v.to_ascii_lowercase().as_str() {
+        "auto" => Some(TabBarPref::Auto),
+        "always" => Some(TabBarPref::Always),
+        "never" => Some(TabBarPref::Never),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scheme {
     Default,
@@ -51,6 +68,12 @@ pub struct Config {
     pub key_bindings: Vec<(String, String)>,
     pub cursor_blink: bool,
     pub ligatures: bool,
+    pub tab_bar: TabBarPref,
+    pub inactive_dim: bool,
+    pub focus_follow_mouse: bool,
+    pub line_height: f32,
+    /// CLI --restore: reload tabs/panes layout saved on clean exit.
+    pub restore: bool,
     pub bell: bool,
     pub scrollbar: bool,
     pub confirm_close: bool,
@@ -95,6 +118,10 @@ struct Settings {
     key_bindings: Vec<(String, String)>,
     cursor_blink: Option<bool>,
     ligatures: Option<bool>,
+    tab_bar: Option<TabBarPref>,
+    inactive_dim: Option<bool>,
+    focus_follow_mouse: Option<bool>,
+    line_height: Option<f32>,
     bell: Option<bool>,
     scrollbar: Option<bool>,
     confirm_close: Option<bool>,
@@ -514,6 +541,13 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
             },
             "cursor_blink" => parse_bool(value).map(|v| s.cursor_blink = Some(v)),
             "ligatures" => parse_bool(value).map(|v| s.ligatures = Some(v)),
+            "tab_bar" => match parse_tab_bar(value) {
+                Some(v) => { s.tab_bar = Some(v); Ok(()) }
+                None => Err(format!("invalid tab_bar `{}` (want auto, always or never)", value)),
+            },
+            "inactive_dim" => parse_bool(value).map(|v| s.inactive_dim = Some(v)),
+            "focus_follow_mouse" => parse_bool(value).map(|v| s.focus_follow_mouse = Some(v)),
+            "line_height" => parse_f32_range(value, 0.8, 2.0, "line_height").map(|v| s.line_height = Some(v)),
             "bell" => parse_bool(value).map(|v| s.bell = Some(v)),
             "scrollbar" => parse_bool(value).map(|v| s.scrollbar = Some(v)),
             "confirm_close" => parse_bool(value).map(|v| s.confirm_close = Some(v)),
@@ -682,6 +716,22 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
             Ok(v) => s.ligatures = Some(v),
             Err(_) => return false,
         },
+        "VESPER_TAB_BAR" => match parse_tab_bar(value) {
+            Some(v) => s.tab_bar = Some(v),
+            None => return false,
+        },
+        "VESPER_INACTIVE_DIM" => match parse_bool(value) {
+            Ok(v) => s.inactive_dim = Some(v),
+            Err(_) => return false,
+        },
+        "VESPER_FOCUS_FOLLOW_MOUSE" => match parse_bool(value) {
+            Ok(v) => s.focus_follow_mouse = Some(v),
+            Err(_) => return false,
+        },
+        "VESPER_LINE_HEIGHT" => match parse_f32_range(value, 0.8, 2.0, "line_height") {
+            Ok(v) => s.line_height = Some(v),
+            Err(_) => return false,
+        },
         "VESPER_BELL" => match parse_bool(value) {
             Ok(v) => s.bell = Some(v),
             Err(_) => return false,
@@ -821,6 +871,11 @@ impl Settings {
             key_bindings: self.key_bindings.clone(),
             cursor_blink: self.cursor_blink.unwrap_or(true),
             ligatures: self.ligatures.unwrap_or(true),
+            tab_bar: self.tab_bar.unwrap_or_default(),
+            inactive_dim: self.inactive_dim.unwrap_or(false),
+            focus_follow_mouse: self.focus_follow_mouse.unwrap_or(false),
+            line_height: self.line_height.unwrap_or(1.0).clamp(0.8, 2.0),
+            restore: false,
             bell: self.bell.unwrap_or(true),
             scrollbar: self.scrollbar.unwrap_or(true),
             confirm_close: self.confirm_close.unwrap_or(false),

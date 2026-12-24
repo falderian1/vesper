@@ -64,25 +64,26 @@ pub fn remove_leaf(node: Node, id: u64) -> Option<Node> {
     }
 }
 
-pub fn layout_node(node: &Node, rect: Rect, out: &mut HashMap<u64, Rect>) {
+pub fn layout_node(node: &Node, rect: Rect, out: &mut HashMap<u64, Rect>, pane_gap: i32) {
     match node {
         Node::Leaf(id) => {
             out.insert(*id, rect);
         }
         Node::Split { axis, ratio, a, b } => {
-            let gap = 1;
             match axis {
                 Axis::LeftRight => {
+                    let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
                     let usable = (rect.w - gap).max(2);
                     let wa = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-                    layout_node(a, Rect::new(rect.x, rect.y, wa, rect.h), out);
-                    layout_node(b, Rect::new(rect.x + wa + gap, rect.y, usable - wa, rect.h), out);
+                    layout_node(a, Rect::new(rect.x, rect.y, wa, rect.h), out, pane_gap);
+                    layout_node(b, Rect::new(rect.x + wa + gap, rect.y, usable - wa, rect.h), out, pane_gap);
                 }
                 Axis::TopBottom => {
+                    let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
                     let usable = (rect.h - gap).max(2);
                     let ha = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-                    layout_node(a, Rect::new(rect.x, rect.y, rect.w, ha), out);
-                    layout_node(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, usable - ha), out);
+                    layout_node(a, Rect::new(rect.x, rect.y, rect.w, ha), out, pane_gap);
+                    layout_node(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, usable - ha), out, pane_gap);
                 }
             }
         }
@@ -315,7 +316,7 @@ mod tests {
         let mut rest = remove_leaf(root, 2).unwrap();
         assert!(dock_leaf(&mut rest, 1, 2, DropZone::Bottom));
         let mut rects = HashMap::new();
-        layout_node(&rest, Rect::new(0, 0, 100, 100), &mut rects);
+        layout_node(&rest, Rect::new(0, 0, 100, 100), &mut rects, 1);
         assert_eq!(rects.len(), 2);
         assert!(rects[&1].y < rects[&2].y);
     }

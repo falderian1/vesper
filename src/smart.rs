@@ -227,6 +227,165 @@ pub fn find_matches(term: &Terminal, query: &str) -> Vec<((usize, usize), (usize
     out
 }
 
+/// Search with options: case sensitivity, whole-word, POSIX ERE regex (libc).
+/// Literal mode joins soft-wrapped logical lines like `find_matches`.
+pub fn find_matches_opts(
+    term: &Terminal,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+) -> Vec<((usize, usize), (usize, usize))> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if regex {
+        return find_regex_matches(term, query, case_sensitive, whole_word);
+    }
+    let qv: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.to_lowercase().chars().collect()
+    };
+    if qv.is_empty() {
+        return Vec::new();
+    }
+    let sb = term.scrollback.len();
+    let total = sb + term.rows();
+    let mut out = Vec::new();
+    let mut line = 0usize;
+    let mut chars: Vec<char> = Vec::new();
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    while line < total {
+        let Some(((sl, _), (el, _))) = logical_line_bounds(term, line) else { break };
+        chars.clear();
+        map.clear();
+        for l in sl..=el {
+            let Some(cells) = term.line_cells(l) else { break };
+            for (col, c) in cells.iter().enumerate() {
+                if c.is_widecont() || c.is_pad() {
+                    continue;
+                }
+                chars.push(c.ch());
+                map.push((l, col));
+            }
+        }
+        let hay: Vec<char> = if case_sensitive {
+            chars.clone()
+        } else {
+            chars.iter().flat_map(|c| c.to_lowercase()).collect()
+        };
+        // Lowercasing can expand a char; fall back to 1:1 map when lengths differ.
+        let map1: Vec<(usize, usize)> = if hay.len() == map.len() {
+            map.clone()
+        } else {
+            chars
+                .iter()
+                .zip(map.iter())
+                .flat_map(|(c, m)| std::iter::repeat(*m).take(c.to_lowercase().count()))
+                .collect()
+        };
+        if hay.len() >= qv.len() {
+            let mut i = 0;
+            while i + qv.len() <= hay.len() {
+                if hay[i..i + qv.len()] == qv[..] {
+                    let word_ok = !whole_word
+                        || ((i == 0 || !is_word_char(chars.get(i).copied().unwrap_or(' ')))
+                            && (i + qv.len() >= chars.len()
+                                || !is_word_char(chars[i + qv.len()])));
+                    if word_ok {
+                        out.push((map1[i], map1[i + qv.len() - 1]));
+                    }
+                }
+                i += 1;
+            }
+        }
+        line = el + 1;
+    }
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn find_regex_matches(
+    term: &Terminal,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<((usize, usize), (usize, usize))> {
+    let pat = match std::ffi::CString::new(query) {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let mut re: libc::regex_t = unsafe { std::mem::zeroed() };
+    let flags = libc::REG_EXTENDED | if case_sensitive { 0 } else { libc::REG_ICASE };
+    if unsafe { libc::regcomp(&mut re, pat.as_ptr(), flags) } != 0 {
+        return Vec::new();
+    }
+    let sb = term.scrollback.len();
+    let total = sb + term.rows();
+    let mut out = Vec::new();
+    let mut line = 0usize;
+    while line < total {
+        let Some(((sl, _), (el, _))) = logical_line_bounds(term, line) else { break };
+        let mut chars: Vec<char> = Vec::new();
+        let mut map: Vec<(usize, usize)> = Vec::new();
+        for l in sl..=el {
+            let Some(cells) = term.line_cells(l) else { break };
+            for (col, c) in cells.iter().enumerate() {
+                if c.is_widecont() || c.is_pad() {
+                    continue;
+                }
+                chars.push(c.ch());
+                map.push((l, col));
+            }
+        }
+        let text: String = chars.iter().collect();
+        if let Ok(cstr) = std::ffi::CString::new(text.as_str()) {
+            let base = cstr.as_ptr();
+            let mut offset = 0i32; // byte offset into cstr
+            let total_bytes = text.len() as i32;
+            while offset <= total_bytes {
+                let mut pm: [libc::regmatch_t; 1] = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::regexec(&mut re, base.add(offset as usize), 1, pm.as_mut_ptr(), 0) };
+                if rc != 0 {
+                    break;
+                }
+                let ms = offset + pm[0].rm_so;
+                let me = offset + pm[0].rm_eo;
+                if me < ms || ms < 0 {
+                    break;
+                }
+                let char_idx = |byte: i32| text[..(byte.max(0) as usize).min(text.len())].chars().count();
+                let (cs, ce) = (char_idx(ms), char_idx(me));
+                if cs < ce && ce <= map.len() {
+                    let word_ok = !whole_word
+                        || ((cs == 0 || !is_word_char(chars[cs - 1]))
+                            && (ce >= chars.len() || !is_word_char(chars[ce])));
+                    if word_ok {
+                        out.push((map[cs], map[ce - 1]));
+                    }
+                }
+                if me > ms {
+                    offset = me;
+                } else {
+                    // Empty match: advance one char (or stop at end).
+                    let next = char_idx(ms) + 1;
+                    if next > chars.len() {
+                        break;
+                    }
+                    offset = text.char_indices().nth(next).map(|(b, _)| b as i32).unwrap_or(total_bytes + 1);
+                }
+            }
+        }
+        line = el + 1;
+    }
+    unsafe { libc::regfree(&mut re) };
+    out
+}
+
 /// Expand a smart token around `col` on the logical line (across soft wraps).
 pub fn token_at(term: &Terminal, line: usize, col: usize) -> Option<SmartToken> {
     let (chars, map) = logical_flat(term, line)?;

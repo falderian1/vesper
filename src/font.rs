@@ -76,6 +76,8 @@ pub struct FontSet {
     pub dpi: f32,    // output scale factor
     pub cell_w: usize,
     pub cell_h: usize,
+    /// Extra cell-height scale from `line_height` config (1.0 = font metrics).
+    pub line_height: f32,
     pub baseline: i32,
     paths: [Option<String>; 4],
     faces: [Option<Face>; 4],
@@ -110,6 +112,7 @@ impl FontSet {
             dpi,
             cell_w: 1,
             cell_h: 1,
+            line_height: 1.0,
             baseline: 1,
             paths,
             faces: [None, None, None, None],
@@ -150,6 +153,10 @@ impl FontSet {
         self.paths[0].as_deref()
     }
 
+    pub fn clear_glyph_cache(&mut self) {
+        self.cache.clear();
+    }
+
     pub fn set_size(&mut self, px: f32, dpi: f32) {
         self.px = px.clamp(MIN_FONT_PX, MAX_FONT_PX);
         self.dpi = dpi;
@@ -169,7 +176,8 @@ impl FontSet {
         let descent = scaled.descent();
         let line_gap = scaled.line_gap().max(0.0);
         let total = ascent - descent + line_gap;
-        self.cell_h = total.ceil().max(1.0) as usize;
+        let lh = if self.line_height > 0.0 { self.line_height } else { 1.0 };
+        self.cell_h = (total * lh).ceil().max(1.0) as usize;
         // Center the text block vertically inside the rounded cell.
         self.baseline = (ascent + (self.cell_h as f32 - total) / 2.0).round() as i32;
         let mut adv = scaled.h_advance(scaled.glyph_id('M'));
@@ -803,6 +811,7 @@ impl FontSet {
             dpi: 1.0,
             cell_w,
             cell_h,
+            line_height: 1.0,
             baseline,
             paths: [None, None, None, None],
             faces: [None, None, None, None],

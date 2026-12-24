@@ -99,6 +99,13 @@ pub struct Theme {
     pub ui_active_fg: u32,
     pub border: u32,
     pub split: u32,
+    // Derived tokens (Tier-B redesign): surface layers over bg,
+    // hairline separators, dimmed text, focus accent.
+    pub surface: u32,
+    pub surface2: u32,
+    pub hairline: u32,
+    pub text_dim: u32,
+    pub accent: u32,
 }
 
 impl Theme {
@@ -180,6 +187,11 @@ impl Theme {
             ui_active_fg,
             border,
             split,
+            surface: ui_bg,
+            surface2: ui_active_bg,
+            hairline: split,
+            text_dim: ui_fg,
+            accent: border,
         }
     }
 
@@ -448,6 +460,13 @@ impl Renderer {
 
     pub fn drop_font_pages(&self) {
         self.fonts.drop_pages();
+    }
+
+    /// Drop shaping/glyph caches (long unfocused idle only; they
+    /// rebuild lazily on the next frame).
+    pub fn trim_caches(&mut self) {
+        self.shapes.clear();
+        self.fonts.clear_glyph_cache();
     }
 
     fn style_of(attrs: u32) -> u8 {

@@ -7,7 +7,8 @@ use crate::render::{self, Rect, Renderer, Selection, View};
 use crate::smart::{self, TokenKind};
 use crate::syscolor::{self, ColorScheme};
 use crate::term::{Terminal, A_BLINK};
-use crate::util::{editor_available, proc_cwd, shell_quote, split_command_args, uri_to_path};
+use crate::tree::{adjust_parent_split, leaves_of, node_contains, remove_leaf, split_leaf, swap_leaves, Axis, DropZone, Node};
+use crate::util::{editor_available, fg_proc_name, proc_cwd, shell_quote, split_command_args, uri_to_path};
 use crate::url::UrlSpan;
 use std::collections::HashMap;
 use std::fs::File;
@@ -114,6 +115,8 @@ struct Pane {
     sync_since: Option<u64>,
     evicted_since: usize,
     urgency: bool,
+    proc_name: Option<String>,
+    proc_at: u64,
     pty_error: Option<String>,
     exit_status: Option<i32>,
 }
@@ -273,6 +276,8 @@ struct DetachedWindow {
 
 struct PaneDrag {
     src: u64,
+    target: Option<u64>,
+    zone: Option<DropZone>,
 }
 
 struct TabDrag {
@@ -328,6 +333,11 @@ enum Cmd {
     ResetTerminal,
     PromptPrev,
     PromptNext,
+    Cheatsheet,
+    ExportScrollback,
+    SearchRegexToggle,
+    SearchCaseToggle,
+    SearchWordToggle,
     Quit,
 }
 
@@ -385,6 +395,11 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "reset-terminal", label: "Reset terminal", key: "", cmd: Cmd::ResetTerminal },
     CmdInfo { id: "prompt-prev", label: "Jump to previous prompt", key: "", cmd: Cmd::PromptPrev },
     CmdInfo { id: "prompt-next", label: "Jump to next prompt", key: "", cmd: Cmd::PromptNext },
+    CmdInfo { id: "keybindings", label: "Show key bindings", key: "ctrl+shift+?", cmd: Cmd::Cheatsheet },
+    CmdInfo { id: "export-scrollback", label: "Export scrollback to file", key: "", cmd: Cmd::ExportScrollback },
+    CmdInfo { id: "search-regex", label: "Search: toggle regex", key: "", cmd: Cmd::SearchRegexToggle },
+    CmdInfo { id: "search-case", label: "Search: toggle case sensitive", key: "", cmd: Cmd::SearchCaseToggle },
+    CmdInfo { id: "search-word", label: "Search: toggle whole word", key: "", cmd: Cmd::SearchWordToggle },
     CmdInfo { id: "quit", label: "Quit vesper", key: "ctrl+shift+q", cmd: Cmd::Quit },
 ];
 
@@ -921,6 +936,8 @@ pub struct App {
     pane_sigs: HashMap<u64, Vec<u64>>,
     sigs_scratch: HashMap<u64, Vec<u64>>,
     changed_buf: HashMap<u64, Vec<usize>>,
+    rects_buf: Vec<(u64, Rect)>,
+    synced_buf: Vec<Rect>,
     frame_clean: bool,
     running: bool,
     // Seat
@@ -3192,11 +3209,16 @@ impl App {
         let theme_alpha = self.renderer.theme.alpha;
         let theme_bg = self.renderer.theme.bg;
         let base_bg = render::premult(theme_bg, theme_alpha);
-        let rects: Vec<(u64, Rect)> = self.pane_rects.iter().map(|(k, v)| (*k, *v)).collect();
-        let synced_rects: Vec<Rect> = rects
-            .iter()
-            .filter_map(|(id, r)| self.panes.get(id).filter(|p| p.term.sync_output).map(|_| *r))
-            .collect();
+        let mut rects = std::mem::take(&mut self.rects_buf);
+        rects.clear();
+        rects.extend(self.pane_rects.iter().map(|(k, v)| (*k, *v)));
+        let mut synced_rects = std::mem::take(&mut self.synced_buf);
+        synced_rects.clear();
+        synced_rects.extend(
+            rects
+                .iter()
+                .filter_map(|(id, r)| self.panes.get(id).filter(|p| p.term.sync_output).map(|_| *r)),
+        );
         let mut sync_snaps: Vec<(Rect, Vec<u32>)> = Vec::new();
         if !synced_rects.is_empty() {
             let prev_pixels = self
@@ -3628,6 +3650,8 @@ impl App {
         std::mem::swap(&mut self.pane_sigs, &mut pending_sigs);
         self.sigs_scratch = pending_sigs;
         self.changed_buf = partial_rows.unwrap_or_default();
+        self.rects_buf = rects;
+        self.synced_buf = synced_rects;
         self.frame_clean = frame_clean_now;
         surface.commit();
         self.buffers.push(buf);
@@ -6161,6 +6185,9 @@ impl App {
                 libc::malloc_trim(0);
             }
             self.renderer.drop_font_pages();
+            if !self.focused {
+                self.renderer.trim_caches();
+            }
         }
     }
 
@@ -7504,6 +7531,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         pane_sigs: HashMap::new(),
         sigs_scratch: HashMap::new(),
         changed_buf: HashMap::new(),
+        rects_buf: Vec::new(),
+        synced_buf: Vec::new(),
         frame_clean: false,
         running: true,
         seat,

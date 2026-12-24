@@ -8,6 +8,7 @@ mod render;
 mod smart;
 mod syscolor;
 mod term;
+mod tree;
 mod url;
 mod util;
 mod wayland;
@@ -27,6 +28,7 @@ fn usage() -> &'static str {
         "      --class CLASS       Wayland app_id / window class\n",
         "      --app-id ID         Alias for --class\n",
         "      --check-config      Validate configuration and exit\n",
+        "      --restore           Restore layout saved on exit (tabs/panes/cwds)\n",
     )
 }
 
@@ -46,6 +48,7 @@ fn main() {
     let mut title: Option<String> = None;
     let mut app_id: Option<String> = None;
     let mut check_config = false;
+    let mut restore = false;
     let mut i = 0usize;
     while i < args.len() {
         let raw = &args[i];
@@ -64,6 +67,7 @@ fn main() {
             }
             "--fullscreen" => fullscreen = true,
             "--check-config" => check_config = true,
+            "--restore" => restore = true,
             "--config" | "--cwd" | "-d" | "--command" | "-e" | "--geometry" | "--title" | "--class" | "--app-id" => {
                 let val = match inline {
                     Some(v) => v,
@@ -118,6 +122,7 @@ fn main() {
         fullscreen,
         title.as_deref(),
         app_id.as_deref(),
+        restore,
     ) {
         eprintln!("vesper: {}", e);
         std::process::exit(1);

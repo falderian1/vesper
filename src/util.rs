@@ -41,6 +41,28 @@ pub(crate) fn proc_cwd(pid: i32) -> Option<String> {
     std::fs::read_link(format!("/proc/{}/cwd", pid)).ok().and_then(|p| p.to_str().map(|s| s.to_string()))
 }
 
+pub(crate) fn proc_comm(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let s = std::fs::read_to_string(format!("/proc/{}/comm", pid)).ok()?;
+    let s = s.trim();
+    if s.is_empty() { None } else { Some(s.to_string()) }
+}
+
+/// Foreground process-group leader's comm for a PTY master fd, when it is not
+/// the shell itself (`shell_pid`). Used for tab titles.
+pub(crate) fn fg_proc_name(master: i32, shell_pid: i32) -> Option<String> {
+    if master < 0 {
+        return None;
+    }
+    let pg = unsafe { libc::tcgetpgrp(master) };
+    if pg <= 0 || pg == shell_pid {
+        return None;
+    }
+    proc_comm(pg)
+}
+
 /// Split a command line like a POSIX shell would for simple quoted arguments.
 pub(crate) fn split_command_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -126,6 +148,14 @@ mod tests {
         let cwd = proc_cwd(std::process::id() as i32).expect("self cwd");
         assert!(!cwd.is_empty());
         assert_eq!(std::path::Path::new(&cwd), std::env::current_dir().unwrap().as_path());
+    }
+
+    #[test]
+    fn proc_comm_reads_self() {
+        assert_eq!(proc_comm(0), None);
+        let me = proc_comm(std::process::id() as i32).expect("self comm");
+        assert!(!me.is_empty());
+        assert_eq!(fg_proc_name(-1, 1), None);
     }
 
     #[test]

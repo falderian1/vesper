@@ -41,7 +41,7 @@ Memory techniques that hold the number down:
   font mappings and clean read-only library/loader-cache pages) run only after ~600 ms
   without rendering, never on every event-loop iteration; writable/RELRO maps are skipped
   and dropped pages refault from page cache on demand; glyph bitmaps and shaped runs stay
-  cached.
+  cached while focused, and are dropped on unfocused idle (they rebuild lazily).
 - Cell = 12 bytes (`ch_attrs`, `fg`, `bg` packed colors/attrs).
 - Scrollback stored lazily as scrolled-off rows under a byte cap (evict oldest).
 - Glyph raster cache per (style, gid), capped at 4096 entries; shaping cache capped at 256
