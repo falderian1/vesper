@@ -16,12 +16,11 @@ fn is_delim(c: char) -> bool {
 }
 
 fn starts_with_ci(chars: &[char], at: usize, pat: &str) -> bool {
-    let mut k = at;
-    for p in pat.chars() {
+    for (offset, p) in pat.chars().enumerate() {
+        let k = at + offset;
         if k >= chars.len() || chars[k].to_ascii_lowercase() != p {
             return false;
         }
-        k += 1;
     }
     true
 }

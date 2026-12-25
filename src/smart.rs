@@ -166,7 +166,8 @@ pub fn open_target(token: &str, kind: TokenKind) -> String {
 
 /// Build the flattened, soft-wrap-joined characters of the logical line
 /// containing `line`, together with each character's (line, col) position.
-fn logical_flat(term: &Terminal, line: usize) -> Option<(Vec<char>, Vec<(usize, usize)>)> {
+type FlatLine = (Vec<char>, Vec<(usize, usize)>);
+fn logical_flat(term: &Terminal, line: usize) -> Option<FlatLine> {
     let ((start, _), (end, _)) = logical_line_bounds(term, line)?;
     let mut chars = Vec::new();
     let mut map = Vec::new();
@@ -186,6 +187,7 @@ fn logical_flat(term: &Terminal, line: usize) -> Option<(Vec<char>, Vec<(usize, 
 /// Case-insensitive text matches over scrollback + screen (start pos, end pos).
 /// Uses Unicode lowercase folding, joins soft-wrapped rows, and maps matches
 /// back to real cell columns (wide continuation cells are skipped).
+#[cfg(test)]
 pub fn find_matches(term: &Terminal, query: &str) -> Vec<((usize, usize), (usize, usize))> {
     let qv: Vec<char> = query.to_lowercase().chars().collect();
     if qv.is_empty() { return Vec::new(); }
@@ -290,7 +292,7 @@ pub fn find_matches_opts(
             while i + qv.len() <= hay.len() {
                 if hay[i..i + qv.len()] == qv[..] {
                     let word_ok = !whole_word
-                        || ((i == 0 || !is_word_char(chars.get(i).copied().unwrap_or(' ')))
+                        || ((i == 0 || !chars.get(i - 1).map(|c| is_word_char(*c)).unwrap_or(false))
                             && (i + qv.len() >= chars.len()
                                 || !is_word_char(chars[i + qv.len()])));
                     if word_ok {
@@ -349,7 +351,7 @@ fn find_regex_matches(
             let total_bytes = text.len() as i32;
             while offset <= total_bytes {
                 let mut pm: [libc::regmatch_t; 1] = unsafe { std::mem::zeroed() };
-                let rc = unsafe { libc::regexec(&mut re, base.add(offset as usize), 1, pm.as_mut_ptr(), 0) };
+                let rc = unsafe { libc::regexec(&re, base.add(offset as usize), 1, pm.as_mut_ptr(), 0) };
                 if rc != 0 {
                     break;
                 }
@@ -530,7 +532,7 @@ pub fn word_range(term: &Terminal, line: usize, col: usize) -> Option<((usize, u
 
 /// Logical line bounds across soft wraps.
 pub fn logical_line_bounds(term: &Terminal, line: usize) -> Option<((usize, usize), (usize, usize))> {
-    if term.line_cells(line).is_none() { return None; }
+    term.line_cells(line)?;
     let mut start = line;
     while start > 0 {
         let Some(prev) = term.line_cells(start - 1) else { break };
@@ -541,8 +543,7 @@ pub fn logical_line_bounds(term: &Terminal, line: usize) -> Option<((usize, usiz
         }
     }
     let mut end = line;
-    loop {
-        let Some(cur) = term.line_cells(end) else { break };
+    while let Some(cur) = term.line_cells(end) {
         if cur.last().map(|c| c.is_wrapped()).unwrap_or(false) && term.line_cells(end + 1).is_some() {
             end += 1;
         } else {
@@ -566,7 +567,7 @@ fn is_blank(term: &Terminal, line: usize) -> bool {
 
 /// Paragraph bounds: consecutive non-blank lines around `line`.
 pub fn paragraph_bounds(term: &Terminal, line: usize) -> Option<((usize, usize), (usize, usize))> {
-    if term.line_cells(line).is_none() { return None; }
+    term.line_cells(line)?;
     if is_blank(term, line) {
         return Some(((line, 0), (line, 0)));
     }
@@ -789,6 +790,16 @@ mod tests {
         assert_eq!((s, e), (0, 1));
         let ((s, _), (e, _)) = paragraph_bounds(&t, 3).unwrap();
         assert_eq!((s, e), (3, 3));
+    }
+
+    #[test]
+    fn search_options_case_word_regex() {
+        let t = term_with(30, 3, "Foo foo_bar foo\r\nFOO");
+        assert_eq!(find_matches_opts(&t, "foo", true, false, false).len(), 2);
+        assert_eq!(find_matches_opts(&t, "foo", false, true, false).len(), 3);
+        assert_eq!(find_matches_opts(&t, "f[o]+", false, false, true).len(), 4);
+        assert_eq!(find_matches_opts(&t, "f[o]+", true, false, true).len(), 2);
+        assert!(find_matches_opts(&t, "[", false, false, true).is_empty());
     }
 
     #[test]

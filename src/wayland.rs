@@ -7,16 +7,17 @@ use crate::render::{self, Rect, Renderer, Selection, View};
 use crate::smart::{self, TokenKind};
 use crate::syscolor::{self, ColorScheme};
 use crate::term::{Terminal, A_BLINK};
-use crate::tree::{adjust_parent_split, leaves_of, node_contains, remove_leaf, split_leaf, swap_leaves, Axis, DropZone, Node};
+use crate::tree::{Axis, DropZone, Node, adjust_parent_split, apply_split_drag, dock_leaf, drop_zone, layout_node, leaves_of, node_contains, remove_leaf, split_hit, split_leaf, swap_leaves};
 use crate::util::{editor_available, fg_proc_name, proc_cwd, shell_quote, split_command_args, uri_to_path};
 use crate::url::UrlSpan;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wayland_client::backend::ObjectId;
 use wayland_client::{
     delegate_noop,
@@ -112,11 +113,11 @@ struct Pane {
     cwd: Option<String>,
     osc_cwd: Option<String>,
     title: String,
+    proc_name: Option<String>,
+    proc_at: u64,
     sync_since: Option<u64>,
     evicted_since: usize,
     urgency: bool,
-    proc_name: Option<String>,
-    proc_at: u64,
     pty_error: Option<String>,
     exit_status: Option<i32>,
 }
@@ -147,6 +148,8 @@ impl Pane {
             cwd: cwd.map(|s| s.to_string()).or_else(|| std::env::var("HOME").ok()),
             osc_cwd: None,
             title: String::new(),
+            proc_name: None,
+            proc_at: 0,
             sync_since: None,
             evicted_since: 0,
             urgency: false,
@@ -257,12 +260,6 @@ impl Pane {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Axis {
-    LeftRight,
-    TopBottom,
-}
-
 struct SplitDrag {
     path: Vec<bool>,
     axis: Axis,
@@ -278,6 +275,14 @@ struct PaneDrag {
     src: u64,
     target: Option<u64>,
     zone: Option<DropZone>,
+}
+
+#[derive(Clone)]
+struct Tab {
+    root: Node,
+    focus: u64,
+    cwd: Option<String>,
+    zoomed: bool,
 }
 
 struct TabDrag {
@@ -333,11 +338,11 @@ enum Cmd {
     ResetTerminal,
     PromptPrev,
     PromptNext,
-    Cheatsheet,
-    ExportScrollback,
     SearchRegexToggle,
     SearchCaseToggle,
     SearchWordToggle,
+    Cheatsheet,
+    ExportScrollback,
     Quit,
 }
 
@@ -395,11 +400,11 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "reset-terminal", label: "Reset terminal", key: "", cmd: Cmd::ResetTerminal },
     CmdInfo { id: "prompt-prev", label: "Jump to previous prompt", key: "", cmd: Cmd::PromptPrev },
     CmdInfo { id: "prompt-next", label: "Jump to next prompt", key: "", cmd: Cmd::PromptNext },
-    CmdInfo { id: "keybindings", label: "Show key bindings", key: "ctrl+shift+?", cmd: Cmd::Cheatsheet },
-    CmdInfo { id: "export-scrollback", label: "Export scrollback to file", key: "", cmd: Cmd::ExportScrollback },
     CmdInfo { id: "search-regex", label: "Search: toggle regex", key: "", cmd: Cmd::SearchRegexToggle },
     CmdInfo { id: "search-case", label: "Search: toggle case sensitive", key: "", cmd: Cmd::SearchCaseToggle },
     CmdInfo { id: "search-word", label: "Search: toggle whole word", key: "", cmd: Cmd::SearchWordToggle },
+    CmdInfo { id: "keybindings", label: "Show key bindings", key: "ctrl+shift+?", cmd: Cmd::Cheatsheet },
+    CmdInfo { id: "export-scrollback", label: "Export scrollback to file", key: "", cmd: Cmd::ExportScrollback },
     CmdInfo { id: "quit", label: "Quit vesper", key: "ctrl+shift+q", cmd: Cmd::Quit },
 ];
 
@@ -440,6 +445,10 @@ enum SettingId {
     ConfirmClose,
     CopyOnSelect,
     Fullscreen,
+    TabBar,
+    InactiveDim,
+    FocusFollowMouse,
+    LineHeight,
     Alpha,
     Padding,
     PaneGap,
@@ -496,6 +505,10 @@ fn setting_list() -> Vec<SettingId> {
         SettingId::ConfirmClose,
         SettingId::CopyOnSelect,
         SettingId::Fullscreen,
+        SettingId::TabBar,
+        SettingId::InactiveDim,
+        SettingId::FocusFollowMouse,
+        SettingId::LineHeight,
         SettingId::Alpha,
         SettingId::Padding,
         SettingId::PaneGap,
@@ -549,6 +562,10 @@ impl SettingId {
             SettingId::ConfirmClose => ("confirm_close".into(), "Setting", "", "cycle", true),
             SettingId::CopyOnSelect => ("copy_on_select".into(), "Setting", "", "cycle", true),
             SettingId::Fullscreen => ("fullscreen".into(), "Setting", "", "cycle", true),
+            SettingId::TabBar => ("tab_bar".into(), "Setting", "tabs bar strip chrome", "cycle", true),
+            SettingId::InactiveDim => ("inactive_dim".into(), "Setting", "dim unfocused pane", "cycle", true),
+            SettingId::FocusFollowMouse => ("focus_follow_mouse".into(), "Setting", "hover focus pointer", "cycle", true),
+            SettingId::LineHeight => ("line_height".into(), "Setting", "row spacing height", "edit", false),
             SettingId::Alpha => ("alpha".into(), "Setting", "", "edit", false),
             SettingId::Padding => ("padding".into(), "Setting", "inner padding space inset", "presets", false),
             SettingId::PaneGap => ("pane_gap".into(), "Setting", "padding between panes gap spacing", "presets", false),
@@ -571,255 +588,6 @@ impl SettingId {
     }
     fn name(self) -> String { self.meta().name }
     fn cycles(self) -> bool { self.meta().cycles }
-}
-
-#[derive(Clone)]
-enum Node {
-    Leaf(u64),
-    Split { axis: Axis, ratio: f32, a: Box<Node>, b: Box<Node> },
-}
-
-#[derive(Clone)]
-struct Tab {
-    root: Node,
-    focus: u64,
-    cwd: Option<String>,
-    zoomed: bool,
-}
-
-fn node_contains(node: &Node, id: u64) -> bool {
-    match node {
-        Node::Leaf(x) => *x == id,
-        Node::Split { a, b, .. } => node_contains(a, id) || node_contains(b, id),
-    }
-}
-
-fn leaves_of(node: &Node, out: &mut Vec<u64>) {
-    match node {
-        Node::Leaf(x) => out.push(*x),
-        Node::Split { a, b, .. } => {
-            leaves_of(a, out);
-            leaves_of(b, out);
-        }
-    }
-}
-
-fn remove_leaf(node: Node, id: u64) -> Option<Node> {
-    match node {
-        Node::Leaf(x) => {
-            if x == id { None } else { Some(Node::Leaf(x)) }
-        }
-        Node::Split { axis, ratio, a, b } => {
-            if node_contains(&a, id) {
-                match remove_leaf(*a, id) {
-                    Some(na) => Some(Node::Split { axis, ratio, a: Box::new(na), b }),
-                    None => Some(*b),
-                }
-            } else if node_contains(&b, id) {
-                match remove_leaf(*b, id) {
-                    Some(nb) => Some(Node::Split { axis, ratio, a, b: Box::new(nb) }),
-                    None => Some(*a),
-                }
-            } else {
-                Some(Node::Split { axis, ratio, a, b })
-            }
-        }
-    }
-}
-
-fn layout_node(node: &Node, rect: Rect, out: &mut HashMap<u64, Rect>, pane_gap: i32) {
-    match node {
-        Node::Leaf(id) => {
-            out.insert(*id, rect);
-        }
-        Node::Split { axis, ratio, a, b } => {
-            match axis {
-                Axis::LeftRight => {
-                    let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
-                    let usable = (rect.w - gap).max(2);
-                    let wa = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-                    layout_node(a, Rect::new(rect.x, rect.y, wa, rect.h), out, pane_gap);
-                    layout_node(b, Rect::new(rect.x + wa + gap, rect.y, usable - wa, rect.h), out, pane_gap);
-                }
-                Axis::TopBottom => {
-                    let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
-                    let usable = (rect.h - gap).max(2);
-                    let ha = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-                    layout_node(a, Rect::new(rect.x, rect.y, rect.w, ha), out, pane_gap);
-                    layout_node(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, usable - ha), out, pane_gap);
-                }
-            }
-        }
-    }
-}
-
-fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut Vec<bool>, pane_gap: i32) -> Option<(Vec<bool>, Axis)> {
-    let Node::Split { axis, ratio, a, b } = node else { return None };
-    let (wa, ha) = match axis {
-        Axis::LeftRight => {
-            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
-            let usable = (rect.w - gap).max(2);
-            let wa = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-            (wa, usable - wa)
-        }
-        Axis::TopBottom => {
-            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
-            let usable = (rect.h - gap).max(2);
-            let ha = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-            (usable - ha, ha)
-        }
-    };
-    match axis {
-        Axis::LeftRight => {
-            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
-            let div = rect.x as f64 + wa as f64 + gap as f64 / 2.0;
-            if (px - div).abs() <= tol && py >= rect.y as f64 && py < (rect.y + rect.h) as f64 {
-                return Some((path.clone(), Axis::LeftRight));
-            }
-            path.push(false);
-            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, wa, rect.h), px, py, tol, path, pane_gap) {
-                return Some(h);
-            }
-            path.pop();
-            path.push(true);
-            if let Some(h) = split_hit(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), px, py, tol, path, pane_gap) {
-                return Some(h);
-            }
-            path.pop();
-        }
-        Axis::TopBottom => {
-            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
-            let div = rect.y as f64 + ha as f64 + gap as f64 / 2.0;
-            if (py - div).abs() <= tol && px >= rect.x as f64 && px < (rect.x + rect.w) as f64 {
-                return Some((path.clone(), Axis::TopBottom));
-            }
-            path.push(false);
-            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, rect.w, ha), px, py, tol, path, pane_gap) {
-                return Some(h);
-            }
-            path.pop();
-            path.push(true);
-            if let Some(h) = split_hit(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), px, py, tol, path, pane_gap) {
-                return Some(h);
-            }
-            path.pop();
-        }
-    }
-    None
-}
-
-fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64, pane_gap: i32) -> bool {
-    let Node::Split { axis, ratio, a, b } = node else { return false };
-    if path.is_empty() {
-        let usable = match axis {
-            Axis::LeftRight => {
-                let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
-                (rect.w - gap).max(2) as f32
-            }
-            Axis::TopBottom => {
-                let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
-                (rect.h - gap).max(2) as f32
-            }
-        };
-        match axis {
-            Axis::LeftRight => {
-                *ratio = ((px - rect.x as f64) as f32 / usable).clamp(0.1, 0.9);
-            }
-            Axis::TopBottom => {
-                *ratio = ((py - rect.y as f64) as f32 / usable).clamp(0.1, 0.9);
-            }
-        }
-        return true;
-    }
-    let (wa, ha) = match axis {
-        Axis::LeftRight => {
-            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
-            let usable = (rect.w - gap).max(2);
-            let wa = ((usable as f32 * *ratio).round() as i32).clamp(1, usable - 1);
-            (wa, usable - wa)
-        }
-        Axis::TopBottom => {
-            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
-            let usable = (rect.h - gap).max(2);
-            let ha = ((usable as f32 * *ratio).round() as i32).clamp(1, usable - 1);
-            (usable - ha, ha)
-        }
-    };
-    let go_b = path[0];
-    let rest = &path[1..];
-    match axis {
-        Axis::LeftRight => {
-            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
-            if go_b {
-                apply_split_drag(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), rest, px, py, pane_gap)
-            } else {
-                apply_split_drag(a, Rect::new(rect.x, rect.y, wa, rect.h), rest, px, py, pane_gap)
-            }
-        }
-        Axis::TopBottom => {
-            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
-            if go_b {
-                apply_split_drag(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), rest, px, py, pane_gap)
-            } else {
-                apply_split_drag(a, Rect::new(rect.x, rect.y, rect.w, ha), rest, px, py, pane_gap)
-            }
-        }
-    }
-}
-
-fn swap_leaves(node: &mut Node, a: u64, b: u64) {
-    match node {
-        Node::Leaf(id) => {
-            if *id == a {
-                *id = b;
-            } else if *id == b {
-                *id = a;
-            }
-        }
-        Node::Split { a: na, b: nb, .. } => {
-            swap_leaves(na, a, b);
-            swap_leaves(nb, a, b);
-        }
-    }
-}
-
-fn split_leaf(node: &mut Node, id: u64, axis: Axis, new_id: u64) -> bool {
-    match node {
-        Node::Leaf(x) => {
-            if *x == id {
-                let old = *x;
-                *node = Node::Split {
-                    axis,
-                    ratio: 0.5,
-                    a: Box::new(Node::Leaf(old)),
-                    b: Box::new(Node::Leaf(new_id)),
-                };
-                true
-            } else {
-                false
-            }
-        }
-        Node::Split { a, b, .. } => split_leaf(a, id, axis, new_id) || split_leaf(b, id, axis, new_id),
-    }
-}
-
-fn adjust_parent_split(node: &mut Node, id: u64, axis: Axis, delta: f32) -> bool {
-    match node {
-        Node::Leaf(_) => false,
-        Node::Split { axis: sax, ratio, a, b } => {
-            let a_direct = matches!(&**a, Node::Leaf(x) if *x == id);
-            let b_direct = matches!(&**b, Node::Leaf(x) if *x == id);
-            if a_direct || b_direct {
-                if *sax == axis {
-                    let sign = if a_direct { 1.0 } else { -1.0 };
-                    *ratio = (*ratio + delta * sign).clamp(0.1, 0.9);
-                    return true;
-                }
-                return false;
-            }
-            adjust_parent_split(a, id, axis, delta) || adjust_parent_split(b, id, axis, delta)
-        }
-    }
 }
 
 struct HeldKey {
@@ -1018,9 +786,14 @@ pub struct App {
     tab_drag: Option<TabDrag>,
     bindings: Vec<Binding>,
     palette: Option<PaletteState>,
+    cheatsheet: bool,
+    cheatsheet_scroll: usize,
     search_mode: bool,
     search_query: String,
     search_cursor: usize,
+    search_case: bool,
+    search_word: bool,
+    search_regex: bool,
     search_pos: Option<(usize, usize)>,
     search_matches: usize,
     search_index: usize,
@@ -1075,10 +848,393 @@ pub struct App {
 }
 
 #[derive(Clone)]
+#[allow(clippy::enum_variant_names)]
 enum PendingConfirm {
     CloseWindow,
     ClosePane(u64),
     CloseTab(usize),
+}
+
+fn state_dir() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(v).join("vesper"));
+    }
+    let home = std::env::var_os("HOME").filter(|s| !s.is_empty())?;
+    Some(PathBuf::from(home).join(".local").join("state").join("vesper"))
+}
+
+fn layout_file_path() -> Option<PathBuf> {
+    state_dir().map(|d| d.join("layout"))
+}
+
+fn palette_selected_bg(theme: &render::Theme) -> u32 {
+    if theme.selection != theme.ui_active_bg {
+        theme.selection
+    } else if theme.surface != theme.ui_active_bg {
+        theme.surface
+    } else {
+        theme.border
+    }
+}
+
+fn cheatsheet_geometry(row_count: usize, max_rows: usize) -> (usize, usize, usize) {
+    let max_rows = max_rows.max(1);
+    if row_count == 0 {
+        return (1, 1, 1);
+    }
+    let ncols = if row_count > max_rows { 2 } else { 1 };
+    let total_rows = row_count.div_ceil(ncols);
+    let visible = total_rows.min(max_rows).max(1);
+    (ncols, visible, total_rows)
+}
+
+fn drop_preview_rect(rect: Rect, zone: DropZone) -> Option<Rect> {
+    let hw = (rect.w / 2).max(1);
+    let hh = (rect.h / 2).max(1);
+    match zone {
+        DropZone::Swap => None,
+        DropZone::Left => Some(Rect::new(rect.x, rect.y, hw, rect.h)),
+        DropZone::Right => Some(Rect::new(rect.x + rect.w - hw, rect.y, hw, rect.h)),
+        DropZone::Top => Some(Rect::new(rect.x, rect.y, rect.w, hh)),
+        DropZone::Bottom => Some(Rect::new(rect.x, rect.y + rect.h - hh, rect.w, hh)),
+    }
+}
+
+#[derive(Clone)]
+struct SavedTab {
+    focus: u64,
+    zoomed: bool,
+    cwd: Option<String>,
+    root: Node,
+    panes: Vec<(u64, Option<String>)>,
+}
+
+struct SavedLayout {
+    active: usize,
+    tabs: Vec<SavedTab>,
+}
+
+struct TabBuilder {
+    focus: u64,
+    zoomed: bool,
+    cwd: Option<String>,
+    root: Option<Node>,
+    panes: Vec<(u64, Option<String>)>,
+}
+
+fn finish_tab_builder(b: TabBuilder) -> Option<SavedTab> {
+    let root = b.root?;
+    if b.panes.is_empty() {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    leaves_of(&root, &mut leaves);
+    if leaves.is_empty() || leaves.len() != b.panes.len() {
+        return None;
+    }
+    let mut seen = Vec::new();
+    for id in &leaves {
+        if seen.contains(id) {
+            return None;
+        }
+        seen.push(*id);
+    }
+    for (id, _) in &b.panes {
+        if !leaves.contains(id) {
+            return None;
+        }
+    }
+    if !leaves.contains(&b.focus) {
+        return None;
+    }
+    Some(SavedTab { focus: b.focus, zoomed: b.zoomed, cwd: b.cwd, root, panes: b.panes })
+}
+
+fn escape_field(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_field(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next()? {
+                '\\' => out.push('\\'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn encode_cwd(cwd: &Option<String>) -> String {
+    match cwd {
+        Some(v) => escape_field(v),
+        None => "-".into(),
+    }
+}
+
+fn decode_cwd(s: &str) -> Option<Option<String>> {
+    if s == "-" {
+        Some(None)
+    } else {
+        unescape_field(s).map(Some)
+    }
+}
+
+fn encode_node(node: &Node, out: &mut String) {
+    match node {
+        Node::Leaf(id) => {
+            out.push('L');
+            out.push_str(&id.to_string());
+        }
+        Node::Split { axis, ratio, a, b } => {
+            out.push(match axis {
+                Axis::LeftRight => 'H',
+                Axis::TopBottom => 'V',
+            });
+            out.push_str(&format!("{:.4},", ratio));
+            encode_node(a, out);
+            out.push(',');
+            encode_node(b, out);
+        }
+    }
+}
+
+fn parse_node(s: &str, pos: usize) -> Option<(Node, usize)> {
+    let bytes = s.as_bytes();
+    if pos >= bytes.len() {
+        return None;
+    }
+    match bytes[pos] {
+        b'L' => {
+            let mut i = pos + 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == pos + 1 {
+                return None;
+            }
+            let id: u64 = s[pos + 1..i].parse().ok()?;
+            if id == 0 {
+                return None;
+            }
+            Some((Node::Leaf(id), i))
+        }
+        b'H' | b'V' => {
+            let axis = if bytes[pos] == b'H' { Axis::LeftRight } else { Axis::TopBottom };
+            let mut i = pos + 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            if i == start || i >= bytes.len() {
+                return None;
+            }
+            let ratio: f32 = s[start..i].parse().ok()?;
+            if !ratio.is_finite() {
+                return None;
+            }
+            let (a, j) = parse_node(s, i + 1)?;
+            if bytes.get(j) != Some(&b',') {
+                return None;
+            }
+            let (b, k) = parse_node(s, j + 1)?;
+            Some((
+                Node::Split {
+                    axis,
+                    ratio: ratio.clamp(0.1, 0.9),
+                    a: Box::new(a),
+                    b: Box::new(b),
+                },
+                k,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn serialize_layout(layout: &SavedLayout) -> String {
+    let mut out = String::from("vesper-layout\t1\n");
+    out.push_str(&format!("active\t{}\n", layout.active));
+    for tab in &layout.tabs {
+        out.push_str(&format!(
+            "tab\t{}\t{}\t{}\n",
+            tab.focus,
+            if tab.zoomed { 1 } else { 0 },
+            encode_cwd(&tab.cwd)
+        ));
+        out.push_str("root\t");
+        encode_node(&tab.root, &mut out);
+        out.push('\n');
+        for (id, cwd) in &tab.panes {
+            out.push_str(&format!("pane\t{}\t{}\n", id, encode_cwd(cwd)));
+        }
+    }
+    out
+}
+
+fn parse_layout(text: &str) -> Option<SavedLayout> {
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    if header.trim_end_matches('\r') != "vesper-layout\t1" {
+        return None;
+    }
+    let mut active: Option<usize> = None;
+    let mut tabs: Vec<SavedTab> = Vec::new();
+    let mut cur: Option<TabBuilder> = None;
+    for raw in lines {
+        if raw.is_empty() {
+            continue;
+        }
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut it = line.split('\t');
+        let tag = it.next()?;
+        match tag {
+            "active" => {
+                if active.is_some() {
+                    return None;
+                }
+                let v: usize = it.next()?.parse().ok()?;
+                if it.next().is_some() {
+                    return None;
+                }
+                active = Some(v);
+            }
+            "tab" => {
+                if let Some(b) = cur.take() {
+                    tabs.push(finish_tab_builder(b)?);
+                }
+                active?;
+                let focus: u64 = it.next()?.parse().ok()?;
+                if focus == 0 {
+                    return None;
+                }
+                let zoomed = match it.next()? {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                };
+                let cwd = decode_cwd(it.next()?)?;
+                if it.next().is_some() {
+                    return None;
+                }
+                cur = Some(TabBuilder { focus, zoomed, cwd, root: None, panes: Vec::new() });
+            }
+            "root" => {
+                let b = cur.as_mut()?;
+                if b.root.is_some() {
+                    return None;
+                }
+                let s = it.next()?;
+                if it.next().is_some() {
+                    return None;
+                }
+                let (node, end) = parse_node(s, 0)?;
+                if end != s.len() {
+                    return None;
+                }
+                b.root = Some(node);
+            }
+            "pane" => {
+                let b = cur.as_mut()?;
+                let id: u64 = it.next()?.parse().ok()?;
+                if id == 0 {
+                    return None;
+                }
+                let cwd = decode_cwd(it.next()?)?;
+                if it.next().is_some() {
+                    return None;
+                }
+                b.panes.push((id, cwd));
+            }
+            _ => return None,
+        }
+    }
+    if let Some(b) = cur.take() {
+        tabs.push(finish_tab_builder(b)?);
+    }
+    let active = active?;
+    if tabs.is_empty() || active >= tabs.len() {
+        return None;
+    }
+    let mut seen = Vec::new();
+    for t in &tabs {
+        for (id, _) in &t.panes {
+            if seen.contains(id) {
+                return None;
+            }
+            seen.push(*id);
+        }
+    }
+    Some(SavedLayout { active, tabs })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_restored_layout(
+    cfg: &Config,
+    saved: &SavedLayout,
+    cols: usize,
+    rows: usize,
+    cell_w: u16,
+    cell_h: u16,
+    fallback_cwd: Option<&str>,
+    fg: u32,
+    bg: u32,
+) -> Option<(HashMap<u64, Pane>, Vec<Tab>, u64)> {
+    let home = std::env::var("HOME").ok().filter(|s| !s.is_empty());
+    let mut panes: HashMap<u64, Pane> = HashMap::new();
+    let mut max_id = 0u64;
+    for tab in &saved.tabs {
+        for (id, cwd) in &tab.panes {
+            let fallback = cwd.as_deref().filter(|c| Path::new(c).is_dir());
+            let use_cwd = fallback.or(fallback_cwd).or(home.as_deref());
+            let mut p = match Pane::new(cols, rows, cell_w, cell_h, cfg, use_cwd, None) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("vesper: restore spawn: {}", e);
+                    for (_, mut q) in panes.drain() {
+                        q.pty.terminate();
+                    }
+                    return None;
+                }
+            };
+            p.term.set_theme_colors(fg, bg);
+            if *id > max_id {
+                max_id = *id;
+            }
+            panes.insert(*id, p);
+        }
+    }
+    let tabs: Vec<Tab> = saved
+        .tabs
+        .iter()
+        .map(|st| {
+            let cwd = st
+                .cwd
+                .clone()
+                .filter(|c| Path::new(c).is_dir())
+                .or_else(|| panes.get(&st.focus).and_then(|p| p.cwd.clone()));
+            Tab { root: st.root.clone(), focus: st.focus, cwd, zoomed: st.zoomed }
+        })
+        .collect();
+    Some((panes, tabs, max_id + 1))
 }
 
 fn now_ms(start: Instant) -> u64 {
@@ -1352,6 +1508,7 @@ impl App {
 
     fn reset_modal(&mut self) {
         let had = self.palette.is_some()
+            || self.cheatsheet
             || self.search_mode
             || self.copy_mode
             || self.url_mode
@@ -1359,6 +1516,8 @@ impl App {
             || self.tab_menu.is_some()
             || self.pending_confirm.is_some();
         self.palette = None;
+        self.cheatsheet = false;
+        self.cheatsheet_scroll = 0;
         self.search_mode = false;
         self.search_query.clear();
         self.search_cursor = 0;
@@ -1847,13 +2006,20 @@ impl App {
     }
 
     fn should_show_tab_bar(&self) -> bool {
-        if !self.decor_configured {
-            return true;
+        use crate::config::TabBarPref;
+        match self.cfg.tab_bar {
+            TabBarPref::Always => true,
+            TabBarPref::Never => false,
+            TabBarPref::Auto => {
+                if !self.decor_configured {
+                    return true;
+                }
+                if !self.decor_server_side {
+                    return true;
+                }
+                self.tabs.len() > 1
+            }
         }
-        if !self.decor_server_side {
-            return true;
-        }
-        self.tabs.len() > 1
     }
 
     fn update_chrome(&mut self) {
@@ -1878,7 +2044,14 @@ impl App {
             } else {
                 format!("{}/{}", self.search_index + 1, self.search_matches)
             };
-            return Some(format!("/ {}  [{}]", self.search_query, count));
+            let mut flags = String::new();
+            if self.search_regex { flags.push_str(" re"); }
+            if self.search_case { flags.push_str(" Aa"); }
+            if self.search_word { flags.push_str(" word"); }
+            if flags.is_empty() {
+                return Some(format!("/ {}  [{}]", self.search_query, count));
+            }
+            return Some(format!("/ {}  [{}] [{}]", self.search_query, count, flags.trim()));
         }
         if self.copy_mode {
             let p = self.copy_pos;
@@ -1902,8 +2075,8 @@ impl App {
         self.update_chrome();
         let (bw, bh) = self.buf_size();
         let area = self.pane_area(bw, bh);
-        let cw = self.renderer.cell_w() as usize;
-        let ch = self.renderer.cell_h() as usize;
+        let cw = self.renderer.cell_w();
+        let ch = self.renderer.cell_h();
         let mut updates: Vec<(u64, usize, usize)> = Vec::new();
         let mut active_map: HashMap<u64, Rect> = HashMap::new();
         let pane_gap = self.px(self.cfg.pane_gap);
@@ -1967,8 +2140,8 @@ impl App {
     }
 
     fn pane_grid_size(&self) -> (usize, usize) {
-        let cw = self.renderer.cell_w() as usize;
-        let ch = self.renderer.cell_h() as usize;
+        let cw = self.renderer.cell_w();
+        let ch = self.renderer.cell_h();
         let (bw, bh) = self.buf_size();
         let area = self.pane_area(bw, bh);
         let c = self.inner_rect(area);
@@ -1991,7 +2164,7 @@ impl App {
     }
 
     fn spawn_pane_with(&mut self, cwd: Option<&str>, command: Option<&str>) -> Option<u64> {
-        let (cw, ch) = (self.renderer.cell_w() as usize, self.renderer.cell_h() as usize);
+        let (cw, ch) = (self.renderer.cell_w(), self.renderer.cell_h());
         let (cols, rows) = self.pane_grid_size();
         match Pane::new(cols, rows, cw as u16, ch as u16, &self.cfg, cwd, command) {
             Ok(mut p) => {
@@ -2061,6 +2234,90 @@ impl App {
         let tol = self.px(6).max(5) as f64;
         let mut path = Vec::new();
         split_hit(&tab.root, area, px, py, tol, &mut path, self.px(self.cfg.pane_gap))
+    }
+
+    fn update_pane_drag(&mut self, px: f64, py: f64) {
+        let Some(src) = self.pane_drag.as_ref().map(|d| d.src) else { return };
+        let hit = self.pane_at(px, py).filter(|t| *t != src);
+        let (target, zone) = match hit {
+            Some(id) => match self.pane_rects.get(&id).copied() {
+                Some(rect) => (Some(id), Some(drop_zone(rect, px, py))),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        let mut changed = false;
+        if let Some(d) = self.pane_drag.as_mut() {
+            if d.target != target || d.zone != zone {
+                d.target = target;
+                d.zone = zone;
+                changed = true;
+            }
+        }
+        if changed {
+            self.needs_render = true;
+        }
+    }
+
+    fn finish_pane_drag(&mut self) {
+        let Some(d) = self.pane_drag.take() else { return };
+        let (Some(target), Some(zone)) = (d.target, d.zone) else { return };
+        if d.src == target || !self.panes.contains_key(&d.src) || !self.panes.contains_key(&target) {
+            return;
+        }
+        if zone == DropZone::Swap {
+            self.swap_panes(d.src, target);
+            return;
+        }
+        let Some(root) = self.tabs.get(self.active_tab).map(|t| t.root.clone()) else { return };
+        if !node_contains(&root, d.src) || !node_contains(&root, target) {
+            return;
+        }
+        let Some(mut rest) = remove_leaf(root, d.src) else { return };
+        if !node_contains(&rest, target) || !dock_leaf(&mut rest, target, d.src, zone) {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.root = rest;
+            tab.focus = d.src;
+        }
+        self.clear_urgency(d.src);
+        self.relayout();
+        self.needs_render = true;
+    }
+
+    fn focus_follow_at(&mut self, px: f64, py: f64) {
+        if !self.cfg.focus_follow_mouse
+            || self.pointer_down
+            || self.scrollbar_drag.is_some()
+            || self.tab_drag.is_some()
+            || self.pane_drag.is_some()
+            || self.split_drag.is_some()
+            || self.pending_confirm.is_some()
+            || self.palette.is_some()
+            || self.cheatsheet
+            || self.search_mode
+            || self.copy_mode
+            || self.url_mode
+            || self.action_menu.is_some()
+            || self.tab_menu.is_some()
+        {
+            return;
+        }
+        if self.tab_bar_h > 0 && (py as i32) < self.tab_bar_h {
+            return;
+        }
+        let Some(id) = self.pane_at(px, py) else { return };
+        if self.tabs.get(self.active_tab).map(|t| t.focus) == Some(id) {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.focus = id;
+        }
+        self.clear_urgency(id);
+        self.cursor_on = true;
+        self.blink_at = now_ms(self.start) + 530;
+        self.needs_render = true;
     }
 
     fn swap_panes(&mut self, src: u64, target: u64) -> bool {
@@ -2548,6 +2805,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn tab_menu_layout(&self, bw: i32, bh: i32) -> Option<(Rect, Vec<(Rect, TabAction, String)>)> {
         let m = self.tab_menu.as_ref()?;
         let labels: Vec<String> = m
@@ -2865,6 +3123,8 @@ impl App {
         let Some(p) = self.panes.get(&id) else { return "vesper".into() };
         let base = if !p.title.is_empty() {
             p.title.clone()
+        } else if let Some(name) = p.proc_name.as_ref().filter(|s| !s.is_empty()) {
+            name.clone()
         } else if let Some(cwd) = &p.cwd {
             std::path::Path::new(cwd)
                 .file_name()
@@ -2944,7 +3204,7 @@ impl App {
         let bg = self.renderer.theme.ui_active_bg;
         let fg = self.renderer.theme.ui_active_fg;
         let border = self.renderer.theme.border;
-        let sel_bg = self.renderer.theme.selection;
+        let sel_bg = palette_selected_bg(&self.renderer.theme);
         let pad_x = self.px(8);
         let sh = self.px(2).max(1);
         let baseline_off = self.renderer.fonts.baseline;
@@ -3038,6 +3298,95 @@ impl App {
         self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base1, &line, 0, fg);
     }
 
+    fn cheatsheet_rows(&self) -> Vec<(String, String)> {
+        CMD_TABLE
+            .iter()
+            .filter_map(|c| {
+                let key = self.binding_text(c.cmd);
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((c.label.to_string(), key))
+                }
+            })
+            .collect()
+    }
+
+    fn cheatsheet_max_rows(&self, bh: usize) -> usize {
+        let ch = self.renderer.cell_h().max(1);
+        let pad = self.px(8).max(0) as usize;
+        let row_h = (ch + self.px(4).max(0) as usize).max(1);
+        let avail = (bh as i32 - self.tab_bar_h - self.px(16)).max(0) as usize;
+        let fixed = pad * 2 + ch + self.px(8).max(0) as usize;
+        (avail.saturating_sub(fixed) / row_h).max(1)
+    }
+
+    fn cheatsheet_scroll_bounds(&self) -> (usize, usize) {
+        let rows = self.cheatsheet_rows().len();
+        let (_, bh) = self.buf_size();
+        let max_rows = self.cheatsheet_max_rows(bh.max(1) as usize);
+        let (_, visible, total) = cheatsheet_geometry(rows, max_rows);
+        (visible, total.saturating_sub(visible))
+    }
+
+    fn draw_cheatsheet(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
+        let cw = self.renderer.cell_w().max(1) as i32;
+        let ch = self.renderer.cell_h().max(1) as i32;
+        let rows = self.cheatsheet_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let pad = self.px(8);
+        let pad_x = self.px(10);
+        let row_h = ch + self.px(4);
+        let gap = self.px(12);
+        let w = self.px(840).min(bw as i32 - self.px(20)).max(self.px(260));
+        let avail_h = bh as i32 - self.tab_bar_h - self.px(16);
+        let max_rows = self.cheatsheet_max_rows(bh);
+        let (ncols, used_rows, total_rows) = cheatsheet_geometry(rows.len(), max_rows);
+        let max_scroll = total_rows.saturating_sub(used_rows);
+        let scroll = self.cheatsheet_scroll.min(max_scroll);
+        let h = (pad * 2 + ch + self.px(8) + row_h * used_rows as i32).min(avail_h.max(row_h));
+        let full = Rect::new(0, 0, bw as i32, bh as i32);
+        let bg = self.renderer.theme.surface2;
+        let fg = self.renderer.theme.ui_fg;
+        let accent = self.renderer.theme.accent;
+        let title_col = self.renderer.theme.text_dim;
+        let sh = self.px(2).max(1);
+        let x = ((bw as i32 - w) / 2).max(0);
+        let y = (self.tab_bar_h + self.px(8)).max(self.px(28)).min((bh as i32 - h).max(0));
+        render::blend_rect(pixels, bw, bh, full, Rect::new(x + sh, y + sh, w, h), 0x000000, 120);
+        render::fill_rect_opaque(pixels, bw, bh, full, Rect::new(x, y, w, h), bg);
+        render::draw_border(pixels, bw, bh, full, Rect::new(x, y, w, h), accent, self.px(1).max(1));
+        let base0 = y + pad + self.renderer.fonts.baseline;
+        let max_title = ((w - 2 * pad_x).max(1) / cw) as usize;
+        let title_text = if total_rows > used_rows {
+            format!(
+                "Key bindings {}-{} of {} (Up/Down/PgUp/PgDn scroll, Esc close)",
+                scroll + 1,
+                (scroll + used_rows).min(total_rows),
+                total_rows
+            )
+        } else {
+            "Key bindings (press any key to close)".to_string()
+        };
+        let title = fit_text(&title_text, max_title);
+        self.renderer.draw_ui_text(pixels, bw, bh, full, x + pad_x, base0, &title, 0, title_col);
+        let col_w = ((w - 2 * pad_x - gap * (ncols as i32 - 1)) / ncols as i32).max(cw);
+        let maxc = (col_w / cw).max(1) as usize;
+        for dr in 0..used_rows {
+            for col in 0..ncols {
+                let idx = (scroll + dr) * ncols + col;
+                let Some((label, key)) = rows.get(idx) else { continue };
+                let text = fit_text(&format!("{}  {}", label, key), maxc);
+                let ry = y + pad + ch + self.px(8) + row_h * dr as i32;
+                let rx = x + pad_x + col as i32 * (col_w + gap);
+                let base = ry + (row_h - ch) / 2 + self.renderer.fonts.baseline;
+                self.renderer.draw_ui_text(pixels, bw, bh, full, rx, base, &text, 0, fg);
+            }
+        }
+    }
+
     fn binding_text(&self, cmd: Cmd) -> String {
         let Some(b) = self.bindings.iter().find(|b| b.cmd == cmd) else { return String::new() };
         let mut s = String::new();
@@ -3064,7 +3413,7 @@ impl App {
             KEY_F7 => "f7".to_string(), KEY_F8 => "f8".to_string(), KEY_F9 => "f9".to_string(),
             KEY_F10 => "f10".to_string(), KEY_F11 => "f11".to_string(), KEY_F12 => "f12".to_string(),
             KEY_space => "space".to_string(),
-            k if k >= 0x20 && k < 0x7f => (k as u8 as char).to_string(),
+            k if (0x20..0x7f).contains(&k) => (k as u8 as char).to_string(),
             k => format!("0x{:x}", k),
         };
         s.push_str(&key);
@@ -3081,7 +3430,7 @@ impl App {
         let ch = self.renderer.cell_h() as i32;
         let sb = p.term.scrollback.len() as isize;
         let (cx, cy) = p.term.cursor();
-        let row = (sb + cy as isize) - (sb - p.scroll_offset.min(p.term.scrollback.len()) as isize) as isize;
+        let row = (sb + cy as isize) - (sb - p.scroll_offset.min(p.term.scrollback.len()) as isize);
         let sx = self.scale.max(0.1);
         let x = ((inner.x + cx as i32 * cw) as f32 / sx).round() as i32;
         let y = ((inner.y + (row.max(0) as i32) * ch) as f32 / sx).round() as i32;
@@ -3102,7 +3451,7 @@ impl App {
         let h = ch + self.px(8);
         let r = Rect::new(0, bh as i32 - h, bw as i32, h);
         let full = Rect::new(0, 0, bw as i32, bh as i32);
-        let bg = self.renderer.theme.ui_bg;
+        let bg = self.renderer.theme.surface;
         let fg = self.renderer.theme.ui_fg;
         render::fill_rect_opaque(pixels, bw, bh, full, r, bg);
         let base = r.y + (h - ch) / 2 + self.renderer.fonts.baseline;
@@ -3499,6 +3848,7 @@ impl App {
                     scroll_offset: p.scroll_offset,
                     selection: p.selection,
                     cursor_style: p.term.cursor_shape(),
+                    dim: self.cfg.inactive_dim && *id != focus,
                     blink_on: self.cursor_on,
                 };
                 let inner = self.inner_rect(*rect);
@@ -3532,7 +3882,7 @@ impl App {
                     let ch = self.renderer.cell_h() as i32;
                     let sb = p.term.scrollback.len() as isize;
                     let (cx, cy) = p.term.cursor();
-                    let row = ((sb + cy as isize) - (sb - p.scroll_offset.min(p.term.scrollback.len()) as isize) as isize).max(0) as i32;
+                    let row = ((sb + cy as isize) - (sb - p.scroll_offset.min(p.term.scrollback.len()) as isize)).max(0) as i32;
                     let x = inner.x + cx as i32 * cw;
                     let y = inner.y + row * ch;
                     let w = (display_width(&self.ime_preedit) as i32 * cw).max(cw).min((inner.x + inner.w - x).max(cw));
@@ -3551,7 +3901,7 @@ impl App {
             }
             if rects.len() > 1 {
                 let border = self.renderer.theme.border;
-                let split = self.renderer.theme.split;
+                let split = self.renderer.theme.hairline;
                 let t = self.px(1).max(1);
                 for (id, rect) in rects.iter() {
                     let col = if *id == focus { border } else { split };
@@ -3570,8 +3920,21 @@ impl App {
             if self.dnd_offer.is_some() {
                 if let Some(id) = self.pane_at(self.dnd_pos.0, self.dnd_pos.1) {
                     if let Some(rect) = self.pane_rects.get(&id).copied() {
-                        let accent = self.renderer.theme.border;
+                        let accent = self.renderer.theme.accent;
                         render::blend_rect(pixels, bw, bh, full, rect, accent, 35);
+                        render::draw_border(pixels, bw, bh, full, rect, accent, self.px(2).max(2));
+                    }
+                }
+            }
+            if let Some(drag) = &self.pane_drag {
+                if let (Some(target), Some(zone)) = (drag.target, drag.zone) {
+                    if let Some(rect) = self.pane_rects.get(&target).copied() {
+                        let accent = self.renderer.theme.accent;
+                        if zone == DropZone::Swap {
+                            render::blend_rect(pixels, bw, bh, full, rect, accent, 25);
+                        } else if let Some(pr) = drop_preview_rect(rect, zone) {
+                            render::blend_rect(pixels, bw, bh, full, pr, accent, 70);
+                        }
                         render::draw_border(pixels, bw, bh, full, rect, accent, self.px(2).max(2));
                     }
                 }
@@ -3584,6 +3947,9 @@ impl App {
             }
             if self.copy_edit.is_some() {
                 self.draw_copy_editor(pixels, bw, bh);
+            }
+            if self.cheatsheet {
+                self.draw_cheatsheet(pixels, bw, bh);
             }
         }
         // Damage only rows that changed since the previous committed frame. We keep
@@ -3681,6 +4047,9 @@ impl App {
     }
 
     fn handle_ime_commit(&mut self, text: &str) {
+        if self.cheatsheet {
+            return;
+        }
         if self.pending_confirm.is_some() {
             let accept = text.chars().any(|c| c.eq_ignore_ascii_case(&'y') || c == '\n' || c == '\r');
             let cancel = text.chars().any(|c| c.eq_ignore_ascii_case(&'n'));
@@ -3774,10 +4143,7 @@ impl App {
             self.needs_render = true;
             return true;
         }
-        if self.copy_mode || self.pending_confirm.is_some() || self.url_mode {
-            return true;
-        }
-        false
+        self.copy_mode || self.pending_confirm.is_some() || self.url_mode || self.cheatsheet
     }
 
     fn handle_action_key(&mut self, ev: &KeyEvent) {
@@ -3917,7 +4283,7 @@ impl App {
                 leaves_of(&tab.root, &mut leaves);
                 for id in leaves {
                     let Some(p) = self.panes.get(&id) else { continue };
-                    for m in smart::find_matches(&p.term, &query) {
+                    for m in smart::find_matches_opts(&p.term, &query, self.search_case, self.search_word, self.search_regex) {
                         results.push((ti, id, m.0 .0, m.0 .1, m.1 .0, m.1 .1));
                     }
                 }
@@ -3926,7 +4292,7 @@ impl App {
             let ti = self.active_tab;
             let id = self.focus_id();
             if let Some(p) = self.panes.get(&id) {
-                for m in smart::find_matches(&p.term, &query) {
+                for m in smart::find_matches_opts(&p.term, &query, self.search_case, self.search_word, self.search_regex) {
                     results.push((ti, id, m.0 .0, m.0 .1, m.1 .0, m.1 .1));
                 }
             }
@@ -4449,6 +4815,15 @@ impl App {
             SettingId::ConfirmClose => self.cfg.confirm_close.to_string(),
             SettingId::CopyOnSelect => self.cfg.copy_on_select.to_string(),
             SettingId::Fullscreen => self.is_fullscreen.to_string(),
+            SettingId::TabBar => match self.cfg.tab_bar {
+                crate::config::TabBarPref::Auto => "auto",
+                crate::config::TabBarPref::Always => "always",
+                crate::config::TabBarPref::Never => "never",
+            }
+            .into(),
+            SettingId::InactiveDim => self.cfg.inactive_dim.to_string(),
+            SettingId::FocusFollowMouse => self.cfg.focus_follow_mouse.to_string(),
+            SettingId::LineHeight => format!("{:.2}", self.cfg.line_height),
             SettingId::Alpha => format!("{:.2}", self.cfg.alpha as f32 / 255.0),
             SettingId::Padding => self.cfg.padding.to_string(),
             SettingId::PaneGap => self.cfg.pane_gap.to_string(),
@@ -4538,6 +4913,23 @@ impl App {
                 self.run_command(Cmd::Fullscreen);
                 self.cfg.fullscreen = self.is_fullscreen;
             }
+            SettingId::TabBar => {
+                use crate::config::TabBarPref;
+                self.cfg.tab_bar = match self.cfg.tab_bar {
+                    TabBarPref::Auto => TabBarPref::Always,
+                    TabBarPref::Always => TabBarPref::Never,
+                    TabBarPref::Never => TabBarPref::Auto,
+                };
+                self.update_chrome();
+                self.relayout();
+            }
+            SettingId::InactiveDim => {
+                self.cfg.inactive_dim = !self.cfg.inactive_dim;
+                self.needs_render = true;
+            }
+            SettingId::FocusFollowMouse => {
+                self.cfg.focus_follow_mouse = !self.cfg.focus_follow_mouse;
+            }
             _ => return Err(format!("{} is edited as text", id.name())),
         }
         let key = id.name();
@@ -4559,6 +4951,21 @@ impl App {
                 self.renderer.theme.alpha = a;
                 self.renderer.refresh_theme();
                 self.rebuild_buffer();
+            }
+            SettingId::LineHeight => {
+                let f = v.parse::<f32>().map_err(|_| format!("invalid line_height `{}`", v))?;
+                if !f.is_finite() {
+                    return Err(format!("invalid line_height `{}`", v));
+                }
+                let lh = f.clamp(0.8, 2.0);
+                self.cfg.line_height = lh;
+                self.renderer.fonts.line_height = lh;
+                let px = self.renderer.fonts.px;
+                let dpi = self.force_scale.unwrap_or(self.scale);
+                self.renderer.set_px(px, dpi);
+                self.update_chrome();
+                self.rebuild_buffer();
+                self.relayout();
             }
             SettingId::Padding => {
                 let n = v.parse::<i32>().map_err(|_| format!("invalid padding `{}`", v))?;
@@ -5082,6 +5489,33 @@ impl App {
             let _ = self.kb.key_event(evdev, false);
             return;
         }
+        if self.cheatsheet {
+            let (visible, max_scroll) = self.cheatsheet_scroll_bounds();
+            let mut close = false;
+            match ev.keysym {
+                KEY_Up | KEY_k => {
+                    self.cheatsheet_scroll = self.cheatsheet_scroll.saturating_sub(1);
+                }
+                KEY_Down | KEY_j => {
+                    self.cheatsheet_scroll = (self.cheatsheet_scroll + 1).min(max_scroll);
+                }
+                KEY_Page_Up => {
+                    self.cheatsheet_scroll = self.cheatsheet_scroll.saturating_sub(visible);
+                }
+                KEY_Page_Down => {
+                    self.cheatsheet_scroll = (self.cheatsheet_scroll + visible).min(max_scroll);
+                }
+                KEY_Escape | KEY_q => close = true,
+                _ => close = true,
+            }
+            if close {
+                self.cheatsheet = false;
+                self.cheatsheet_scroll = 0;
+            }
+            let _ = self.kb.key_event(evdev, false);
+            self.needs_render = true;
+            return;
+        }
         if self.palette.is_some() {
             self.handle_palette_key(&ev);
             let _ = self.kb.key_event(evdev, false);
@@ -5353,6 +5787,37 @@ impl App {
             Cmd::ResetTerminal => self.reset_terminal(),
             Cmd::PromptPrev => self.jump_prompt(false),
             Cmd::PromptNext => self.jump_prompt(true),
+            Cmd::SearchRegexToggle => {
+                self.search_regex = !self.search_regex;
+                self.set_status(format!("search regex: {}", if self.search_regex { "on" } else { "off" }), 2000);
+                if self.search_mode && !self.search_query.is_empty() {
+                    self.search_query_changed();
+                }
+                self.needs_render = true;
+            }
+            Cmd::SearchCaseToggle => {
+                self.search_case = !self.search_case;
+                self.set_status(format!("search case sensitive: {}", if self.search_case { "on" } else { "off" }), 2000);
+                if self.search_mode && !self.search_query.is_empty() {
+                    self.search_query_changed();
+                }
+                self.needs_render = true;
+            }
+            Cmd::SearchWordToggle => {
+                self.search_word = !self.search_word;
+                self.set_status(format!("search whole word: {}", if self.search_word { "on" } else { "off" }), 2000);
+                if self.search_mode && !self.search_query.is_empty() {
+                    self.search_query_changed();
+                }
+                self.needs_render = true;
+            }
+            Cmd::Cheatsheet => {
+                self.reset_modal();
+                self.cheatsheet = true;
+                self.cheatsheet_scroll = 0;
+                self.needs_render = true;
+            }
+            Cmd::ExportScrollback => self.export_scrollback(),
             Cmd::Quit => {
                 if self.cfg.confirm_close {
                     self.pending_confirm = Some(PendingConfirm::CloseWindow);
@@ -5377,6 +5842,68 @@ impl App {
         }
     }
 
+    fn saved_layout(&self) -> Option<SavedLayout> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            let mut leaves = Vec::new();
+            leaves_of(&tab.root, &mut leaves);
+            let mut panes = Vec::with_capacity(leaves.len());
+            for id in leaves {
+                let p = self.panes.get(&id)?;
+                let cwd = p
+                    .osc_cwd
+                    .clone()
+                    .or_else(|| proc_cwd(p.pty.pid))
+                    .or_else(|| p.cwd.clone());
+                panes.push((id, cwd));
+            }
+            tabs.push(SavedTab {
+                focus: tab.focus,
+                zoomed: tab.zoomed,
+                cwd: tab.cwd.clone(),
+                root: tab.root.clone(),
+                panes,
+            });
+        }
+        Some(SavedLayout { active: self.active_tab.min(self.tabs.len() - 1), tabs })
+    }
+
+    fn save_layout(&self) {
+        let Some(path) = layout_file_path() else { return };
+        let Some(layout) = self.saved_layout() else { return };
+        if let Some(dir) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                eprintln!("vesper: save layout: {}: {}", path.display(), e);
+                return;
+            }
+        }
+        if let Err(e) = std::fs::write(&path, serialize_layout(&layout)) {
+            eprintln!("vesper: save layout: {}: {}", path.display(), e);
+        }
+    }
+
+    fn export_scrollback(&mut self) {
+        let id = self.focus_id();
+        let Some(text) = self.panes.get(&id).map(|p| p.term.scrollback_text()) else { return };
+        let Some(dir) = state_dir() else {
+            self.set_status("export failed: no state directory".into(), 3000);
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.set_status(format!("export failed: {}", e), 3000);
+            return;
+        }
+        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let path = dir.join(format!("scrollback-{}.txt", ms));
+        match std::fs::write(&path, text) {
+            Ok(()) => self.set_status(format!("exported scrollback: {}", path.display()), 5000),
+            Err(e) => self.set_status(format!("export failed: {}: {}", path.display(), e), 4000),
+        }
+    }
+
     fn reload_config(&mut self) {
         let mut newcfg = Config::load_with(self.cfg.config_override.as_deref(), self.cfg.cwd.as_deref(), self.cfg.command.as_deref());
         let errors = newcfg.blocking_errors();
@@ -5387,6 +5914,7 @@ impl App {
             return;
         }
         newcfg.config_override = self.cfg.config_override.clone();
+        newcfg.restore = self.cfg.restore;
         let diags = newcfg.diagnostics.clone();
         let dark = self.renderer.theme.dark;
         match Renderer::new_with_config(&newcfg, dark) {
@@ -5628,6 +6156,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn menu_layout(&self, bw: i32, bh: i32) -> Option<(Rect, Vec<(Rect, MenuAction, String)>)> {
         let m = self.action_menu.as_ref()?;
         let labels: Vec<String> = m
@@ -6073,6 +6602,20 @@ impl App {
 
     fn tick(&mut self) {
         let now = now_ms(self.start);
+        let mut proc_changed = false;
+        for p in self.panes.values_mut() {
+            if now >= p.proc_at {
+                p.proc_at = now + 1000;
+                let name = fg_proc_name(p.pty.master, p.pty.pid);
+                if name != p.proc_name {
+                    p.proc_name = name;
+                    proc_changed = true;
+                }
+            }
+        }
+        if proc_changed {
+            self.needs_render = true;
+        }
         let blinks = self.cursor_blinks();
         if self.focused && blinks && now >= self.blink_at {
             self.cursor_on = !self.cursor_on;
@@ -6203,6 +6746,7 @@ impl App {
                     d = Some(d.map(|x| x.min(due)).unwrap_or(due));
                 }
             }
+            d = Some(d.map(|x| x.min(p.proc_at)).unwrap_or(p.proc_at));
         }
         if let Some((_, until)) = &self.status_msg {
             d = Some(d.map(|x| x.min(*until)).unwrap_or(*until));
@@ -6671,6 +7215,12 @@ impl App {
             self.needs_render = true;
             return;
         }
+        if pressed && self.cheatsheet {
+            self.cheatsheet = false;
+            self.cheatsheet_scroll = 0;
+            self.needs_render = true;
+            return;
+        }
         if pressed && self.palette.is_some() {
             self.palette = None;
             self.needs_render = true;
@@ -6753,7 +7303,7 @@ impl App {
                 }
                 if let Some(id) = self.pane_at(px, py) {
                     if (py as i32) >= self.tab_bar_h {
-                        self.pane_drag = Some(PaneDrag { src: id });
+                        self.pane_drag = Some(PaneDrag { src: id, target: None, zone: None });
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             tab.focus = id;
                         }
@@ -6996,7 +7546,8 @@ impl App {
                     self.needs_render = true;
                     return;
                 }
-                if self.pane_drag.take().is_some() {
+                if self.pane_drag.is_some() {
+                    self.finish_pane_drag();
                     self.needs_render = true;
                     return;
                 }
@@ -7150,7 +7701,12 @@ fn parse_binding(spec: &str, cmd: Cmd) -> Option<Binding> {
             }
         }
     }
-    if got { Some(b) } else { None }
+    if got {
+        b.key = norm_key(b.key, b.shift);
+        Some(b)
+    } else {
+        None
+    }
 }
 
 fn filter_commands(query: &str) -> Vec<CmdInfo> {
@@ -7325,6 +7881,7 @@ fn disarm_timer(fd: RawFd) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_with(
     cli_config: Option<&str>,
     cli_cwd: Option<&str>,
@@ -7333,6 +7890,7 @@ pub fn run_with(
     fullscreen: bool,
     title: Option<&str>,
     app_id: Option<&str>,
+    restore: bool,
 ) -> io::Result<()> {
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|s| !s.is_empty());
     std::env::remove_var("XDG_ACTIVATION_TOKEN");
@@ -7356,6 +7914,9 @@ pub fn run_with(
     }
     if let Some(a) = app_id {
         cfg.app_id = Some(a.to_string());
+    }
+    if restore {
+        cfg.restore = true;
     }
     run_window(cfg, None, activation_token)
 }
@@ -7387,20 +7948,20 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         renderer.set_px(cfg.font_px, init_scale);
     }
 
-    let conn = Connection::connect_to_env().map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wayland connect: {}", e)))?;
+    let conn = Connection::connect_to_env().map_err(|e| io::Error::other(format!("wayland connect: {}", e)))?;
     let (globals, mut event_queue) = registry_queue_init::<App>(&conn)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wayland registry: {}", e)))?;
+        .map_err(|e| io::Error::other(format!("wayland registry: {}", e)))?;
     let qh: QueueHandle<App> = event_queue.handle();
 
     let compositor: wl_compositor::WlCompositor = globals
         .bind(&qh, 1..=6, ())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wl_compositor: {}", e)))?;
+        .map_err(|e| io::Error::other(format!("wl_compositor: {}", e)))?;
     let shm: wl_shm::WlShm = globals
         .bind(&qh, 1..=2, ())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wl_shm: {}", e)))?;
+        .map_err(|e| io::Error::other(format!("wl_shm: {}", e)))?;
     let wm_base: xdg_wm_base::XdgWmBase = globals
         .bind(&qh, 1..=6, ())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdg_wm_base: {}", e)))?;
+        .map_err(|e| io::Error::other(format!("xdg_wm_base: {}", e)))?;
 
     let globals_list = globals.contents().clone_list();
     let seat: Option<wl_seat::WlSeat> = globals_list
@@ -7483,20 +8044,66 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
     let mut panes;
     let tabs;
     let next_pane_id;
+    let active_tab;
     if let Some(d) = initial {
         panes = d.panes;
         tabs = d.tabs;
         next_pane_id = d.next_pane_id;
+        active_tab = 0;
     } else {
         let cols = (((cfg.init_w as f32 * init_scale).round() as i32 - 2 * init_pad).max(1) as usize / cw.max(1)).max(1);
         let rows = ((((cfg.init_h as f32 * init_scale).round() as i32 - base_tab_h - 2 * init_pad).max(1) as usize) / ch.max(1)).max(1);
         let initial_cwd = cfg.cwd.clone().or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()));
-        let mut first = Pane::new(cols, rows, cw as u16, ch as u16, &cfg, initial_cwd.as_deref(), cfg.command.as_deref())?;
-        first.term.set_theme_colors(renderer.theme.fg, renderer.theme.bg);
-        panes = HashMap::new();
-        panes.insert(1u64, first);
-        tabs = vec![Tab { root: Node::Leaf(1), focus: 1, cwd: initial_cwd, zoomed: false }];
-        next_pane_id = 2u64;
+        let mut restored = None;
+        if cfg.restore {
+            if let Some(path) = layout_file_path() {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => match parse_layout(&text) {
+                        Some(layout) => restored = Some(layout),
+                        None => eprintln!("vesper: ignoring invalid layout {}", path.display()),
+                    },
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        eprintln!("vesper: read layout {}: {}", path.display(), e);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if let Some(saved) = restored {
+            let active = saved.active;
+            if let Some((p, t, next)) = spawn_restored_layout(
+                &cfg,
+                &saved,
+                cols,
+                rows,
+                cw as u16,
+                ch as u16,
+                initial_cwd.as_deref(),
+                renderer.theme.fg,
+                renderer.theme.bg,
+            ) {
+                panes = p;
+                tabs = t;
+                next_pane_id = next;
+                active_tab = active;
+            } else {
+                let mut first = Pane::new(cols, rows, cw as u16, ch as u16, &cfg, initial_cwd.as_deref(), cfg.command.as_deref())?;
+                first.term.set_theme_colors(renderer.theme.fg, renderer.theme.bg);
+                panes = HashMap::new();
+                panes.insert(1u64, first);
+                tabs = vec![Tab { root: Node::Leaf(1), focus: 1, cwd: initial_cwd, zoomed: false }];
+                next_pane_id = 2u64;
+                active_tab = 0;
+            }
+        } else {
+            let mut first = Pane::new(cols, rows, cw as u16, ch as u16, &cfg, initial_cwd.as_deref(), cfg.command.as_deref())?;
+            first.term.set_theme_colors(renderer.theme.fg, renderer.theme.bg);
+            panes = HashMap::new();
+            panes.insert(1u64, first);
+            tabs = vec![Tab { root: Node::Leaf(1), focus: 1, cwd: initial_cwd, zoomed: false }];
+            next_pane_id = 2u64;
+            active_tab = 0;
+        }
     }
 
     pty::install_sigchld();
@@ -7606,9 +8213,14 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         tab_drag: None,
         bindings,
         palette: None,
+        cheatsheet: false,
+        cheatsheet_scroll: 0,
         search_mode: false,
         search_query: String::new(),
         search_cursor: 0,
+        search_case: false,
+        search_word: false,
+        search_regex: false,
         search_pos: None,
         search_matches: 0,
         search_index: 0,
@@ -7630,7 +8242,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         renderer,
         panes,
         tabs,
-        active_tab: 0,
+        active_tab,
         next_pane_id,
         pane_rects: HashMap::new(),
         tab_bar_h: base_tab_h,
@@ -7672,7 +8284,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         }
         event_queue
             .dispatch_pending(&mut app)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wayland dispatch: {:?}", e)))?;
+            .map_err(|e| io::Error::other(format!("wayland dispatch: {:?}", e)))?;
 
         app.pump_portal();
         app.sync_focus_report();
@@ -7707,13 +8319,13 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         pty::reap_children();
         app.collect_exit_statuses();
         // Close panes only after their final frame has been drawn and queued.
-        let closing: Vec<u64> = app.pending_close.drain(..).collect();
+        let closing: Vec<u64> = std::mem::take(&mut app.pending_close);
         for id in closing {
             app.close_pane(id);
         }
         event_queue
             .flush()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("wayland flush: {:?}", e)))?;
+            .map_err(|e| io::Error::other(format!("wayland flush: {:?}", e)))?;
         if !app.running {
             break;
         }
@@ -7743,7 +8355,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         }
         let now = now_ms(app.start);
         let timeout = match app.next_deadline() {
-            Some(d) => d.saturating_sub(now).min(60000).max(1) as i32,
+            Some(d) => d.saturating_sub(now).clamp(1, 60000) as i32,
             None => -1,
         };
         if timeout >= 0 {
@@ -7803,6 +8415,9 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         // commands don't lose buffered output.
         let _ = pty::reap_children();
     }
+    if app.cfg.restore && app.fatal_error.is_none() {
+        app.save_layout();
+    }
     for p in app.panes.values_mut() {
         p.pty.terminate();
     }
@@ -7812,7 +8427,7 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         libc::close(app.timerfd);
     }
     if let Some(err) = app.fatal_error.take() {
-        return Err(io::Error::new(io::ErrorKind::Other, err));
+        return Err(io::Error::other(err));
     }
     Ok(())
 }
@@ -7874,11 +8489,9 @@ impl Dispatch<wl_output::WlOutput, ()> for App {
                 state.output_scale = state.output_scales.values().copied().max().unwrap_or(factor);
                 state.update_scale_from_outputs();
             }
-            wl_output::Event::Geometry { transform, .. } => {
-                if let WEnum::Value(t) = transform {
-                    state.output_transforms.insert(output.id(), t);
-                    state.update_output_transform();
-                }
+            wl_output::Event::Geometry { transform: WEnum::Value(t), .. } => {
+                state.output_transforms.insert(output.id(), t);
+                state.update_output_transform();
             }
             _ => {}
         }
@@ -7934,13 +8547,12 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()> 
                     let _ = f.write_all(&state.primary_data);
                 }
             }
-            zwp_primary_selection_source_v1::Event::Cancelled => {
-                if state.primary_source.as_ref().map(|s| s.id() == src.id()).unwrap_or(false) {
+            zwp_primary_selection_source_v1::Event::Cancelled
+                if state.primary_source.as_ref().map(|s| s.id() == src.id()).unwrap_or(false) => {
                     if let Some(s) = state.primary_source.take() {
                         s.destroy();
                     }
                 }
-            }
             _ => {}
         }
     }
@@ -8147,12 +8759,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
 
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for App {
     fn event(state: &mut Self, _deco: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, event: zxdg_toplevel_decoration_v1::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
-        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
-            if let WEnum::Value(m) = mode {
-                state.decor_configured = true;
-                state.decor_server_side = m == zxdg_toplevel_decoration_v1::Mode::ServerSide;
-                state.relayout();
-            }
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode: WEnum::Value(m) } = event {
+            state.decor_configured = true;
+            state.decor_server_side = m == zxdg_toplevel_decoration_v1::Mode::ServerSide;
+            state.relayout();
         }
     }
 }
@@ -8213,14 +8823,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     fn event(state: &mut Self, _kb: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _data: &(), _conn: &Connection, _qh: &QueueHandle<Self>) {
         match event {
-            wl_keyboard::Event::Keymap { format, fd, .. } => {
-                if let WEnum::Value(f) = format {
-                    let code = match f {
-                        wl_keyboard::KeymapFormat::XkbV1 => 1,
-                        _ => 0,
-                    };
-                    state.kb.set_keymap(fd, code);
-                }
+            wl_keyboard::Event::Keymap { format: WEnum::Value(f), fd, .. } => {
+                let code = match f {
+                    wl_keyboard::KeymapFormat::XkbV1 => 1,
+                    _ => 0,
+                };
+                state.kb.set_keymap(fd, code);
             }
             wl_keyboard::Event::Enter { serial, .. } => {
                 state.serial = serial;
@@ -8272,6 +8880,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 state.last_mouse_cell = None;
                 state.sync_clipboard_owner();
                 state.sync_primary_owner();
+                state.focus_follow_at(state.pointer_pos.0, state.pointer_pos.1);
                 state.update_cursor_shape();
             }
             wl_pointer::Event::Leave { .. } => {
@@ -8327,10 +8936,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     }
                     return;
                 }
-                if let Some(src) = state.pane_drag.as_ref().map(|d| d.src) {
-                    if let Some(id) = state.pane_at(px, py).filter(|t| *t != src) {
-                        state.swap_panes(src, id);
-                    }
+                if state.pane_drag.is_some() {
+                    state.update_pane_drag(px, py);
                     state.update_cursor_shape();
                     return;
                 }
@@ -8338,6 +8945,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     state.drag_split_to(px, py);
                     state.update_cursor_shape();
                     return;
+                }
+                if !state.pointer_down {
+                    state.focus_follow_at(px, py);
                 }
                 if state.pointer_down {
                     let id = state.pointer_pane;
@@ -8347,19 +8957,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         && !state.kb.mod_active("Alt")
                         && !state.kb.mod_active("Mod1");
                     if plain_drag {
-                        if let Some(target) = state.pane_at(px, py).filter(|t| *t != id) {
-                            if state.swap_panes(id, target) {
-                                for pane in [id, target] {
-                                    if let Some(p) = state.panes.get_mut(&pane) {
-                                        p.selection = None;
-                                        p.selecting = false;
+                        let selection_extended = state
+                            .panes
+                            .get(&id)
+                            .and_then(|p| p.selection)
+                            .map(|s| s.start != s.end)
+                            .unwrap_or(false);
+                        if !selection_extended {
+                            if let Some(target) = state.pane_at(px, py).filter(|t| *t != id) {
+                                if state.swap_panes(id, target) {
+                                    for pane in [id, target] {
+                                        if let Some(p) = state.panes.get_mut(&pane) {
+                                            p.selection = None;
+                                            p.selecting = false;
+                                        }
                                     }
+                                    state.pointer_down = false;
+                                    state.sel_scroll_dir = 0;
+                                    state.sel_scroll_at = 0;
+                                    state.update_cursor_shape();
+                                    return;
                                 }
-                                state.pointer_down = false;
-                                state.sel_scroll_dir = 0;
-                                state.sel_scroll_at = 0;
-                                state.update_cursor_shape();
-                                return;
                             }
                         }
                     }
@@ -8388,20 +9006,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 }
                 state.update_cursor_shape();
             }
-            wl_pointer::Event::Button { serial, button, state: bs, .. } => {
-                if let WEnum::Value(b) = bs {
-                    let pressed = b == wl_pointer::ButtonState::Pressed;
-                    state.pointer_button(button, pressed, serial);
-                    state.update_cursor_shape();
-                }
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(b), .. } => {
+                let pressed = b == wl_pointer::ButtonState::Pressed;
+                state.pointer_button(button, pressed, serial);
+                state.update_cursor_shape();
             }
-            wl_pointer::Event::Axis { axis, value, .. } => {
-                if let WEnum::Value(a) = axis {
-                    match a {
-                        wl_pointer::Axis::VerticalScroll => state.handle_wheel(value),
-                        wl_pointer::Axis::HorizontalScroll => state.handle_hwheel(value),
-                        _ => {}
-                    }
+            wl_pointer::Event::Axis { axis: WEnum::Value(a), value, .. } => {
+                match a {
+                    wl_pointer::Axis::VerticalScroll => state.handle_wheel(value),
+                    wl_pointer::Axis::HorizontalScroll => state.handle_hwheel(value),
+                    _ => {}
                 }
             }
             _ => {}
@@ -8424,22 +9038,29 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
             }
             wl_data_device::Event::Enter { serial, x, y, id, .. } => {
                 let s = state.scale as f64;
-                state.dnd_pos = (x as f64 * s, y as f64 * s);
+                state.dnd_pos = (x * s, y * s);
                 if let Some(offer) = id {
                     state.dnd_mimes = state.offer_mimes_map.remove(&offer.id()).unwrap_or_default();
-                    if state.dnd_mimes.iter().any(|m| m == "text/uri-list") {
-                        offer.accept(serial, Some("text/uri-list".to_string()));
+                    let mime = if state.dnd_mimes.iter().any(|m| m == "text/uri-list") {
+                        Some("text/uri-list")
                     } else if state.dnd_mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
-                        offer.accept(serial, Some("text/plain;charset=utf-8".to_string()));
+                        Some("text/plain;charset=utf-8")
                     } else {
-                        offer.accept(serial, None);
+                        None
+                    };
+                    offer.accept(serial, mime.map(|m| m.to_string()));
+                    if mime.is_some() && offer.version() >= 3 {
+                        offer.set_actions(
+                            wl_data_device_manager::DndAction::Copy,
+                            wl_data_device_manager::DndAction::Copy,
+                        );
                     }
                     state.dnd_offer = Some(offer);
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
                 let s = state.scale as f64;
-                state.dnd_pos = (x as f64 * s, y as f64 * s);
+                state.dnd_pos = (x * s, y * s);
             }
             wl_data_device::Event::Leave => {
                 if let Some(o) = state.dnd_offer.take() {
@@ -8478,13 +9099,12 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
                 let mut f = File::from(fd);
                 let _ = f.write_all(&state.clipboard_data);
             }
-            wl_data_source::Event::Cancelled => {
-                if state.source.as_ref().map(|s| s.id() == src.id()).unwrap_or(false) {
+            wl_data_source::Event::Cancelled
+                if state.source.as_ref().map(|s| s.id() == src.id()).unwrap_or(false) => {
                     if let Some(s) = state.source.take() {
                         s.destroy();
                     }
                 }
-            }
             _ => {}
         }
     }
@@ -8629,6 +9249,99 @@ pub fn sanitize_paste(text: &str) -> String {
 #[cfg(test)]
 mod extra_tests {
     use super::*;
+
+    #[test]
+    fn layout_roundtrip_and_validation() {
+        let root = Node::Split {
+            axis: Axis::LeftRight,
+            ratio: 0.3,
+            a: Box::new(Node::Leaf(1)),
+            b: Box::new(Node::Split {
+                axis: Axis::TopBottom,
+                ratio: 0.7,
+                a: Box::new(Node::Leaf(2)),
+                b: Box::new(Node::Leaf(3)),
+            }),
+        };
+        let layout = SavedLayout {
+            active: 1,
+            tabs: vec![
+                SavedTab {
+                    focus: 1,
+                    zoomed: false,
+                    cwd: Some("/tmp/work".into()),
+                    root,
+                    panes: vec![
+                        (1, Some("/tmp/work".into())),
+                        (2, Some("/tmp/a\tb".into())),
+                        (3, None),
+                    ],
+                },
+                SavedTab {
+                    focus: 7,
+                    zoomed: true,
+                    cwd: None,
+                    root: Node::Leaf(7),
+                    panes: vec![(7, Some("/".into()))],
+                },
+            ],
+        };
+        let text = serialize_layout(&layout);
+        let back = parse_layout(&text).unwrap();
+        assert_eq!(back.active, 1);
+        assert_eq!(back.tabs.len(), 2);
+        assert_eq!(back.tabs[0].focus, 1);
+        assert_eq!(back.tabs[0].panes, layout.tabs[0].panes);
+        assert_eq!(back.tabs[0].cwd.as_deref(), Some("/tmp/work"));
+        assert_eq!(back.tabs[1].panes, vec![(7, Some("/".into()))]);
+        assert!(back.tabs[1].zoomed);
+        let mut leaves = Vec::new();
+        leaves_of(&back.tabs[0].root, &mut leaves);
+        assert_eq!(leaves, vec![1, 2, 3]);
+        assert!(parse_layout("vesper-layout\t1\nactive\t9\n").is_none());
+        assert!(parse_layout("bad").is_none());
+        assert!(parse_layout(
+            "vesper-layout\t1\nactive\t0\ntab\t1\t0\t-\nroot\tL1,L2\npane\t1\t-\n"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn palette_selected_row_contrasts_with_panel() {
+        for scheme in [Scheme::Default, Scheme::Flexoki, Scheme::Vscode, Scheme::Kanso] {
+            for dark in [true, false] {
+                let t = render::Theme::new_with_scheme(255, dark, scheme);
+                assert_ne!(
+                    palette_selected_bg(&t),
+                    t.ui_active_bg,
+                    "scheme={:?} dark={}",
+                    scheme,
+                    dark
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cheatsheet_geometry_pages_small_windows() {
+        assert_eq!(cheatsheet_geometry(50, 10), (2, 10, 25));
+        assert_eq!(cheatsheet_geometry(5, 10), (1, 5, 5));
+        assert_eq!(cheatsheet_geometry(1, 1), (1, 1, 1));
+        assert_eq!(cheatsheet_geometry(0, 4), (1, 1, 1));
+        assert_eq!(cheatsheet_geometry(2, 1), (2, 1, 1));
+    }
+
+    #[test]
+    fn cheatsheet_binding_and_drop_preview() {
+        let bs = build_bindings(&[]);
+        let cs = bs.iter().find(|b| b.cmd == Cmd::Cheatsheet).unwrap();
+        let ev = KeyEvent { keysym: '?' as u32, ctrl: true, shift: true, ..Default::default() };
+        assert!(binding_matches(cs, &ev));
+        let r = Rect::new(10, 20, 100, 80);
+        assert_eq!(drop_preview_rect(r, DropZone::Swap), None);
+        assert_eq!(drop_preview_rect(r, DropZone::Left), Some(Rect::new(10, 20, 50, 80)));
+        assert_eq!(drop_preview_rect(r, DropZone::Bottom), Some(Rect::new(10, 60, 100, 40)));
+    }
 
     #[test]
     fn bindings_parse_and_override() {

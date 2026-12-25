@@ -5,13 +5,19 @@ Possible / QoL / nice-to-have work. Effort: `S` < 1 day, `M` 1-4 days,
 
 ## Shipped in 0.2.x
 
-- **Trust & tooling** — PTY error watcher; headless mock Wayland harness
-  (`tests/mock_wayland.rs`: real socket, xdg configure, shm buffer rotation under
-  release pressure, PTY-output redraws, close handling).
+- **Trust & tooling** — PTY error watcher; isolated headless-sway live interaction
+  tests for pointer drags, splits, palettes, themes and window state.
 - **Daily workflow** — editable scrollback copy mode (word/paragraph/linewise/block
   motions, edit-before-copy modal); two-pass streaming reflow with per-chunk buffer
-  reuse (no full logical-line or output-row buffers).
-- **Scrollback & search** — Unicode-aware search across all panes/tabs.
+  reuse (no full logical-line or output-row buffers); `--restore` saves/loads tabs,
+  split trees and per-pane cwds on clean exit; pane drag docking (edge split zones,
+  center swap) and selection-drag precedence; keybindings cheat sheet overlay and
+  scrollback export command.
+- **Scrollback & search** — Unicode-aware search across all panes/tabs with
+  case-sensitive, whole-word and POSIX ERE regex toggles.
+- **Layout & appearance** — configurable `tab_bar` visibility, `inactive_dim`,
+  `focus_follow_mouse`, `line_height`; foreground process name in tab titles;
+  `--restore` layout persistence.
 - **Input polish** — IME inline preedit at cursor; touchpad swipe gestures
   (horizontal switches tabs, vertical scrolls scrollback) and pinch-to-zoom font.
 - **Packaging** — Arch `PKGBUILD`, RPM spec, Debian packaging recipe, man page,
@@ -28,9 +34,9 @@ Possible / QoL / nice-to-have work. Effort: `S` < 1 day, `M` 1-4 days,
 
 ## Later (months)
 
-- Text: full grapheme cluster storage (ZWJ emoji), color bitmap emoji
-- Mouse: horizontal wheel gestures beyond line/axis reporting
-- Shell: OSC 133 prompt marks, exits and remote prompt navigation refinements
+- Text: remaining Unicode segmentation edge cases (Indic conjuncts, unusual combining sequences)
+- Mouse: horizontal wheel actions beyond line/axis reporting
+- Shell: OSC 133 exit-status tracking and remote prompt navigation refinements
 
 ## Maybe (someday)
 

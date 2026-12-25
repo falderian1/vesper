@@ -13,12 +13,11 @@ cargo build --release
 CLI options: `--help`, `--version`, `--config PATH`, `--cwd PATH`, `--command CMD`
 (`-d`, `-e` short forms; `--command` runs via `shell -c` in the initial pane),
 `--geometry WxH`, `--fullscreen`, `--title TITLE`, `--class CLASS` / `--app-id ID`,
-and `--check-config` (validate config, report diagnostics, exit non-zero on issues).
-Run `cargo test` for unit tests (VT grid, reflow, fuzz/golden checks, selection,
-key encoding, renderer, config, URL/smart tokens, bindings, themes, protocol replies)
-and integration tests (`tests/cli.rs`, plus the headless mock Wayland harness in
-`tests/mock_wayland.rs` that drives the real binary through configure, shm buffer
-rotation, PTY output redraws and close).
+`--restore` (reload tabs/panes layout saved on clean exit), and `--check-config`
+(validate config, report diagnostics, exit non-zero on issues).
+Run `cargo test` for the unit test suite (VT grid, reflow, fuzz/golden checks,
+selection, key encoding, renderer, config, URL/smart tokens, bindings, themes,
+protocol replies).
 
 ## Features
 
@@ -53,10 +52,14 @@ rotation, PTY output redraws and close).
   (`Keybinding: key_<command> = chord`) let you rebind or disable hotkeys from the
   palette (`none` disables) and are saved to `key_<command>` as well. Saved changes
   report `saved <key> -> <path>`; env-overridden settings show `[env]`; `Ctrl+R` on a
-  setting removes its config key to reset it to default.
+  setting removes its config key to reset it to default. Palette settings include
+  `tab_bar`, `inactive_dim`, `focus_follow_mouse`, and `line_height`.
 - Search (`Ctrl+Shift+F`): type query, live match count and highlight (Unicode
-  case-insensitive, joins soft wraps, maps wide cells), Enter/Down next, Up previous,
-  Esc close; optional `search_scope = all` searches every pane/tab. Paste with Ctrl+V.
+  case-insensitive by default, joins soft wraps, maps wide cells), Enter/Down next,
+  Up previous, Esc close; palette commands toggle regex (`search-regex`), case
+  sensitivity (`search-case`), and whole-word matching (`search-word`), shown as
+  flags in the status bar. Optional `search_scope = all` searches every pane/tab.
+  Paste with Ctrl+V.
 - Keyboard copy mode (`Ctrl+Shift+G`): vi-style h/j/k/l/arrows move, w/b/e word motion,
   `^` first non-blank, `{`/`}` paragraph, g/G top/bottom, 0/$ logical line ends across soft
   wraps, PgUp/PgDn page, v/space set anchor, V linewise selection, Ctrl+V block selection,
@@ -72,10 +75,16 @@ rotation, PTY output redraws and close).
   cwd; configurable keybindings (`key_<command>`).
 - Configurable inner padding around the grid (`VESPER_PADDING`, default 8 px) and
   gap between split panes (`VESPER_PANE_GAP`, default 1 px).
-- Tabs and split panes (binary split tree, per-pane PTY, active-pane border).
+- Tabs and split panes (binary split tree, per-pane PTY, active-pane border);
+  `tab_bar = auto|always|never`, `inactive_dim` dims unfocused pane text,
+  `focus_follow_mouse` focuses panes on pointer hover, `line_height` scales row
+  height. Tab titles prefer pane title → foreground process name → cwd basename → `vesper`.
+  `--restore` saves tabs/splits/focus/zoomed state and per-pane cwds on clean exit
+  to `$XDG_STATE_HOME/vesper/layout` and reloads them at startup.
 - Server-side decorations via `xdg-decoration` when the compositor provides them;
   falls back to a built-in tab/title strip (CSD) with minimize/maximize/close buttons
-  (opaque region set when alpha=255); title falls back to pane title → cwd basename → `vesper`.
+  (opaque region set when alpha=255); title falls back to pane title → foreground
+  process name → cwd basename → `vesper`.
   Commands: fullscreen (F11, or palette), maximize, minimize, reload-config, config-errors.
 - Mouse selection: drag / double-click smart token (URL, path, `file:line:col`, email,
   git hash, UUID, IP, number, flag) / triple-click logical line across soft wraps /
@@ -119,13 +128,16 @@ rotation, PTY output redraws and close).
   `text-input-v3` (inline preedit drawn at cursor, commit routed to modals/PTY,
   delete-surrounding bounded in modals, UTF-8 safe), grapheme-cluster storage (combining
   marks, ZWJ sequences, emoji modifiers/regional indicators), sixel and minimal
-  kitty/vesper PNG graphics placements, Wayland drag-and-drop of text/uri-list (paths
-  shell-quoted into the target pane; DnD target pane is previewed while dragging).
+  kitty/vesper PNG graphics placements, Wayland drag-and-drop of text/uri-list and
+  plain text (paths shell-quoted into the target pane; copy action negotiated for
+  version-3 data offers; target pane previewed while dragging).
 - Scrollbar is interactive (click/drag track and thumb); `Shift+PageUp/PageDown` scrolls
   the scrollback; `F3`/`Shift+F3` repeats last search; palette commands for select-all,
-  clear-scrollback, reset-terminal, prompt-prev/next; generic right-click menu on empty
-  cells (Paste/Select all/Clear scrollback/Reset terminal); `copy_on_select` copies
-  non-empty selections to clipboard automatically.
+  clear-scrollback, reset-terminal, prompt-prev/next, search option toggles,
+  show key bindings overlay (`Ctrl+Shift+?`), and export focused pane scrollback to
+  `$XDG_STATE_HOME/vesper/scrollback-<timestamp>.txt`; generic right-click menu on
+  empty cells (Paste/Select all/Clear scrollback/Reset terminal); `copy_on_select`
+  copies non-empty selections to clipboard automatically.
 - `wl_output.transform` is applied to the surface via `set_buffer_transform`; double-click
   empty CSD titlebar maximizes the window.
 - Packaging: `vesper.1` man page, `vesper.ti` terminfo source, `vesper.desktop`, Arch
@@ -139,6 +151,9 @@ rotation, PTY output redraws and close).
 - `Ctrl+Shift+A` — return to auto theme mode (follow desktop portal color-scheme).
 - `F11` — toggle fullscreen. `Ctrl+Shift+P` palette also exposes maximize, minimize,
   reload config, show config diagnostics, and quit.
+- `Ctrl+Shift+?` — show key bindings overlay (Up/Down/j/k and PgUp/PgDn scroll when
+  the list overflows; Esc/q or any other key closes). Also available in palette
+  as `Show key bindings` (`keybindings`).
 - `Ctrl+Shift+P` — command palette (type to filter, Up/Down, Enter, Esc; Ctrl+V pastes).
 - `Ctrl+Shift+F` — search scrollback/screen (live count; `Ctrl+V` paste; scope configurable);
   `Ctrl+Shift+G` — keyboard copy mode.
@@ -161,9 +176,11 @@ rotation, PTY output redraws and close).
 - `Ctrl+Shift+Q` — quit.
 - Mouse: drag selects; double-click smart token; triple-click logical line (soft wraps);
   quadruple-click paragraph; `Alt`+drag rectangular block; `Alt`+double-click URL/path;
-  `Ctrl`+click opens URL/path/email; drag a pane into another pane swaps them
-  immediately without holding a modifier (`Ctrl+Shift`+drag also grabs a pane
-  explicitly); `Ctrl+Shift`+drag a divider resizes panes (divider shows resize
+  `Ctrl`+click opens URL/path/email; drag selects text, and dragging a pane (without
+  extending a text selection first) into another pane swaps them without holding a
+  modifier; `Ctrl+Shift`+drag a pane previews a drop zone — center swaps, left/right/
+  top/bottom edges dock the dragged pane beside the target on release; `Ctrl+Shift`+drag
+  a divider resizes panes (divider shows resize
   cursor); edge drag auto-scrolls; middle click pastes
   primary; `Shift`+mouse forces local selection while an app grabs the mouse;
   right-click opens the smart action menu.
@@ -193,7 +210,9 @@ Keys: `font`, `font_bold`, `font_italic`, `font_bold_italic`, `font_size`, `alph
 `padding`, `pane_gap`, `margin`, `theme`, `scheme`, `scale`, `scrollback_kb` (max 65536), `shell`,
 `cursor_blink`, `bell`, `scrollbar`, `confirm_close`, `copy_on_select`
 (default false), `osc52_write` (default true),
-`search_scope` (`pane`/`all`),
+`search_scope` (`pane`/`all`), `tab_bar` (`auto`/`always`/`never`, default auto),
+`inactive_dim` (default false), `focus_follow_mouse` (default false),
+`line_height` (0.8..2.0, default 1.0),
 `color_fg`, `color_bg`,
 `color_cursor`, `color_selection`, `color0`..`color15` (ANSI palette overrides),
 `geometry` or `window_width`/`window_height`, `fullscreen`, `title`, `app_id`/`class`,
@@ -206,7 +225,10 @@ disables; ids: `new-tab`, `close-pane`, `split-lr`, `split-tb`, `split-auto`,
 `scheme-default`, `scheme-flexoki`, `scheme-vscode`, `scheme-kanso`, `fullscreen`,
 `maximize`, `minimize`, `config-errors`, `reload-config`, `merge-tab`,
 `pane-move-tab`, `pane-next-tab`, `pane-prev-tab`, `detach-pane`, `detach-tab`,
-`select-all`, `clear-scrollback`, `reset-terminal`, `prompt-prev`, `prompt-next`, `quit`).
+`select-all`, `clear-scrollback`, `reset-terminal`, `prompt-prev`, `prompt-next`,
+`search-regex`, `search-case`, `search-word`, `keybindings`, `export-scrollback`, `quit`).
+`--restore` saves the layout on clean exit under `$XDG_STATE_HOME/vesper/layout`
+(default `~/.local/state/vesper/layout`) and loads it on the next `--restore` start.
 Precedence: `VESPER_*` environment variables > config file > defaults.
 
 - Shortcut matching falls back to the physical US key position (`evdev`), so
@@ -227,6 +249,9 @@ Precedence: `VESPER_*` environment variables > config file > defaults.
 - `VESPER_PADDING` — inner padding in logical pixels, 0–64, default `8`.
 - `VESPER_PANE_GAP` — gap between split panes in logical pixels, 0–64, default `1`.
 - `VESPER_MARGIN` — outer margin around the pane grid, 0–64, default `0`.
+- `VESPER_TAB_BAR` — `auto` (default), `always` or `never`.
+- `VESPER_INACTIVE_DIM`, `VESPER_FOCUS_FOLLOW_MOUSE` — booleans, default `false`.
+- `VESPER_LINE_HEIGHT` — row line-height multiplier 0.8–2.0, default `1.0`.
 - `VESPER_THEME` — `auto` (default), `dark` or `light`. `auto` follows the desktop
   portal color-scheme (`org.freedesktop.appearance/color-scheme`) and falls back to dark.
 - `VESPER_SCHEME` — `default`, `flexoki`, `vscode`, or `kanso` color scheme.

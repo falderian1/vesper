@@ -73,6 +73,7 @@ pub struct View {
     pub scroll_offset: usize,
     pub selection: Option<Selection>,
     pub cursor_style: u8,
+    pub dim: bool,
     pub blink_on: bool,
 }
 
@@ -99,8 +100,6 @@ pub struct Theme {
     pub ui_active_fg: u32,
     pub border: u32,
     pub split: u32,
-    // Derived tokens (Tier-B redesign): surface layers over bg,
-    // hairline separators, dimmed text, focus accent.
     pub surface: u32,
     pub surface2: u32,
     pub hairline: u32,
@@ -152,16 +151,16 @@ impl Theme {
         let mut palette = [0u32; 256];
         palette[..16].copy_from_slice(&base16);
         let levels = [0u8, 95, 135, 175, 215, 255];
-        for i in 16..232 {
+        for (i, slot) in palette.iter_mut().enumerate().take(232).skip(16) {
             let n = i - 16;
             let r = levels[n / 36] as u32;
             let g = levels[(n / 6) % 6] as u32;
             let b = levels[n % 6] as u32;
-            palette[i] = (r << 16) | (g << 8) | b;
+            *slot = (r << 16) | (g << 8) | b;
         }
-        for i in 232..256 {
+        for (i, slot) in palette.iter_mut().enumerate().skip(232) {
             let v = (8 + (i - 232) * 10) as u32;
-            palette[i] = (v << 16) | (v << 8) | v;
+            *slot = (v << 16) | (v << 8) | v;
         }
         let (fg, bg, cursor, selection, ui_bg, ui_fg, ui_active_bg, ui_active_fg, border, split) = match (scheme, dark) {
             (Scheme::Flexoki, true) => (0xcecdc3, 0x100f0f, 0x3aa99f, 0x403e3b, 0x1c1b1a, 0x878580, 0x282726, 0xfffcf0, 0x4385be, 0x282726),
@@ -383,6 +382,13 @@ impl Renderer {
             cfg.font_italic.as_deref(),
             cfg.font_bold_italic.as_deref(),
         )?;
+        let mut fonts = fonts;
+        let lh = cfg.line_height.clamp(0.8, 2.0);
+        if (fonts.line_height - lh).abs() > f32::EPSILON {
+            fonts.line_height = lh;
+            fonts.set_size(fonts.px, fonts.dpi);
+        }
+        let fonts = fonts;
         let mut r = Renderer {
             fonts,
             theme: Theme::new_with_scheme(cfg.alpha, dark, cfg.scheme),
@@ -541,6 +547,7 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
     theme.resolve(packed, default_rgb)
 }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_cell_cluster(&mut self, buf: &mut [u32], bw: usize, bh: usize, clip: Rect, cell_x: i32, row_y: i32, baseline_y: i32, text: &str, style: u8, rgb: u32, wide: bool, dpi: f32) {
         let cw = self.fonts.cell_w as i32;
         let chh = self.fonts.cell_h as i32;
@@ -592,6 +599,7 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
     }
 
 /// Render one pane's terminal into the buffer. `pane` is the pixel rect of the pane.
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     pub fn render_pane(
         &mut self,
         buf: &mut [u32],
@@ -700,6 +708,9 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 };
                 if attrs & A_DIM != 0 && !reverse {
                     fg_rgb = dim(fg_rgb);
+                }
+                if view.dim && !is_cursor {
+                    fg_rgb = dim_toward(fg_rgb, bg_default);
                 }
                 if is_cursor {
                     fg_rgb = bg_default;
@@ -814,7 +825,7 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 } else if rx - run_start >= 2 {
                     let shaped = self.shape(style, &run_text);
                     let synth = self.fonts.synthetic(style);
-                    let cw_i = cw as i32;
+                    let cw_i = cw;
                     for sg in &shaped.glyphs {
                         let g = self.fonts.glyph(style, sg.gid);
                         if g.w == 0 || g.h == 0 {
@@ -934,6 +945,7 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
     }
 
     /// Draw simple UI text (no shaping) at a baseline, clipped. Returns advance width.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_ui_text(
         &mut self,
         buf: &mut [u32],
@@ -983,6 +995,15 @@ fn dim(rgb: u32) -> u32 {
     ((r * 2 / 3) << 16) | ((g * 2 / 3) << 8) | (b * 2 / 3)
 }
 
+fn dim_toward(rgb: u32, bg: u32) -> u32 {
+    let mix = |fg: u32, bg: u32| (fg * 62 + bg * 38) / 100;
+    let r = mix((rgb >> 16) & 0xff, (bg >> 16) & 0xff);
+    let g = mix((rgb >> 8) & 0xff, (bg >> 8) & 0xff);
+    let b = mix(rgb & 0xff, bg & 0xff);
+    (r << 16) | (g << 8) | b
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blend_color_glyph(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, x0: i32, y0: i32, w: usize, h: usize, px: &[u32]) {
     for yy in 0..h {
         let y = y0 + yy as i32;
@@ -1040,6 +1061,7 @@ fn blend_glyph_ex(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
 fn blend_glyph_inner(
     buf: &mut [u32],
     bw: usize,
@@ -1134,6 +1156,7 @@ mod tests {
             selection: Some(Selection::ordered((0, 1), (1, 4))),
             cursor_style: 0,
             blink_on: true,
+            dim: false,
         };
         let pane = Rect::new(0, 0, bw as i32, bh as i32);
         r.render_pane(&mut buf, bw, bh, pane, &term, &view, None);
@@ -1162,6 +1185,7 @@ mod tests {
             selection: None,
             cursor_style: 0,
             blink_on: true,
+            dim: false,
         };
         let mut buf_on = vec![0u32; bw * bh];
         r.render_pane(&mut buf_on, bw, bh, pane, &term, &view_on, None);

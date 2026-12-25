@@ -641,8 +641,8 @@ impl Terminal {
         for &(start, group_end) in &groups {
             // Blank source rows between logical lines mapped to the following
             // logical line's base in the original implementation; keep that.
-            for tmp in mapped_end..start {
-                row_map[tmp] = logical_base;
+            for slot in row_map.iter_mut().take(start).skip(mapped_end) {
+                *slot = logical_base;
             }
             let slices: Vec<&[Cell]> = (start..group_end)
                 .map(|i| &source_row(i)[..row_ends[i]])
@@ -1440,10 +1440,8 @@ impl Terminal {
     fn mode(&mut self, params: &Params, private: bool, enable: bool) {
         if !private {
             for p in params.iter() {
-                match p[0] {
-                    4 => self.screen_mut().insert = enable,
-                    // LNM (20) is not implemented; ignore it rather than toggling autowrap.
-                    _ => {}
+                if p[0] == 4 {
+                    self.screen_mut().insert = enable;
                 }
             }
             return;
@@ -1968,10 +1966,16 @@ impl Terminal {
                 }
             }
             b"9" => {
-                let body = params[1..].iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(";");
-                let body: String = body.chars().filter(|c| !c.is_control()).collect();
-                if !body.is_empty() {
-                    self.notifications.push(("vesper".into(), body));
+                // OSC 9;4;state[;progress] is a ConEmu/Windows Terminal progress
+                // report, not a notification. Ignore it so progress bars do not
+                // spam the desktop with "4;<state>" notifications.
+                let progress = params.get(1).map(|p| *p == b"4").unwrap_or(false);
+                if !progress {
+                    let body = params[1..].iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(";");
+                    let body: String = body.chars().filter(|c| !c.is_control()).collect();
+                    if !body.is_empty() {
+                        self.notifications.push(("vesper".into(), body));
+                    }
                 }
             }
             b"777" => {
@@ -2240,7 +2244,7 @@ impl Perform for Terminal {
             0x07 => self.bell = true,
             0x08 => self.backspace(),
             0x09 => self.tab(),
-            0x0A | 0x0B | 0x0C => self.linefeed(),
+            0x0A..=0x0C => self.linefeed(),
             0x0D => self.carriage_return(),
             _ => {}
         }
@@ -2580,8 +2584,7 @@ impl Terminal {
     pub fn selection_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
         let mut out = String::new();
         let (mut line, mut col) = start;
-        loop {
-            let Some(cells) = self.line_cells(line) else { break };
+        while let Some(cells) = self.line_cells(line) {
             let last_col = cells.len().saturating_sub(1);
             if line == end.0 {
                 let stop = end.1.min(last_col);
@@ -2601,6 +2604,25 @@ impl Terminal {
             }
         }
         out
+    }
+
+    /// Extract all scrollback and screen text, preserving soft-wrap joins.
+    pub fn scrollback_text(&self) -> String {
+        let mut out = String::new();
+        let total = self.scrollback.len() + self.rows();
+        for line in 0..total {
+            let Some(cells) = self.line_cells(line) else { break };
+            push_cells_trimmed(self, &mut out, cells);
+            if !cells.last().map(|c| c.is_wrapped()).unwrap_or(false) {
+                out.push('\n');
+            }
+        }
+        let trimmed = out.trim_end_matches('\n');
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", trimmed)
+        }
     }
 }
 
@@ -2811,7 +2833,7 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 pub fn base64_encode(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
@@ -3259,7 +3281,7 @@ mod extra_tests {
         let mut p = Parser::new();
         t.feed(&mut p, "界".as_bytes());
         t.resize(2, 4);
-        assert_eq!(t.line_cells(0).unwrap().iter().find(|c| c.ch() == '界').is_some(), true);
+        assert!(t.line_cells(0).unwrap().iter().find(|c| c.ch() == '界').is_some());
     }
 
     #[test]
@@ -3389,6 +3411,16 @@ mod extra_tests {
     }
 
     #[test]
+    fn scrollback_text_joins_wraps_and_trims_blank_rows() {
+        let (mut t, mut p) = term(5, 3);
+        run(&mut t, &mut p, "abcdeFGH\r\n");
+        assert_eq!(t.scrollback_text(), "abcdeFGH\n");
+        let (mut t, mut p) = term(20, 4);
+        run(&mut t, &mut p, "one\r\ntwo\r\n");
+        assert_eq!(t.scrollback_text(), "one\ntwo\n");
+    }
+
+    #[test]
     fn selection_trims_trailing_spaces_on_last_line() {
         let (mut t, mut p) = term(10, 2);
         run(&mut t, &mut p, "ab   \r\ncd  ");
@@ -3428,6 +3460,17 @@ mod extra_tests {
         let before = t.prompt_marks.len();
         t.clear_scrollback();
         assert!(t.prompt_marks.len() <= before);
+    }
+
+    #[test]
+    fn osc9_progress_is_not_a_notification() {
+        let mut t = Terminal::new(20, 2, 4096);
+        let mut p = Parser::new();
+        t.feed(&mut p, b"\x1b]9;4;3\x07\x1b]9;4;1;50\x07");
+        assert!(t.notifications.is_empty());
+        t.feed(&mut p, b"\x1b]9;hello\x07");
+        assert_eq!(t.notifications.len(), 1);
+        assert_eq!(t.notifications[0].1, "hello");
     }
 
     #[test]

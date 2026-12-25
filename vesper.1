@@ -40,6 +40,9 @@ Override the window title.
 .BR \-\-class " " \fICLASS\fR ", " \-\-app-id " " \fIID\fR
 Set the Wayland app_id / window class.
 .TP
+.BR \-\-restore
+Reload tabs/panes layout saved on clean exit and save it again on exit.
+.TP
 .B \-\-check-config
 Validate configuration, print diagnostics, and exit non-zero on issues.
 .SH CONFIGURATION
@@ -49,6 +52,8 @@ See \fB/usr/share/doc/vesper/config.example\fR.
 Keys and legal ranges (defaults in parentheses): font, font_bold, font_italic,
 font_bold_italic, font_size (6..96, default 18), alpha (0.1..1.0, default 0.92),
 padding (0..64, default 8), pane_gap (0..64, default 1), margin (0..64, default 0),
+tab_bar (auto|always|never, default auto), inactive_dim (true|false), focus_follow_mouse
+(true|false), line_height (0.8..2.0, default 1.0),
 theme (auto|dark|light, default auto), scheme (default|flexoki|vscode|kanso, alias
 kanagawa; default default), scale (0.5..4.0 or auto), scrollback_kb (0..65536,
 default 1024), shell, cursor_blink, bell, scrollbar, confirm_close,
@@ -57,7 +62,8 @@ color_selection, color0..color15, geometry or window_width/window_height, fullsc
 title, app_id/class, key_repeat_rate (0..500), key_repeat_delay (0..10000), and
 \fBkey_<command-id> = chord\fR keybinding overrides (ids include detach-pane, detach-tab,
 merge-tab, pane-move-tab, pane-next-tab, pane-prev-tab, select-all, clear-scrollback,
-reset-terminal, prompt-prev, prompt-next).
+reset-terminal, prompt-prev, prompt-next, search-regex, search-case, search-word,
+keybindings, export-scrollback).
 Relative font/shell paths resolve against the config file directory; unknown keys,
 invalid values, unknown keybinding ids and duplicate chords are reported as
 diagnostics. Explicit --config paths that are missing or unreadable are errors
@@ -81,6 +87,9 @@ Resize the split around the focused pane.
 .TP
 .B Ctrl+Shift+P
 Command palette.
+.TP
+.B Ctrl+Shift+?
+Show key bindings overlay (Up/Down/j/k and PgUp/PgDn scroll; Esc/q closes).
 .TP
 .B Ctrl+Shift+F / G
 Search scrollback / keyboard copy mode (vi motions, word/paragraph jumps,
@@ -121,6 +130,9 @@ Config path and font face overrides.
 .B VESPER_FONT_SIZE, VESPER_ALPHA, VESPER_PADDING, VESPER_PANE_GAP, VESPER_MARGIN, VESPER_SCALE, VESPER_SCHEME, VESPER_THEME
 Appearance overrides.
 .TP
+.B VESPER_TAB_BAR, VESPER_INACTIVE_DIM, VESPER_FOCUS_FOLLOW_MOUSE, VESPER_LINE_HEIGHT
+Tab/bar visibility, inactive pane dimming, hover focus and line-height overrides.
+.TP
 .B VESPER_COLOR_FG, VESPER_COLOR_BG, VESPER_COLOR_CURSOR, VESPER_COLOR_SELECTION, VESPER_COLOR_0..15
 Color overrides.
 .TP
@@ -139,6 +151,12 @@ User configuration.
 .TP
 .I /usr/share/doc/vesper/config.example
 Documented configuration template.
+.TP
+.I $XDG_STATE_HOME/vesper/layout
+Saved tab/panes layout for \fB\-\-restore\fR (default \fI~/.local/state/vesper/layout\fR).
+.TP
+.I $XDG_STATE_HOME/vesper/scrollback-*.txt
+Scrollback exported by the export-scrollback command.
 .SH SEE ALSO
 .BR xterm (1),
 .BR xdg-open (1)

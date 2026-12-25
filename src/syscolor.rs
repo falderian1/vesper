@@ -207,12 +207,11 @@ impl Portal {
                 return false;
             }
             let wait = (deadline - now).min(Duration::from_millis(50));
-            if poll_fd(self.fd(), libc::POLLIN, wait) {
-                if self.fill().is_err() {
+            if poll_fd(self.fd(), libc::POLLIN, wait)
+                && self.fill().is_err() {
                     self.closed = true;
                     return false;
                 }
-            }
         }
     }
 }

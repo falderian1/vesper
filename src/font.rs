@@ -102,9 +102,7 @@ impl FontSet {
         bold_italic: Option<&str>,
     ) -> Option<FontSet> {
         let paths = resolve_paths(font, bold, italic, bold_italic);
-        if paths[0].is_none() {
-            return None;
-        }
+        paths[0].as_ref()?;
         let fallback_paths = resolve_fallbacks(&paths);
         let fallback_faces: Vec<Option<Face>> = (0..fallback_paths.len()).map(|_| None).collect();
         let mut fs = FontSet {
@@ -122,22 +120,17 @@ impl FontSet {
             cache: HashMap::new(),
         };
         if fs.ensure_face(STYLE_REGULAR).is_none() {
-            if let Some(custom) = font.filter(|s| !s.is_empty()) {
+            {
+                let custom = font.filter(|s| !s.is_empty())?;
                 eprintln!("vesper: font: cannot load configured font `{}`; falling back to default search", custom);
                 fs.paths = resolve_paths(None, None, None, None);
-                if fs.paths[0].is_none() {
-                    return None;
-                }
+                fs.paths[0].as_ref()?;
                 fs.faces = [None, None, None, None];
                 fs.synth = [(false, false); 4];
                 fs.cache.clear();
                 fs.fallback_paths = resolve_fallbacks(&fs.paths);
                 fs.fallback_faces = (0..fs.fallback_paths.len()).map(|_| None).collect();
-                if fs.ensure_face(STYLE_REGULAR).is_none() {
-                    return None;
-                }
-            } else {
-                return None;
+                fs.ensure_face(STYLE_REGULAR)?;
             }
         }
         fs.compute_metrics();
@@ -641,61 +634,6 @@ fn resolve_fallbacks(primary: &[Option<String>; 4]) -> Vec<String> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn font_label_strips_style_and_spaces_camel() {
-        assert_eq!(font_label("/x/DejaVuSansMono-Oblique.ttf"), "Deja Vu Sans Mono");
-        assert_eq!(font_label("/x/JetBrainsMono-Regular.ttf"), "Jet Brains Mono");
-        assert_eq!(font_label("/x/Hack-Regular.ttf"), "Hack");
-    }
-
-    #[test]
-    fn mono_font_listing_is_sorted_and_existing() {
-        let choices = mono_fonts();
-        for pair in choices.windows(2) {
-            assert!(pair[0].name.to_ascii_lowercase() <= pair[1].name.to_ascii_lowercase());
-        }
-        for c in choices {
-            assert!(!c.name.is_empty());
-            assert!(std::path::Path::new(&c.path).exists());
-        }
-    }
-
-    #[test]
-    fn color_emoji_if_installed() {
-        let Some(mut fs) = FontSet::new(15.5, 1.0, None) else { return };
-        if !fs.fallback_paths.iter().any(|p| p.to_ascii_lowercase().contains("coloremoji")) {
-            return;
-        }
-        let (fk, gid) = fs.resolve(STYLE_REGULAR, '\u{1F600}');
-        if gid == 0 {
-            return;
-        }
-        let has_color = fs.glyph(fk, gid).color.is_some();
-        assert!(has_color, "color emoji glyph should decode to bitmap");
-    }
-
-    #[test]
-    fn symbol_fallback_if_installed() {
-        let Some(mut fs) = FontSet::new(15.5, 1.0, None) else { return };
-        let has_symbols2 = fs.fallback_paths.iter().any(|p| p.contains("NotoSansSymbols2"));
-        if !has_symbols2 {
-            return;
-        }
-        let (fk, gid) = fs.resolve(STYLE_REGULAR, '\u{1F4E6}');
-        assert!(fk >= 4, "package emoji should use fallback");
-        assert!(gid != 0);
-        let g = fs.glyph(fk, gid);
-        assert!(g.w > 0 && g.h > 0);
-        // Nerd Font PUA icons stay on the primary face.
-        let (pk, pg) = fs.resolve(STYLE_REGULAR, '\u{e0a0}');
-        assert!(pk < 4 && pg != 0);
-    }
-}
-
 fn find_in_dir_for_family(files: &[String], family: &str) -> [Option<String>; 4] {
     let mut found: [Option<String>; 4] = [None, None, None, None];
     for f in files {
@@ -719,11 +657,10 @@ fn find_in_dir_for_family(files: &[String], family: &str) -> [Option<String>; 4]
             if found[2].is_none() {
                 found[2] = Some(f.clone());
             }
-        } else if rest_clean.ends_with("regular") || rest_clean.ends_with("mono") {
-            if found[0].is_none() {
+        } else if (rest_clean.ends_with("regular") || rest_clean.ends_with("mono"))
+            && found[0].is_none() {
                 found[0] = Some(f.clone());
             }
-        }
     }
     found
 }
@@ -820,5 +757,60 @@ impl FontSet {
             fallback_faces: Vec::new(),
             cache,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_label_strips_style_and_spaces_camel() {
+        assert_eq!(font_label("/x/DejaVuSansMono-Oblique.ttf"), "Deja Vu Sans Mono");
+        assert_eq!(font_label("/x/JetBrainsMono-Regular.ttf"), "Jet Brains Mono");
+        assert_eq!(font_label("/x/Hack-Regular.ttf"), "Hack");
+    }
+
+    #[test]
+    fn mono_font_listing_is_sorted_and_existing() {
+        let choices = mono_fonts();
+        for pair in choices.windows(2) {
+            assert!(pair[0].name.to_ascii_lowercase() <= pair[1].name.to_ascii_lowercase());
+        }
+        for c in choices {
+            assert!(!c.name.is_empty());
+            assert!(std::path::Path::new(&c.path).exists());
+        }
+    }
+
+    #[test]
+    fn color_emoji_if_installed() {
+        let Some(mut fs) = FontSet::new(15.5, 1.0, None) else { return };
+        if !fs.fallback_paths.iter().any(|p| p.to_ascii_lowercase().contains("coloremoji")) {
+            return;
+        }
+        let (fk, gid) = fs.resolve(STYLE_REGULAR, '\u{1F600}');
+        if gid == 0 {
+            return;
+        }
+        let has_color = fs.glyph(fk, gid).color.is_some();
+        assert!(has_color, "color emoji glyph should decode to bitmap");
+    }
+
+    #[test]
+    fn symbol_fallback_if_installed() {
+        let Some(mut fs) = FontSet::new(15.5, 1.0, None) else { return };
+        let has_symbols2 = fs.fallback_paths.iter().any(|p| p.contains("NotoSansSymbols2"));
+        if !has_symbols2 {
+            return;
+        }
+        let (fk, gid) = fs.resolve(STYLE_REGULAR, '\u{1F4E6}');
+        assert!(fk >= 4, "package emoji should use fallback");
+        assert!(gid != 0);
+        let g = fs.glyph(fk, gid);
+        assert!(g.w > 0 && g.h > 0);
+        // Nerd Font PUA icons stay on the primary face.
+        let (pk, pg) = fs.resolve(STYLE_REGULAR, '\u{e0a0}');
+        assert!(pk < 4 && pg != 0);
     }
 }

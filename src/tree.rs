@@ -90,19 +90,20 @@ pub fn layout_node(node: &Node, rect: Rect, out: &mut HashMap<u64, Rect>, pane_g
     }
 }
 
-pub fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut Vec<bool>) -> Option<(Vec<bool>, Axis)> {
+pub fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut Vec<bool>, pane_gap: i32) -> Option<(Vec<bool>, Axis)> {
     let Node::Split { axis, ratio, a, b } = node else { return None };
-    let gap = 1i32;
-    let (wa, ha) = match axis {
+    let (wa, ha, gap) = match axis {
         Axis::LeftRight => {
+            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
             let usable = (rect.w - gap).max(2);
             let wa = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-            (wa, usable - wa)
+            (wa, usable - wa, gap)
         }
         Axis::TopBottom => {
+            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
             let usable = (rect.h - gap).max(2);
             let ha = ((usable as f32 * ratio).round() as i32).clamp(1, usable - 1);
-            (usable - ha, ha)
+            (usable - ha, ha, gap)
         }
     };
     match axis {
@@ -112,12 +113,12 @@ pub fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut
                 return Some((path.clone(), Axis::LeftRight));
             }
             path.push(false);
-            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, wa, rect.h), px, py, tol, path) {
+            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, wa, rect.h), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
             path.push(true);
-            if let Some(h) = split_hit(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), px, py, tol, path) {
+            if let Some(h) = split_hit(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
@@ -128,12 +129,12 @@ pub fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut
                 return Some((path.clone(), Axis::TopBottom));
             }
             path.push(false);
-            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, rect.w, ha), px, py, tol, path) {
+            if let Some(h) = split_hit(a, Rect::new(rect.x, rect.y, rect.w, ha), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
             path.push(true);
-            if let Some(h) = split_hit(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), px, py, tol, path) {
+            if let Some(h) = split_hit(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), px, py, tol, path, pane_gap) {
                 return Some(h);
             }
             path.pop();
@@ -142,32 +143,41 @@ pub fn split_hit(node: &Node, rect: Rect, px: f64, py: f64, tol: f64, path: &mut
     None
 }
 
-pub fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64) -> bool {
+pub fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py: f64, pane_gap: i32) -> bool {
     let Node::Split { axis, ratio, a, b } = node else { return false };
-    let gap = 1i32;
     if path.is_empty() {
+        let usable = match axis {
+            Axis::LeftRight => {
+                let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
+                (rect.w - gap).max(2) as f32
+            }
+            Axis::TopBottom => {
+                let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
+                (rect.h - gap).max(2) as f32
+            }
+        };
         match axis {
             Axis::LeftRight => {
-                let usable = (rect.w - gap).max(2) as f32;
                 *ratio = ((px - rect.x as f64) as f32 / usable).clamp(0.1, 0.9);
             }
             Axis::TopBottom => {
-                let usable = (rect.h - gap).max(2) as f32;
                 *ratio = ((py - rect.y as f64) as f32 / usable).clamp(0.1, 0.9);
             }
         }
         return true;
     }
-    let (wa, ha) = match axis {
+    let (wa, ha, gap) = match axis {
         Axis::LeftRight => {
+            let gap = pane_gap.clamp(0, rect.w.saturating_sub(2));
             let usable = (rect.w - gap).max(2);
             let wa = ((usable as f32 * *ratio).round() as i32).clamp(1, usable - 1);
-            (wa, usable - wa)
+            (wa, usable - wa, gap)
         }
         Axis::TopBottom => {
+            let gap = pane_gap.clamp(0, rect.h.saturating_sub(2));
             let usable = (rect.h - gap).max(2);
             let ha = ((usable as f32 * *ratio).round() as i32).clamp(1, usable - 1);
-            (usable - ha, ha)
+            (usable - ha, ha, gap)
         }
     };
     let go_b = path[0];
@@ -175,16 +185,16 @@ pub fn apply_split_drag(node: &mut Node, rect: Rect, path: &[bool], px: f64, py:
     match axis {
         Axis::LeftRight => {
             if go_b {
-                apply_split_drag(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), rest, px, py)
+                apply_split_drag(b, Rect::new(rect.x + wa + gap, rect.y, ha, rect.h), rest, px, py, pane_gap)
             } else {
-                apply_split_drag(a, Rect::new(rect.x, rect.y, wa, rect.h), rest, px, py)
+                apply_split_drag(a, Rect::new(rect.x, rect.y, wa, rect.h), rest, px, py, pane_gap)
             }
         }
         Axis::TopBottom => {
             if go_b {
-                apply_split_drag(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), rest, px, py)
+                apply_split_drag(b, Rect::new(rect.x, rect.y + ha + gap, rect.w, wa), rest, px, py, pane_gap)
             } else {
-                apply_split_drag(a, Rect::new(rect.x, rect.y, rect.w, ha), rest, px, py)
+                apply_split_drag(a, Rect::new(rect.x, rect.y, rect.w, ha), rest, px, py, pane_gap)
             }
         }
     }
@@ -350,11 +360,11 @@ mod tests {
             b: Box::new(Node::Leaf(2)),
         };
         let mut path = Vec::new();
-        let hit = split_hit(&root, area, 101.0, 50.0, 6.0, &mut path).unwrap();
+        let hit = split_hit(&root, area, 101.0, 50.0, 6.0, &mut path, 1).unwrap();
         assert!(hit.0.is_empty());
         assert_eq!(hit.1, Axis::LeftRight);
-        assert!(split_hit(&root, area, 20.0, 50.0, 6.0, &mut path).is_none());
-        assert!(apply_split_drag(&mut root, area, &hit.0, 140.0, 50.0));
+        assert!(split_hit(&root, area, 20.0, 50.0, 6.0, &mut path, 1).is_none());
+        assert!(apply_split_drag(&mut root, area, &hit.0, 140.0, 50.0, 1));
         let ratio = match root {
             Node::Split { ratio, .. } => ratio,
             _ => 0.0,

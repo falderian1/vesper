@@ -31,6 +31,22 @@
 # Does not inset tab bar or status bar.
 # margin = 0
 
+# Tab bar visibility: auto (CSD fallback or multiple tabs), always, or never. Default auto.
+# tab_bar = auto
+
+# Dim foreground text in unfocused panes (true/false). Default false.
+# inactive_dim = false
+
+# Focus the pane under the pointer on hover without clicking. Default false.
+# focus_follow_mouse = false
+
+# Line height multiplier for terminal rows (0.8..2.0). Default 1.0.
+# line_height = 1.0
+
+# Layout restore is enabled with the --restore CLI flag: on a clean exit the
+# tab/panes split tree and per-pane cwds are saved to
+# $XDG_STATE_HOME/vesper/layout (default ~/.local/state/vesper/layout).
+
 # auto | dark | light. Default auto: follows the desktop portal color-scheme
 # (org.freedesktop.appearance/color-scheme) and falls back to dark if unavailable.
 # Ctrl+Shift+L toggles manual dark/light and stops following the system;
@@ -91,7 +107,9 @@
 # zoom-in, zoom-out, zoom-reset, palette, scheme-default, scheme-flexoki,
 # scheme-vscode, scheme-kanso, fullscreen, maximize, minimize, config-errors,
 # reload-config, merge-tab, pane-move-tab, pane-next-tab, pane-prev-tab, detach-pane,
-# detach-tab, select-all, clear-scrollback, reset-terminal, prompt-prev, prompt-next, quit.
+# detach-tab, select-all, clear-scrollback, reset-terminal, prompt-prev, prompt-next,
+# search-regex, search-case, search-word, keybindings, export-scrollback, quit.
+# The keybindings command defaults to Ctrl+Shift+? (show key bindings overlay).
 # Palette Ctrl+R on a Setting entry resets that key to default by removing it from this file.
 # Values overridden by VESPER_* environment variables show `[env]` in the palette.
 # Bash/zsh shells receive OSC 133 prompt hooks automatically at startup.

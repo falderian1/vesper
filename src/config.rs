@@ -406,10 +406,6 @@ fn push_warn(s: &mut Settings, msg: String) {
     eprintln!("vesper: config: {}", msg);
 }
 
-fn parse_i32_into(v: &str, dst: &mut Option<i32>) -> Result<(), String> {
-    v.parse::<i32>().map(|n| *dst = Some(n)).map_err(|_| format!("invalid integer `{}`", v))
-}
-
 fn parse_bool(v: &str) -> Result<bool, String> {
     match v.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -1093,6 +1089,35 @@ mod extra_tests {
         assert!(text.contains("# c"));
         remove_setting(&path, "missing").unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn new_layout_style_settings_parse() {
+        let mut s = Settings::default();
+        apply_text(
+            &mut s,
+            "tab_bar = always\ninactive_dim = true\nfocus_follow_mouse = true\nline_height = 1.25\n",
+            Path::new("t"),
+        );
+        let c = s.into_config();
+        assert_eq!(c.tab_bar, TabBarPref::Always);
+        assert!(c.inactive_dim);
+        assert!(c.focus_follow_mouse);
+        assert!((c.line_height - 1.25).abs() < 1e-6);
+        let mut s = Settings::default();
+        assert!(apply_env_var(&mut s, "VESPER_TAB_BAR", "never"));
+        assert!(apply_env_var(&mut s, "VESPER_INACTIVE_DIM", "true"));
+        assert!(apply_env_var(&mut s, "VESPER_FOCUS_FOLLOW_MOUSE", "true"));
+        assert!(apply_env_var(&mut s, "VESPER_LINE_HEIGHT", "1.5"));
+        let c = s.into_config();
+        assert_eq!(c.tab_bar, TabBarPref::Never);
+        assert!(c.inactive_dim && c.focus_follow_mouse);
+        assert!((c.line_height - 1.5).abs() < 1e-6);
+        let mut bad = Settings::default();
+        apply_text(&mut bad, "tab_bar = sometimes\nline_height = 9\n", Path::new("t"));
+        assert_eq!(bad.into_config().diagnostics.len(), 2);
+        assert_eq!(parse_tab_bar("auto"), Some(TabBarPref::Auto));
+        assert_eq!(parse_tab_bar("bogus"), None);
     }
 
     #[test]

@@ -399,7 +399,7 @@ fn shifted_base(c: char) -> char {
 
 fn kitty_codepoint(ev: &KeyEvent) -> Option<u32> {
     let k = ev.keysym;
-    if k == KEY_space as u32 { return Some(32); }
+    if k == KEY_space { return Some(32); }
     if (0x21..=0x7e).contains(&k) {
         let c = k as u8 as char;
         if ev.shift {
@@ -644,9 +644,7 @@ pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
         b"\x1b[24~".to_vec()
     } else if is(ks, KEY_Print) {
         b"\x1b[32~".to_vec()
-    } else if is(ks, KEY_Pause) {
-        b"\x1b[29~".to_vec()
-    } else if is(ks, KEY_Menu) {
+    } else if is(ks, KEY_Pause) || is(ks, KEY_Menu) {
         b"\x1b[29~".to_vec()
     } else {
         // Printable/text input.

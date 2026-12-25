@@ -8,9 +8,9 @@ fn sin_cos_f64(x: f64) -> (f64, f64) {
     if !x.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    const PIO2_1: f64 = 1.57079632673412561417e+00;
-    const PIO2_2: f64 = 6.07710050630396597660e-11;
-    const PIO2_2T: f64 = 2.02226624879595063154e-21;
+    const PIO2_1: f64 = 1.570_796_326_734_125_6;
+    const PIO2_2: f64 = 6.077_100_506_303_966e-11;
+    const PIO2_2T: f64 = 2.022_266_248_795_950_6e-21;
     let k = (x * core::f64::consts::FRAC_2_PI).round();
     let r = ((x - k * PIO2_1) - k * PIO2_2) - k * PIO2_2T;
     let q = if k.abs() < 9.0e15 {

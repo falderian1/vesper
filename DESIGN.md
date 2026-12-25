@@ -111,16 +111,22 @@ src/wayland.rs  window/shm buffers, xdg-shell + decoration, input dispatch, tabs
   underline, blink, reverse, hidden, strike, wide-lead, wide-cont, wrapped); fg/bg
   packed as 2-bit kind + palette index or 24-bit RGB.
 - `Tab { root: Node, focus: pane_id, cwd, zoomed }`, `Node = Leaf(id) | Split { axis, ratio, a, b }`.
-  Layout in logical px with a 1 px divider gap; active tab's leaf rects cached in
-  `pane_rects`; relayout computes rects for every tab (background tabs stay resized),
-  zoom is per tab, then resizes each pane grid + PTY.
+  Layout in logical px with a configurable divider gap (`pane_gap` px); active tab's
+  leaf rects cached in `pane_rects`; relayout computes rects for every tab (background
+  tabs stay resized), zoom is per tab, then resizes each pane grid + PTY.
   `Ctrl+Shift+Enter` splits the focused pane and alternates left/right → top/bottom →
   left/right on each press, focusing the new pane.
   `Ctrl+Shift`+LMB on a divider walks the split tree to that node and drags its ratio
   (0.1..0.9), updating layout and PTYs live. Dragging a pane with the left mouse
-  button into another pane swaps them as soon as the cursor enters it; `Ctrl+Shift`+LMB
-  grabs a pane explicitly without modifiers being required for the swap.
-  `Ctrl+Shift+N` cycles focus through panes in tree order.
+  button into another pane swaps them as soon as the cursor enters it, unless a text
+  selection drag has already extended past its anchor cell (selection wins); `Ctrl+Shift`+LMB
+  starts an explicit pane drag previewing drop zones over sibling panes (edges dock
+  left/right/top/bottom by splitting the target, center swaps on release).
+  `Ctrl+Shift+N` cycles focus through panes in tree order. `tab_bar` controls strip
+  visibility; `inactive_dim` dims foreground text in unfocused panes;
+  `focus_follow_mouse` moves pane focus on hover; `line_height` scales row metrics.
+  `--restore` serializes the tab split tree, focus, zoom and per-pane cwds to
+  `$XDG_STATE_HOME/vesper/layout` on clean exit and reloads it at startup.
 - Selection uses history coordinates `(line, col)` where lines index scrollback then
   active screen; rendering and text extraction share `Terminal::line_cells`. Linear
   selections span rows; block (Alt+drag) selections keep row range and column range and
@@ -157,7 +163,11 @@ up to 128 bytes are shaped with rustybuzz and cached; glyphs are positioned by i
 cluster on the cell grid (cell_w multiples, not raw shaping advances) so monospace text,
 ligatures, cursor and selection stay aligned without adjacent glyph overlap. Wide lead
 cells render standalone and skip continuation cells; cursor on a wide cell draws the
-inverted glyph inside the block. Underline/strike are rects; dim scales fg by 2/3.
+inverted glyph inside the block. Underline/strike are rects; dim scales fg by 2/3;
+`inactive_dim` blends unfocused pane foreground toward the pane background (unless it
+is the cursor). Theme tokens expose surface/surface2/hairline/text_dim/accent for
+chrome, borders, cheatsheet/palette panels and focus accents; line height comes from
+`FontSet.line_height` applied when building/reloading the renderer.
 Characters missing from the primary face resolve through
 lazy outline fallbacks (Noto Sans Symbols 2, Noto Sans Symbols, Nerd Font Mono) in wide,
 single-cell, reverse/cursor and UI paths; fallback cells break shaping runs. Uncovered
@@ -173,13 +183,14 @@ Single loop in `wayland.rs::run_window`:
 3. `prepare_read`; build pollfds: Wayland fd, timerfd, optional portal D-Bus fd, each pane
    PTY (POLLIN, plus POLLOUT when output queued); timeout from next cursor-blink (only
    when blinking is enabled for focused pane), per-pane sync timeout, status expiry, key
-   repeat, drag autoscroll, buffer trim or idle trim deadlines.
+   repeat, drag autoscroll, buffer trim, idle trim or foreground-process name poll deadlines.
 4. `poll`; read Wayland guard if readable; read PTYs on POLLIN/HUP/ERR; tick if timerfd
    fired or any deadline passed (checked both before dispatch and after poll, so a flood
    of Wayland events can't starve key repeat); handle portal fd.
 5. Tick handles cursor blink (530 ms, only while focused and enabled), per-pane DEC 2026
    timeout, key repeat from `wl_keyboard.repeat_info` or config overrides, selection
-   auto-scroll, and idle-only memory trimming.
+   auto-scroll, foreground process-name polling for tab titles, and idle-only memory
+   trimming. On clean exit with `--restore`, the layout is saved before PTYs terminate.
 6. `waitpid(-1, WNOHANG)`; mark matching panes exited and keep draining their PTY until
    EOF/EIO, so short-lived `-e` commands flush all output before the pane closes (last
    pane closes the window after its final frame is committed).
@@ -194,9 +205,14 @@ Alt+Ctrl ESC prefix, command registry shared by configurable keybindings
 (`key_<id> = chord`), command palette, and modal search/copy modes; everything else is
 encoded (`xterm-256color` sequences, app cursor mode, ctrl/alt mapping) and queued to
 the focused pane. Scrollback search is Unicode-aware, joins soft wraps, maps wide cells,
-and supports optional all-pane/tab scope; copy mode provides vi-style navigation,
+supports case-sensitive/whole-word/POSIX ERE regex options, and optional all-pane/tab
+scope; copy mode provides vi-style navigation,
 logical `$` line ends, selection and scroll-into-view; pane scrollback pans draw a thumb
-indicator in a reserved gutter. Clipboard: own selection is served from memory on paste;
+indicator in a reserved gutter. The key-bindings overlay (`Ctrl+Shift+?`), cheatsheet
+panels (scrollable via Up/Down/j/k/PgUp/PgDn when the list exceeds the window),
+and export-scrollback command are drawn/keyed through the same modal registry;
+export writes full scrollback (soft-wrap joined) under `$XDG_STATE_HOME/vesper/`.
+Clipboard: own selection is served from memory on paste;
 foreign pastes use a pipe with a 500 ms nonblocking-with-poll timeout so a stuck owner
 cannot hang the UI; paste goes straight to the focused pane with no confirmation
 prompt. IME commit strings are routed to active modals or the PTY;
@@ -204,7 +220,7 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
 
 ## Tests & verification
 
-- `cargo test`: 112 unit + 3 CLI integration + 2 mock-Wayland tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
+- `cargo test`: 133 unit tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
   wide chars and wide-pair edit invariants (1-col insert, overwrite, ICH/DCH/ECH),
   resize/cap, reflow widening/narrowing/scrollback/cursor mapping, selection
   text/block columns and last-line trim, OSC title/52/7/10/11/4/104 palette & color
@@ -220,21 +236,20 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
   classification/trim and wrapped search (Unicode/wide columns), logical
   line/paragraph bounds, glyph fallback, keybinding tokens (F-keys/nav/keypad), UI
   fit_text/shell arg splitting, parser/reflow fuzz invariants, golden-frame render
-  snapshot, split/drop
-  geometry, binding parse/override, command palette filter, libm replacement accuracy.
-  All pass.
+  snapshot, split/drop/docking geometry, layout save/restore roundtrip and validation,
+  search options (case/whole-word/regex), scrollback export text, pane gap divider
+  math, config parsing of layout/theme settings, binding parse/override (including
+  punctuation chords like `ctrl+shift+?`), command palette filter, libm replacement
+  accuracy. All pass.
 - Shutdown: SIGTERM/SIGHUP handlers set an exit flag that interrupts poll; the loop exits
   cleanly, sends SIGHUP to each pane process group, closes PTY masters and reaps children.
-- Headless mock-Wayland verification (`tests/mock_wayland.rs`): an in-process
-  `wayland-backend` server over a real Unix socket advertises compositor/shm/xdg-shell,
-  sends configure, optionally holds the first buffer to force pool rotation, observes
-  PTY-output redraws and sends `xdg_toplevel.close`; the real `vesper` binary runs the
-  full event loop with no compositor or visible window.
+  With `--restore`, layout state is serialized before pane shutdown.
 - Manual Wayland verification: configure/buffer commit logs, rendered frame dumps
   (screenshots via temporary debug PPM, removed) for colors, bold/italic faces,
   ligatures, unicode, split panes with focus border and tab strip, server-side
   decoration negotiation, light theme + padding, fractional scale 1.5 (990x1533 buffer
-  for 660x1022 logical), primary-selection offer events, clean exit when shell exits.
+  for 660x1022 logical), primary-selection offer events, clean exit when shell exits,
+  and isolated-sway pointer drags for selection-over-swap precedence and pane swapping.
 
 ## Known gaps / next steps
 
