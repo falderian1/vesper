@@ -13,7 +13,10 @@ cargo build --release
 CLI options: `--help`, `--version`, `--config PATH`, `--cwd PATH`, `--command CMD`
 (`-d`, `-e` short forms; `--command` runs via `shell -c` in the initial pane),
 `--geometry WxH`, `--fullscreen`, `--title TITLE`, `--class CLASS` / `--app-id ID`,
-`--restore` (reload tabs/panes layout saved on clean exit), and `--check-config`
+`--restore` (reload tabs/panes layout saved on clean exit), `--session NAME`/`-s`
+(attach or create a persistent daemon session, open-in-cwd when creating),
+`--daemon`, `--list-sessions`, `--kill-session NAME`, `--rename-session OLD=NEW`,
+`--new-session`, and `--check-config`
 (validate config, report diagnostics, exit non-zero on issues).
 Run `cargo test` for the unit test suite (VT grid, reflow, fuzz/golden checks,
 selection, key encoding, renderer, config, URL/smart tokens, bindings, themes,
@@ -30,7 +33,8 @@ protocol replies).
   per-output integer `wl_output` scale tracking and output hotplug; without viewporter
   fractional requests fall back to integer buffer scale. `VESPER_SCALE=1.5` forces a scale.
 - Mouse reporting: DEC modes 1000 / 1002 / 1003 with SGR (1006), legacy X10, UTF-8 (1005),
-  urxvt (1015) and SGR-Pixels (1016) encoding; horizontal wheel reporting; Shift+drag
+  urxvt (1015) and SGR-Pixels (1016) encoding; horizontal wheel reporting; local
+  horizontal wheel switches tabs (Shift+horizontal wheel scrolls scrollback); Shift+drag
   keeps local selection; wheel sends arrow keys in alternate screen; fractional trackpad
   deltas accumulate into smooth scrolling. Optional `pointer-gestures-v1`: two-finger
   swipe left/right cycles tabs, vertical swipe scrolls scrollback, pinch zooms font size.
@@ -38,13 +42,15 @@ protocol replies).
   cursors on CSD edges); CSD edge drag starts `xdg_toplevel.resize`.
 - Primary selection (`zwp_primary_selection_device_manager_v1`) + middle-click paste.
 - Transparency: premultiplied ARGB buffer with configurable background alpha.
-- Dark and light themes, plus premade color schemes `default`, `flexoki`, `vscode`, and
-  `kanso` (each with dark and light palettes). Default `theme = auto` follows the desktop
+- Dark and light themes, plus premade color schemes `default`, `flexoki`, `vscode`,
+  `kanso`, `gruvbox`, `solarized`, `dracula`, `nord`, `catppuccin-mocha`, and
+  `tokyo-night` (each with dark and light palettes). Default `theme = auto` follows the desktop
   color scheme through the XDG portal and updates live; `Ctrl+Shift+L` toggles manual
   dark/light, `Ctrl+Shift+A` returns to auto. Schemes switch via config `scheme`,
   `VESPER_SCHEME`, or command palette.
-- Command palette (`Ctrl+Shift+P`): filter commands with typing, Up/Down select, Enter
-  runs; includes tabs/panes, theme modes, schemes, search, copy mode, URL hints, etc.
+- Command palette (`Ctrl+Shift+P`): filter commands with typing, Up/Down/PgUp/PgDn
+  select, Enter runs; shows a footer key hint and an empty-state message, and includes
+  tabs/panes, theme modes, schemes, search, copy mode, URL hints, etc.
   Also lists runtime-configurable settings (`Setting: key = value`): Enter cycles
   enums/booleans or opens an inline validated editor for numbers, colors, shell, title.
   Changes are written back to the active config file (comments/other lines preserved;
@@ -54,12 +60,28 @@ protocol replies).
   report `saved <key> -> <path>`; env-overridden settings show `[env]`; `Ctrl+R` on a
   setting removes its config key to reset it to default. Palette settings include
   `tab_bar`, `inactive_dim`, `focus_follow_mouse`, and `line_height`.
+  Preferences (`Ctrl+Shift+,` or main menu): centered settings UI with category sidebar
+  (Appearance/Terminal/Layout/Input/Colors/Keybindings), toggles, sliders, color
+  swatches/presets, theme preview, editable values (font variants, ligatures, osc52,
+  scale, geometry, app_id), keybinding capture and reset, keyboard focus ring and
+  clickable controls. Tab strip exposes a `≡` main menu and `»` overflow menu; focused
+  pane shows a compact toolbar (split/zoom/close); search shows a panel with toggle
+  buttons and clickable results; copy mode has a toolbar; confirmation/error dialogs and
+  notification history are centered modals (`c` or palette `clear-notifications` clears
+  all, `d` toggles do-not-disturb); OSC notifications show dismissible toasts. Do not
+  disturb (`toggle-dnd` or main menu) suppresses desktop `notify-send` popups and toasts
+  while still recording notification history, and marks tab titles with `☾`.
+  Hover tooltips cover chrome/dialogs and selected rows use accent focus borders.
 - Search (`Ctrl+Shift+F`): type query, live match count and highlight (Unicode
   case-insensitive by default, joins soft wraps, maps wide cells), Enter/Down next,
   Up previous, Esc close; palette commands toggle regex (`search-regex`), case
   sensitivity (`search-case`), and whole-word matching (`search-word`), shown as
-  flags in the status bar. Optional `search_scope = all` searches every pane/tab.
-  Paste with Ctrl+V.
+  flags in the status bar. The `All` search-panel toggle or palette `search-scope`
+  switches between focused-pane and all tabs/panes scope (`search_scope = all`);
+  the panel shows `[current/total]` matches and palette `search-clear` resets the query.
+  Invalid regular expressions show `[invalid regex]` in the panel and the error in the
+  status bar instead of silently returning no matches. Paste with Ctrl+V;
+  `Alt+Up`/`Alt+Down` cycle recent search queries.
 - Keyboard copy mode (`Ctrl+Shift+G`): vi-style h/j/k/l/arrows move, w/b/e word motion,
   `^` first non-blank, `{`/`}` paragraph, g/G top/bottom, 0/$ logical line ends across soft
   wraps, PgUp/PgDn page, v/space set anchor, V linewise selection, Ctrl+V block selection,
@@ -75,6 +97,14 @@ protocol replies).
   cwd; configurable keybindings (`key_<command>`).
 - Configurable inner padding around the grid (`VESPER_PADDING`, default 8 px) and
   gap between split panes (`VESPER_PANE_GAP`, default 1 px).
+- Persistent daemon sessions / built-in multiplexer: `--session NAME` auto-starts a
+  background `vesper --daemon`, attaches the initial pane over a Unix socket, and keeps
+  the shell alive when the window closes (detach); reattaching replays the session log
+  to reconstruct terminal state. `--list-sessions`, `--kill-session NAME`,
+  `-s NAME -d PATH` open-in-cwd, palette command `Detach session`
+  (`key_detach-session` / `detach-session`), control-socket resize, and a 16 MiB
+  in-memory output log cap (multiple clients attach concurrently with shared input and
+  broadcast output; splits/new tabs remain local).
 - Tabs and split panes (binary split tree, per-pane PTY, active-pane border);
   `tab_bar = auto|always|never`, `inactive_dim` dims unfocused pane text,
   `focus_follow_mouse` focuses panes on pointer hover, `line_height` scales row
@@ -119,7 +149,10 @@ protocol replies).
   reporting preferred over process cwd, OSC 10/11/110/111/112 colors, OSC 52 clipboard set/query (writes clipboard/primary, replies to
   `?` queries), OSC 8 hyperlinks (underlined, Ctrl+click/right-click/URL hints, relative
   URI open), OSC 9/777 desktop notifications (`notify-send`), OSC 133 shell prompt marks
-  and prompt-jump commands, bracketed paste, DEC private
+  with grouped prompt/command entries (aid, extracted/explicit cmdline, exit code,
+  duration, cwd/user/host context; automatic Bash/Zsh/Fish/Dash/PowerShell hooks)
+  (including `D;exit` status tracking and failed-command jump commands),
+  bracketed paste, DEC private
   modes (alt screen, cursor, autowrap, origin, focus reporting `?1004`, blink `?12`),
   xterm `modifyOtherKeys` (`>4;2m`, CSI 27 encoding), DSR/DA1/DA2 replies (only advertised
   capabilities), DEC 2026 synchronized output (per-pane gating with a 1.5 s timeout, reset on
@@ -127,22 +160,87 @@ protocol replies).
   stack/push/pop/set flags), application keypad mode (DECKPAM), IME via optional
   `text-input-v3` (inline preedit drawn at cursor, commit routed to modals/PTY,
   delete-surrounding bounded in modals, UTF-8 safe), grapheme-cluster storage (combining
-  marks, ZWJ sequences, emoji modifiers/regional indicators), sixel and minimal
-  kitty/vesper PNG graphics placements, Wayland drag-and-drop of text/uri-list and
+  marks, spacing marks, ZWJ sequences, emoji modifiers/regional indicators/keycaps/tag
+  sequences, variation selectors, Hangul jamo/syllable composition, prepend characters,
+  Extended_Pictographic ZWJ boundaries, and Indic conjuncts across virama/nukta/ZWJ with
+  ZWNJ breaks; classification uses exact embedded Unicode 15.1 GCB/InCB/
+  Extended_Pictographic property tables; wide-cluster upgrade widens narrow cells and
+  shifts neighbors when VS16 emoji, keycap, regional-indicator, ZWJ-pictographic or
+  Hangul clusters become double-width), sixel and kitty/vesper graphics placements (chunked APC uploads, PNG + raw
+  RGB/RGBA, transmit-only/place-existing via image/placement ids, source crops, z-order,
+  delete selectors, animation frames with composition and controls (`a=f`/`a=a`, gaps,
+  loops, client/terminal-driven playback, transient hints `N=1` with transient
+  eviction), `U+10EEEE` unicode placeholder rendering with diacritic row/column/MSB
+  metadata, virtual placements (`p,U=1`), underline-color placement ids and inherited
+  placeholder values, 24-bit sixel palettes, file and POSIX shared-memory transmission
+  (`t=f`/`t=s`/`t=t` with regular-file safety checks, temp-file unlink and offset/size),
+  indexed palette formats (`f=8`/`f=16`), image numbers (`I=` with creation replies),
+  relative placements (`P`/`Q` + `H`/`V` offsets and cascade cleanup), feature-query
+  replies (`a=q` `e=f/a/c/T`), and vesper W commands), Wayland drag-and-drop of text/uri-list and
   plain text (paths shell-quoted into the target pane; copy action negotiated for
   version-3 data offers; target pane previewed while dragging).
+- Split panes can be equalized via palette `Equalize split panes` (`equalize-splits`).
+- iTerm2 integration: `OSC 1337 ;SetMark` scrollback marks with
+  `mark-prev`/`mark-next` navigation, `OSC 1337 ;Notify=title;body`
+  notifications, and inline PNG images (`OSC 1337 ;File=inline=1;...`).
+- OSC 9;4 progress state renders percentage/error/paused/indeterminate suffixes in tab
+  titles; DCS DECRQSS subset replies cover SGR (`m`), scroll region (`r`), cursor style
+  (` q`), DECSCA (`"q`) and DECSCL (`"p`); SGR `4:x` underline styles (single/double/
+  curly/dotted/dashed), `58`/`59` underline colors and SGR `53`/`55` overline render
+  per cell.
+- Protocol coverage also includes custom tab stops (`HTS`, `TBC`, `CHT`/`CBT`),
+  rectangular `DECERA`/`DECFRA`/`DECCRA` and selective `DECSERA` (`$ {`) operations,
+  `DECRQCRA` checksums, `DECSCA` protected cells with selective erase, `DECBKM` (?67),
+  `LNM` (mode 20), `DECNKM` (?66), `XTSAVE`/`XTRESTORE` saved private modes, G0-G3
+  character sets with DEC special graphics/UK and `SO`/`SI`/`SS2`/`SS3`, `OSC 633`
+  shell-integration aliases, `XTQMODKEYS` (`CSI ? 4 m`), iTerm2 `SetUserVar`/
+  `SetBadgeFormat` (tab badges and palette `copy-user-vars`), `OSC 22` pointer shapes
+  mapped to Wayland cursor-shape, and a 10-entry title stack (`CSI 22/23 t`).
+  Terminal modes include left/right margins (`DECLRMM ?69`/`DECSLRM`), reverse video
+  (`?5`), reverse wraparound (`?45`) and alternate-screen wheel arrows (`?1007`);
+  XTWINOPS reports cover `CSI 15/16/19/20/21 t` (pixel size, cell size,
+  text area, icon label and window title).
+- Session daemon `--rename-session OLD=NEW` and `--new-session` CLI; desktop actions
+  `New Session` / `New Fullscreen Window`, AppStream metainfo, tab custom titles persist
+  in `--restore` layout, command palette floats recent commands first.
+- UX polish: palette commands `close-tab`, `pick-tab` (menu tab switcher),
+  `cycle-scheme`, `toggle-tab-bar`, `toggle-dnd`, and `dismiss-toasts`; tab context menu
+  gains move-left/right and close-other-tabs; nav/notifications support Home/End (and
+  PgUp/PgDn in notifications); main menu exposes tab picker, close tab, scheme cycle,
+  tab-bar toggle and DND.
+- Usability hardening: close-other-panes/tabs honor `confirm_close`; context and tab
+  menus support arrows/j/k/Home/End/Enter with selected-row highlight; mouse wheel moves
+  modal selections or scrolls preferences/cheatsheet/notifications; palette footer hints
+  adapt to setting and keybinding rows; copy, paste, copy-mode and zoom report status
+  feedback; `--list-sessions` reports daemon errors and session/rename flags validate
+  names; startup shows config diagnostic count briefly.
 - Scrollbar is interactive (click/drag track and thumb); `Shift+PageUp/PageDown` scrolls
   the scrollback; `F3`/`Shift+F3` repeats last search; palette commands for select-all,
-  clear-scrollback, reset-terminal, prompt-prev/next, search option toggles,
+  clear-scrollback, reset-terminal, prompt-prev/next, prompt-prev-failed/next-failed,
+  prompt-first/last, prompt-copy-command, prompt-copy-output,
+  prompt-prev-output/prompt-next-output, detach-session, new-session-window,
+  list-sessions, attach-session, equalize-splits, mark-prev, mark-next,
+  move-tab-left/right, copy-line, prompt-copy-cwd, close-other-panes,
+  close-other-tabs, toggle-broadcast-input (send keys to every pane),
+  resize-pane-left/right/up/down, copy-user-vars, search-scope, search-clear,
+  swap-pane-prev/next, last-tab, rename-tab, clear-notifications,
+  search option toggles,
   show key bindings overlay (`Ctrl+Shift+?`), and export focused pane scrollback to
   `$XDG_STATE_HOME/vesper/scrollback-<timestamp>.txt`; generic right-click menu on
   empty cells (Paste/Select all/Clear scrollback/Reset terminal); `copy_on_select`
   copies non-empty selections to clipboard automatically.
 - `wl_output.transform` is applied to the surface via `set_buffer_transform`; double-click
   empty CSD titlebar maximizes the window.
-- Packaging: `vesper.1` man page, `vesper.ti` terminfo source, `vesper.desktop`, Arch
-  `PKGBUILD`, RPM spec (`packaging/vesper.spec`) and Debian packaging recipe
-  (`packaging/debian/`).
+- Accessibility: semantic accessibility tree (roles/names/values/selected/focused
+  states) for all custom-drawn modals, palette, preferences, search, notifications,
+  copy mode, menus, tabs, panes and toolbar; `screen_reader = true` (or
+  `VESPER_SCREEN_READER=1`) announces focused controls, status messages and
+  notifications through `spd-say` (fallback `espeak-ng`/`espeak`, custom command via
+  `VESPER_SCREEN_READER_CMD` where `{}` is substituted or text appended); palette command
+  `Copy accessibility tree` (`a11y-tree`) copies the current semantic tree as text.
+- Packaging: `vesper.1` man page, `vesper.ti` terminfo source, `vesper.desktop`, shell
+  completions for Bash/Zsh/Fish (`packaging/completions/`), Arch `PKGBUILD`, RPM spec
+  (`packaging/vesper.spec`) and Debian packaging recipe (`packaging/debian/`).
 
 ## Keybindings
 
@@ -150,7 +248,8 @@ protocol replies).
 - `Ctrl+Shift+L` — toggle manual dark / light theme (disables system auto-follow).
 - `Ctrl+Shift+A` — return to auto theme mode (follow desktop portal color-scheme).
 - `F11` — toggle fullscreen. `Ctrl+Shift+P` palette also exposes maximize, minimize,
-  reload config, show config diagnostics, and quit.
+  reload config, show config diagnostics, and quit. `Ctrl+Shift+,` opens Preferences;
+  `notifications` command opens notification history.
 - `Ctrl+Shift+?` — show key bindings overlay (Up/Down/j/k and PgUp/PgDn scroll when
   the list overflows; Esc/q or any other key closes). Also available in palette
   as `Show key bindings` (`keybindings`).
@@ -202,14 +301,16 @@ Optional config file at `$XDG_CONFIG_HOME/vesper/config` (normally
 empty to disable file loading. Format is `key = value`, `#` starts a comment (a leading
 `#rrggbb` color value is recognized), quotes are optional, `~/` expands in paths and
 relative `font`/`shell` paths resolve against the config file's directory. Unknown keys
-and invalid values are collected as diagnostics (printed to stderr, shown via palette
-"Show config diagnostics", and returned non-zero by `--check-config`). See
+and invalid values are collected as diagnostics (printed to stderr, summarized in a
+startup status message, shown via palette "Show config diagnostics", and returned
+non-zero by `--check-config`). See
 `config.example` for a documented template.
 
 Keys: `font`, `font_bold`, `font_italic`, `font_bold_italic`, `font_size`, `alpha`,
 `padding`, `pane_gap`, `margin`, `theme`, `scheme`, `scale`, `scrollback_kb` (max 65536), `shell`,
 `cursor_blink`, `bell`, `scrollbar`, `confirm_close`, `copy_on_select`
-(default false), `osc52_write` (default true),
+(default false), `osc52_write` (default true), `screen_reader` (default false, announce
+focused controls/status via `spd-say`),
 `search_scope` (`pane`/`all`), `tab_bar` (`auto`/`always`/`never`, default auto),
 `inactive_dim` (default false), `focus_follow_mouse` (default false),
 `line_height` (0.8..2.0, default 1.0),
@@ -222,11 +323,21 @@ disables; ids: `new-tab`, `close-pane`, `split-lr`, `split-tb`, `split-auto`,
 `next-pane`, `prev-pane`, `pane-zoom`, `next-tab`, `prev-tab`, `toggle-theme`,
 `theme-dark`, `theme-light`, `theme-auto`, `url-hints`, `smart-select`, `action-menu`,
 `search`, `copy-mode`, `copy`, `paste`, `zoom-in`, `zoom-out`, `zoom-reset`, `palette`,
-`scheme-default`, `scheme-flexoki`, `scheme-vscode`, `scheme-kanso`, `fullscreen`,
+`scheme-default`, `scheme-flexoki`, `scheme-vscode`, `scheme-kanso`,
+`scheme-gruvbox`, `scheme-solarized`, `scheme-dracula`, `scheme-nord`,
+`scheme-catppuccin-mocha`, `scheme-tokyo-night`, `fullscreen`,
 `maximize`, `minimize`, `config-errors`, `reload-config`, `merge-tab`,
 `pane-move-tab`, `pane-next-tab`, `pane-prev-tab`, `detach-pane`, `detach-tab`,
 `select-all`, `clear-scrollback`, `reset-terminal`, `prompt-prev`, `prompt-next`,
-`search-regex`, `search-case`, `search-word`, `keybindings`, `export-scrollback`, `quit`).
+`prompt-prev-failed`, `prompt-next-failed`, `prompt-first`, `prompt-last`,
+`prompt-copy-command`, `prompt-copy-output`, `prompt-prev-output`,
+`prompt-next-output`, `detach-session`, `new-session-window`, `list-sessions`,
+`attach-session`,
+`search-regex`, `search-case`, `search-word`, `search-scope`, `resize-pane-left`,
+`resize-pane-right`, `resize-pane-up`, `resize-pane-down`, `copy-user-vars`,
+`search-clear`, `swap-pane-prev`, `swap-pane-next`, `last-tab`, `rename-tab`,
+`close-tab`, `pick-tab`, `cycle-scheme`, `toggle-tab-bar`, `toggle-dnd`,
+`dismiss-toasts`, `clear-notifications`, `keybindings`, `export-scrollback`, `quit`).
 `--restore` saves the layout on clean exit under `$XDG_STATE_HOME/vesper/layout`
 (default `~/.local/state/vesper/layout`) and loads it on the next `--restore` start.
 Precedence: `VESPER_*` environment variables > config file > defaults.
@@ -254,12 +365,13 @@ Precedence: `VESPER_*` environment variables > config file > defaults.
 - `VESPER_LINE_HEIGHT` — row line-height multiplier 0.8–2.0, default `1.0`.
 - `VESPER_THEME` — `auto` (default), `dark` or `light`. `auto` follows the desktop
   portal color-scheme (`org.freedesktop.appearance/color-scheme`) and falls back to dark.
-- `VESPER_SCHEME` — `default`, `flexoki`, `vscode`, or `kanso` color scheme.
+- `VESPER_SCHEME` — `default`, `flexoki`, `vscode`, `kanso`, `gruvbox`, `solarized`,
+  `dracula`, `nord`, `catppuccin-mocha`, or `tokyo-night` color scheme.
 - `VESPER_COLOR_FG`, `VESPER_COLOR_BG`, `VESPER_COLOR_CURSOR`, `VESPER_COLOR_SELECTION`,
   `VESPER_COLOR_0`..`VESPER_COLOR_15` — color overrides (same formats as config).
 - `VESPER_CURSOR_BLINK`, `VESPER_LIGATURES` (false skips rustybuzz shaping),
   `VESPER_BELL`, `VESPER_SCROLLBAR`, `VESPER_CONFIRM_CLOSE`,
-  `VESPER_COPY_ON_SELECT`, `VESPER_OSC52_WRITE` — booleans (`true`/`false`);
+  `VESPER_COPY_ON_SELECT`, `VESPER_OSC52_WRITE`, `VESPER_SCREEN_READER` — booleans (`true`/`false`);
   `VESPER_SEARCH_SCOPE` — `pane`/`all`.
 - `VESPER_WINDOW_WIDTH`, `VESPER_WINDOW_HEIGHT`, `VESPER_GEOMETRY` (`WxH`), `VESPER_FULLSCREEN`,
   `VESPER_TITLE`, `VESPER_APP_ID` — initial window properties.
@@ -283,11 +395,17 @@ See `DESIGN.md` § "Budget vs measured" for build size and RSS numbers.
 - `wp_fractional_scale_v1` + `wp_viewporter` are used when present; integer
   `wl_output.scale` and `wl_output.transform` are tracked per output (surface buffer
   transform applied).
-- Graphics support covers sixel and basic kitty/vesper PNG placements; advanced kitty
-  graphics (animation, cropping, z-layer semantics) and full 24-bit sixel palettes have
-  limits. Grapheme clusters store combining marks/ZWJ/emoji modifiers/regional
-  indicators, but arbitrary Unicode segmentation edge cases (Indic conjuncts, etc.) and
-  some combining-mark pairs remain approximate. Outline fallback covers symbols, CJK
+- Graphics support covers sixel and kitty/vesper PNG placements (chunked uploads, raw
+  RGB/RGBA, indexed palette `f=8`/`f=16`, placement reuse ids, image numbers `I`,
+  source crops, z-order, delete selectors, relative placements `P`/`Q` with `H`/`V`,
+  animation frames/composition/controls/transient hints, unicode placeholder grids with
+  diacritics and virtual placements, 24-bit sixel palettes, direct/file/shm/temp-file
+  transmission and feature queries); animation frames with transient hints are tracked
+  and preferred for eviction under the 256-image cap. Grapheme clusters store combining marks/ZWJ/emoji modifiers/regional
+  indicators, Hangul jamo/syllables, prepend characters and Extended_Pictographic ZWJ
+  rules, and Indic linker conjuncts with embedded Unicode 15.1 GCB/InCB/ExtPict property
+  tables; rendering/cell width for a few unusual clusters and combining-mark pairs
+  remains approximate. Outline fallback covers symbols, CJK
   fonts when installed, Nerd Font PUA icons, and Noto Color Emoji color bitmaps when
   installed; uncovered glyphs still render as tofu.
 - IME requires compositor `zwp_text_input_manager_v3`; inline preedit is drawn at the
@@ -298,7 +416,7 @@ See `DESIGN.md` § "Budget vs measured" for build size and RSS numbers.
   foreign paste reads time out after 500 ms.
 - Capability/mode queries: DECRQM replies are provided for DEC private modes
   advertised by vesper (e.g. 2026, 2004); other private modes reply `0` (not
-  recognized). XTWINOPS window queries such as `CSI 18 t` / `CSI 14 t` and the
+  recognized). XTWINOPS window queries such as `CSI 14/15/16/18/19/20/21 t` and the
   kitty `CSI ? u` flag query are answered with current values where applicable;
   unsupported Kitty/XTWINOPS extensions are intentionally not implemented.
 - Scrollback cap default 1 MB (max 64 MB) adds up to ~1 MiB over idle RSS when full;

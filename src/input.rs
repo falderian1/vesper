@@ -37,6 +37,7 @@ pub struct KeyEvent {
 pub struct KeyModes {
     pub app_cursor: bool,
     pub newline_mode: bool,
+    pub backspace_bs: bool,
     pub kitty_flags: u32,
     pub app_keypad: bool,
     pub modify_other_keys: u8,
@@ -603,7 +604,7 @@ pub fn encode_key(ev: &KeyEvent, modes: KeyModes) -> Vec<u8> {
     } else if is(ks, KEY_KP_End) {
         cursor('F')
     } else if is(ks, KEY_BackSpace) {
-        if ev.ctrl {
+        if ev.ctrl || modes.backspace_bs {
             vec![0x08]
         } else {
             vec![0x7f]
@@ -752,7 +753,14 @@ mod tests {
         test_keyboard(layout)
     }
 
-    const MODES: KeyModes = KeyModes { app_cursor: false, newline_mode: false, kitty_flags: 0, app_keypad: false, modify_other_keys: 0 };
+    const MODES: KeyModes = KeyModes {
+        app_cursor: false,
+        newline_mode: false,
+        backspace_bs: false,
+        kitty_flags: 0,
+        app_keypad: false,
+        modify_other_keys: 0,
+    };
 
     #[test]
     fn typing_and_modifiers() {
@@ -800,6 +808,18 @@ mod tests {
         assert!(ev.ctrl && ev.shift);
         assert_ne!(ev.keysym, 'v' as u32, "keysym unexpectedly US");
         assert_eq!(ev.base_keysym, 'v' as u32);
+    }
+
+    #[test]
+    fn backspace_and_newline_modes() {
+        let bs = KeyEvent { keysym: KEY_BackSpace, ..Default::default() };
+        assert_eq!(encode_key(&bs, MODES), vec![0x7f]);
+        let bs_mode = KeyModes { backspace_bs: true, ..MODES };
+        assert_eq!(encode_key(&bs, bs_mode), vec![0x08]);
+        let enter = KeyEvent { keysym: KEY_Return, ..Default::default() };
+        assert_eq!(encode_key(&enter, MODES), vec![b'\r']);
+        let nl_mode = KeyModes { newline_mode: true, ..MODES };
+        assert_eq!(encode_key(&enter, nl_mode), vec![b'\n']);
     }
 
     #[test]

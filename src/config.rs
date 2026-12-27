@@ -32,6 +32,12 @@ pub enum Scheme {
     Flexoki,
     Vscode,
     Kanso,
+    Gruvbox,
+    Solarized,
+    Dracula,
+    Nord,
+    CatppuccinMocha,
+    TokyoNight,
 }
 
 pub fn parse_scheme(v: &str) -> Option<Scheme> {
@@ -40,6 +46,12 @@ pub fn parse_scheme(v: &str) -> Option<Scheme> {
         "flexoki" => Some(Scheme::Flexoki),
         "vscode" => Some(Scheme::Vscode),
         "kanso" | "kanagawa" => Some(Scheme::Kanso),
+        "gruvbox" => Some(Scheme::Gruvbox),
+        "solarized" => Some(Scheme::Solarized),
+        "dracula" => Some(Scheme::Dracula),
+        "nord" => Some(Scheme::Nord),
+        "catppuccin" | "catppuccin-mocha" | "mocha" => Some(Scheme::CatppuccinMocha),
+        "tokyo-night" | "tokyonight" | "tokyo" => Some(Scheme::TokyoNight),
         _ => None,
     }
 }
@@ -79,6 +91,7 @@ pub struct Config {
     pub confirm_close: bool,
     pub copy_on_select: bool,
     pub osc52_write: bool,
+    pub screen_reader: bool,
     pub search_all: bool,
     pub color_fg: Option<u32>,
     pub color_bg: Option<u32>,
@@ -90,6 +103,8 @@ pub struct Config {
     pub fullscreen: bool,
     pub title: Option<String>,
     pub app_id: Option<String>,
+    /// CLI --session NAME (attached daemon session).
+    pub session: Option<String>,
     /// CLI --config override (preserved across palette config reload).
     pub config_override: Option<String>,
     /// Resolved config file path used for palette settings persistence.
@@ -127,6 +142,7 @@ struct Settings {
     confirm_close: Option<bool>,
     copy_on_select: Option<bool>,
     osc52_write: Option<bool>,
+    screen_reader: Option<bool>,
     search_all: Option<bool>,
     color_fg: Option<u32>,
     color_bg: Option<u32>,
@@ -533,7 +549,7 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
                     s.scheme = Some(v);
                     Ok(())
                 }
-                None => Err(format!("invalid scheme `{}` (want default, flexoki, vscode or kanso)", value)),
+                None => Err(format!("invalid scheme `{}` (want default, flexoki, vscode, kanso, gruvbox, solarized, dracula, nord, catppuccin-mocha or tokyo-night)", value)),
             },
             "cursor_blink" => parse_bool(value).map(|v| s.cursor_blink = Some(v)),
             "ligatures" => parse_bool(value).map(|v| s.ligatures = Some(v)),
@@ -549,6 +565,7 @@ fn apply_text(s: &mut Settings, text: &str, path: &Path) {
             "confirm_close" => parse_bool(value).map(|v| s.confirm_close = Some(v)),
             "copy_on_select" | "copy_on_select_clipboard" => parse_bool(value).map(|v| s.copy_on_select = Some(v)),
             "osc52_write" => parse_bool(value).map(|v| s.osc52_write = Some(v)),
+            "screen_reader" => parse_bool(value).map(|v| s.screen_reader = Some(v)),
             "search_scope" => match value.to_ascii_lowercase().as_str() {
                 "pane" | "focused" => {
                     s.search_all = Some(false);
@@ -748,6 +765,10 @@ fn apply_env_var(s: &mut Settings, key: &str, value: &str) -> bool {
             Ok(v) => s.osc52_write = Some(v),
             Err(_) => return false,
         },
+        "VESPER_SCREEN_READER" => match parse_bool(value) {
+            Ok(v) => s.screen_reader = Some(v),
+            Err(_) => return false,
+        },
         "VESPER_SEARCH_SCOPE" => match value.to_ascii_lowercase().as_str() {
             "pane" | "focused" => s.search_all = Some(false),
             "all" | "all_panes" => s.search_all = Some(true),
@@ -872,11 +893,13 @@ impl Settings {
             focus_follow_mouse: self.focus_follow_mouse.unwrap_or(false),
             line_height: self.line_height.unwrap_or(1.0).clamp(0.8, 2.0),
             restore: false,
+            session: None,
             bell: self.bell.unwrap_or(true),
             scrollbar: self.scrollbar.unwrap_or(true),
             confirm_close: self.confirm_close.unwrap_or(false),
             copy_on_select: self.copy_on_select.unwrap_or(false),
             osc52_write: self.osc52_write.unwrap_or(true),
+            screen_reader: self.screen_reader.unwrap_or(false),
             search_all: self.search_all.unwrap_or(false),
             color_fg: self.color_fg,
             color_bg: self.color_bg,
@@ -1016,6 +1039,12 @@ mod extra_tests {
         assert!(c.diagnostics.iter().any(|d| d.contains("unknown keybinding")));
         assert_eq!(parse_scheme("vscode"), Some(Scheme::Vscode));
         assert_eq!(parse_scheme("kanagawa"), Some(Scheme::Kanso));
+        assert_eq!(parse_scheme("gruvbox"), Some(Scheme::Gruvbox));
+        assert_eq!(parse_scheme("solarized"), Some(Scheme::Solarized));
+        assert_eq!(parse_scheme("dracula"), Some(Scheme::Dracula));
+        assert_eq!(parse_scheme("nord"), Some(Scheme::Nord));
+        assert_eq!(parse_scheme("catppuccin"), Some(Scheme::CatppuccinMocha));
+        assert_eq!(parse_scheme("tokyo-night"), Some(Scheme::TokyoNight));
         assert_eq!(parse_scheme("nope"), None);
         let mut s = Settings::default();
         assert!(apply_env_var(&mut s, "VESPER_SCHEME", "kanso"));
@@ -1142,6 +1171,12 @@ mod extra_tests {
         let mut s4 = Settings::default();
         apply_text(&mut s4, "osc52_write = false\n", Path::new("t"));
         assert!(!s4.into_config().osc52_write);
+        let mut s5 = Settings::default();
+        apply_text(&mut s5, "screen_reader = true\n", Path::new("t"));
+        assert!(s5.into_config().screen_reader);
+        let mut s6 = Settings::default();
+        assert!(apply_env_var(&mut s6, "VESPER_SCREEN_READER", "true"));
+        assert!(s6.into_config().screen_reader);
         let c = s.into_config();
         assert_eq!(c.pane_gap, 4);
         assert_eq!(c.margin, 16);

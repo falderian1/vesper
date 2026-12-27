@@ -14,9 +14,11 @@ Screen 1920x1080, release profile (`lto = "fat"`, `codegen-units = 1`, `panic = 
 `strip = true`, `opt-level = "z"`), plus `.cargo/config.toml` link flags
 `-C force-frame-pointers=yes` and `-C link-arg=-Wl,--icf=all`.
 
-- Binary: current release build is 1,588,576 bytes (~1.52 MiB), ~92 KiB over the earlier
-  1,496,528-byte (1.43 MiB) footprint-pass baseline; targets <= 1.5 MiB / <= 1,500,000
-  bytes are no longer both met after hardening (trimming further is follow-up work).
+- Binary: current release build is 2,220,168 bytes (~2.12 MiB), up from the earlier
+  1,496,528-byte (1.43 MiB) footprint-pass baseline as protocol coverage, Unicode
+  tables, session daemon, accessibility, packaging metadata and usability polish were
+  completed. The original <= 1.5 MiB target is no longer met; the release profile keeps
+  `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, `opt-level = "z"`.
 - Baseline idle RSS (before hardening pass), tile 1896x1022 (compositor-provided size),
   prompt rendered, after first key (keymap parsed): 11,572 KiB (11.3 MiB) in the
   trimmed one-buffer phase. Target <= 12 MiB: met at baseline.
@@ -42,10 +44,12 @@ Memory techniques that hold the number down:
   without rendering, never on every event-loop iteration; writable/RELRO maps are skipped
   and dropped pages refault from page cache on demand; glyph bitmaps and shaped runs stay
   cached while focused, and are dropped on unfocused idle (they rebuild lazily).
-- Cell = 12 bytes (`ch_attrs`, `fg`, `bg` packed colors/attrs).
+- Cell = 24 bytes (`ch_attrs`, `fg`, `bg`, `link`, `cluster`, `ul_color` packed colors/attrs).
 - Scrollback stored lazily as scrolled-off rows under a byte cap (evict oldest).
-- Glyph raster cache per (style, gid), capped at 4096 entries; shaping cache capped at 256
-  entries (cleared when full, cleared on font size change).
+- Glyph raster cache per (style, gid), capped at 4096 entries and 8 MiB of coverage/
+  color pixels; image decode cache capped at 32 entries and 8 MiB of RGBA; shaping cache
+  capped at 256 entries (all cleared when full or on size/theme changes where
+  applicable; image/glyph caches also trimmed on idle/unfocus).
 - Per-row 64-bit hashes replace a full-frame shadow buffer for damage detection.
 
 ## Crates (8 direct)
@@ -82,8 +86,11 @@ src/config.rs   defaults <- config file ($XDG_CONFIG_HOME/vesper/config or
                 VESPER_CONFIG) <- VESPER_* env; parser + precedence + diagnostics +
                 relative-to-config path resolution + tests
 src/main.rs     entry point
+src/a11y.rs     semantic accessibility tree (roles/names/states), focus
+                announcements via spd-say/espeak or VESPER_SCREEN_READER_CMD
 src/term.rs     vte::Perform handler, Screen/Terminal, packed Cell, scrollback,
                 modes, SGR/CSI/OSC, selection text, base64 (unit tested)
+src/unicode_tables.rs  generated Unicode 15.1 GCB/InCB/Extended_Pictographic ranges
 src/pty.rs      forkpty spawn, nonblocking master, TIOCSWINSZ, SIGCHLD install/reap
 src/font.rs     mmap font files, lazy faces per style, ab_glyph metrics/raster cache,
                 synthetic style flags, recursive XDG/user/system font discovery, lazy
@@ -98,6 +105,8 @@ src/math.rs     internal sin/cos/tan replacements so libm.so is not linked
 src/url.rs      URL detection over visible rows (soft-wrap join, punctuation trim)
 src/smart.rs    smart token classification (URL/path/file:line/email/hash/UUID/IP/...),
                 logical-line and paragraph bounds for selection/actions
+src/session.rs  persistent session daemon: Unix-socket control/data protocol, named
+                PTY relay, raw replay log, list/kill, client attach/resize
 src/wayland.rs  window/shm buffers, xdg-shell + decoration, input dispatch, tabs/splits
                 model and layout, clipboard/selection state machines, poll event loop
 ```
@@ -107,9 +116,10 @@ src/wayland.rs  window/shm buffers, xdg-shell + decoration, input dispatch, tabs
 - `Screen`: cells, cursor, saved cursor, wrap_pending, scroll region, origin/insert/
   autowrap. Alternate screen is a second `Screen`. Scrollback lives on `Terminal` and
   only main-screen line feeds at full scroll region push rows into it.
-- `Cell` (12 bytes): low 21 bits codepoint, upper 11 attr bits (bold, dim, italic,
+- `Cell` (24 bytes): low 21 bits codepoint, upper 11 attr bits (bold, dim, italic,
   underline, blink, reverse, hidden, strike, wide-lead, wide-cont, wrapped); fg/bg
-  packed as 2-bit kind + palette index or 24-bit RGB.
+  packed as 2-bit kind + palette index or 24-bit RGB; `ul_color` holds kitty
+  placeholder placement ids from SGR 58.
 - `Tab { root: Node, focus: pane_id, cwd, zoomed }`, `Node = Leaf(id) | Split { axis, ratio, a, b }`.
   Layout in logical px with a configurable divider gap (`pane_gap` px); active tab's
   leaf rects cached in `pane_rects`; relayout computes rects for every tab (background
@@ -217,10 +227,24 @@ foreign pastes use a pipe with a 500 ms nonblocking-with-poll timeout so a stuck
 cannot hang the UI; paste goes straight to the focused pane with no confirmation
 prompt. IME commit strings are routed to active modals or the PTY;
 delete-surrounding is applied to modal queries and bounded elsewhere.
+Bulk close commands honor `confirm_close`; action/tab menus support keyboard and wheel
+selection; modal wheel events never leak to panes; copy/paste/zoom actions report status
+feedback. Startup surfaces collected config diagnostics via the status bar.
 
 ## Tests & verification
 
-- `cargo test`: 133 unit tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
+- `cargo test`: 186 unit tests — VT printing/wrap, scrollback, cursor/erase, SGR, alt screen,
+  Unicode marks/progress/iterm2 inline images, DECRQSS/DECALN/DECSTR/XTVERSION/
+  XTGETTCAP, custom tab stops, rectangular erase/fill/copy, DECRQCRA checksums,
+  DECSCA protection and selective erase, DECBKM/LNM/DECNKM, XTSAVE/XTRESTORE,
+  OSC 22 pointer shapes, title stack, SGR 53 overline, styled underlines,
+  G0-G3 character sets/DEC special/UK, DECSERA selective rectangle erase, OSC 633,
+  XTQMODKEYS, iTerm2 user variables/badges, gruvbox/solarized/dracula/nord/
+  catppuccin-mocha/tokyo-night schemes, search scope toggle, notification clear-all,
+  pane resize commands, left/right margins (DECLRMM/DECSLRM), reverse video (?5),
+  reverse wraparound (?45), alternate-screen wheel mode (?1007), window/title CSI t
+  reports, search match counter/clear, pane swap, last-tab and rename-tab commands,
+  split equalization,
   wide chars and wide-pair edit invariants (1-col insert, overwrite, ICH/DCH/ECH),
   resize/cap, reflow widening/narrowing/scrollback/cursor mapping, selection
   text/block columns and last-line trim, OSC title/52/7/10/11/4/104 palette & color
@@ -239,8 +263,9 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
   snapshot, split/drop/docking geometry, layout save/restore roundtrip and validation,
   search options (case/whole-word/regex), scrollback export text, pane gap divider
   math, config parsing of layout/theme settings, binding parse/override (including
-  punctuation chords like `ctrl+shift+?`), command palette filter, libm replacement
-  accuracy. All pass.
+  punctuation chords like `ctrl+shift+?`), command palette filter, regex validation
+  errors, polish selection/footer/scheme/tab-bar helpers, libm replacement accuracy.
+  All pass.
 - Shutdown: SIGTERM/SIGHUP handlers set an exit flag that interrupts poll; the loop exits
   cleanly, sends SIGHUP to each pane process group, closes PTY masters and reaps children.
   With `--restore`, layout state is serialized before pane shutdown.
@@ -262,17 +287,33 @@ delete-surrounding is applied to modal queries and bounded elsewhere.
    palette/query colors + cursor + blink state, per pane): full-screen TUIs
    that redraw the whole screen per keystroke skip shaping/blitting unchanged rows.
    `ligatures = false` skips rustybuzz shaping entirely (per-cell glyphs).
+   Session daemon: named sessions keep local PTY masters in a background `--daemon`
+   process; multiple clients attach concurrently via control + data Unix sockets (input
+   shared, output broadcast to all data clients), resize via control messages, replay a
+   capped raw log on attach, and detach independently on window close/terminate.
 2. Per-output transform is applied via surface buffer transform. Integer scale follows
    the most recently entered output; fractional scale is compositor-driven per surface.
-3. Color bitmap emoji (Noto Color Emoji), sixel/basic kitty PNG graphics, and grapheme
-   clusters (combining/ZWJ/emoji modifiers/regional indicators, Indic virama conjuncts)
-   are supported; arbitrary Unicode segmentation edge cases remain approximate; alt
-   screen is clipped instead of
+3. Color bitmap emoji (Noto Color Emoji), sixel and kitty/vesper graphics (chunked APC,
+   PNG/raw RGB/RGBA, image/placement ids, source crops, z-order, delete selectors,
+   animation frames with alpha/replace composition, gap/loop/client-frame controls and
+   `N=1` transient hints, `U+10EEEE` placeholder grids with row/column/MSB diacritics,
+   inherited values, virtual placements and underline-color placement ids, full 24-bit
+   sixel palettes, regular-file and POSIX-shm payload transmission with offset/size,
+   indexed palette formats, image numbers, relative placements, temporary-file medium,
+   feature-query replies), grapheme-aware UI text width/truncation with ASCII cell fast
+   path, grouped OSC 133 prompt entries with cmdline extraction and
+   automatic shell hooks, and grapheme clusters (combining/spacing marks, Hangul
+   jamo/syllables, prepend, Extended_Pictographic ZWJ boundaries, emoji
+   modifiers/regional indicators/keycaps/tag sequences, variation selectors, and
+   InCB linker/virama conjuncts with ZWNJ breaks) are supported; rare script-specific
+   Unicode table edge cases remain approximate; alt screen is
+   clipped instead of
    reflowed. IME uses text-input-v3 when offered, inline preedit at cursor. Touchpad
-   swipe/pinch gestures use `pointer-gestures-v1` when offered; horizontal wheel reporting
-   and vertical/horizontal swipe actions are line-based.
+   swipe/pinch gestures use `pointer-gestures-v1` when offered; horizontal wheel reports
+   to mouse-aware apps and otherwise switches tabs (Shift scrolls scrollback);
+   vertical/horizontal swipe actions are line-based.
 4. Config palette edits persist back to the active config file (comments preserved).
-4. Scrollback fills the 1 MB cap -> RSS grows up to +1 MiB over the idle numbers.
-5. Tab detach forks the process and runs a fresh Wayland window on the inherited panes
+5. Scrollback fills the 1 MB cap -> RSS grows up to +1 MiB over the idle numbers.
+6. Tab detach forks the process and runs a fresh Wayland window on the inherited panes
    (running PTYs survive), closing the old connection fd in the child rather than using
    an IPC daemon; no reattach across separate processes.

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>vesper</id>
+  <name>vesper</name>
+  <summary>Lightweight Wayland-native terminal emulator</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Software-rendered Wayland terminal emulator with tabs, split panes, search,
+      keyboard copy mode, smart selection, URL hints, persistent daemon sessions,
+      themes, accessibility announcements and low memory use.
+    </p>
+  </description>
+  <launchable type="desktop-id">vesper.desktop</launchable>
+  <provides>
+    <binary>vesper</binary>
+  </provides>
+  <url type="homepage">https://codeberg.org/falderian/vesper</url>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <keywords>
+    <keyword>terminal</keyword>
+    <keyword>shell</keyword>
+    <keyword>wayland</keyword>
+  </keywords>
+</component>

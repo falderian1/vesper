@@ -85,6 +85,7 @@ pub struct FontSet {
     fallback_paths: Vec<String>,
     fallback_faces: Vec<Option<Face>>,
     cache: HashMap<(u8, u16), RasterGlyph>,
+    cache_bytes: usize,
 }
 
 impl FontSet {
@@ -118,6 +119,7 @@ impl FontSet {
             fallback_paths,
             fallback_faces,
             cache: HashMap::new(),
+            cache_bytes: 0,
         };
         if fs.ensure_face(STYLE_REGULAR).is_none() {
             {
@@ -128,6 +130,7 @@ impl FontSet {
                 fs.faces = [None, None, None, None];
                 fs.synth = [(false, false); 4];
                 fs.cache.clear();
+                fs.cache_bytes = 0;
                 fs.fallback_paths = resolve_fallbacks(&fs.paths);
                 fs.fallback_faces = (0..fs.fallback_paths.len()).map(|_| None).collect();
                 fs.ensure_face(STYLE_REGULAR)?;
@@ -148,12 +151,14 @@ impl FontSet {
 
     pub fn clear_glyph_cache(&mut self) {
         self.cache.clear();
+        self.cache_bytes = 0;
     }
 
     pub fn set_size(&mut self, px: f32, dpi: f32) {
         self.px = px.clamp(MIN_FONT_PX, MAX_FONT_PX);
         self.dpi = dpi;
         self.cache.clear();
+        self.cache_bytes = 0;
         self.compute_metrics();
     }
 
@@ -386,9 +391,12 @@ impl FontSet {
                 None => RasterGlyph::empty(),
             }
             };
-            if self.cache.len() >= 4096 {
+            let bytes = rg.cov.len() + rg.color.as_ref().map(|c| c.len()).unwrap_or(0);
+            if self.cache.len() >= 4096 || self.cache_bytes.saturating_add(bytes) > 8 * 1024 * 1024 {
                 self.cache.clear();
+                self.cache_bytes = 0;
             }
+            self.cache_bytes = self.cache_bytes.saturating_add(bytes);
             self.cache.insert(key, rg);
         }
         &self.cache[&key]
@@ -657,10 +665,9 @@ fn find_in_dir_for_family(files: &[String], family: &str) -> [Option<String>; 4]
             if found[2].is_none() {
                 found[2] = Some(f.clone());
             }
-        } else if (rest_clean.ends_with("regular") || rest_clean.ends_with("mono"))
-            && found[0].is_none() {
-                found[0] = Some(f.clone());
-            }
+        } else if (rest_clean.is_empty() || rest_clean.ends_with("regular")) && found[0].is_none() {
+            found[0] = Some(f.clone());
+        }
     }
     found
 }
@@ -756,6 +763,7 @@ impl FontSet {
             fallback_paths: Vec::new(),
             fallback_faces: Vec::new(),
             cache,
+            cache_bytes: 0,
         }
     }
 }
@@ -769,6 +777,26 @@ mod tests {
         assert_eq!(font_label("/x/DejaVuSansMono-Oblique.ttf"), "Deja Vu Sans Mono");
         assert_eq!(font_label("/x/JetBrainsMono-Regular.ttf"), "Jet Brains Mono");
         assert_eq!(font_label("/x/Hack-Regular.ttf"), "Hack");
+    }
+
+    #[test]
+    fn base_family_file_without_style_suffix_is_regular() {
+        let files = vec![
+            "/x/DejaVuSansMono.ttf".to_string(),
+            "/x/DejaVuSansMono-Bold.ttf".to_string(),
+            "/x/DejaVuSansMono-Oblique.ttf".to_string(),
+        ];
+        let set = find_in_dir_for_family(&files, "dejavusansmono");
+        assert_eq!(set[0].as_deref(), Some("/x/DejaVuSansMono.ttf"));
+        assert_eq!(set[1].as_deref(), Some("/x/DejaVuSansMono-Bold.ttf"));
+        assert_eq!(set[2].as_deref(), Some("/x/DejaVuSansMono-Oblique.ttf"));
+    }
+
+    #[test]
+    fn file_names_ignore_style_suffix_for_regular_match() {
+        let files = vec!["/x/DejaVuSansMono-Regular.ttf".to_string()];
+        let set = find_in_dir_for_family(&files, "dejavusansmono");
+        assert_eq!(set[0].as_deref(), Some("/x/DejaVuSansMono-Regular.ttf"));
     }
 
     #[test]

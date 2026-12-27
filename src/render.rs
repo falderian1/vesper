@@ -2,7 +2,7 @@
 
 use crate::config::{Config, Scheme};
 use crate::font::{self, FontSet};
-use crate::term::{A_BLINK, A_BOLD, A_DIM, A_HIDDEN, A_ITALIC, A_REVERSE, A_STRIKE, A_UNDERLINE, C_DEFAULT, C_INDEXED, C_KIND_MASK, C_RGB, Terminal};
+use crate::term::{A_BLINK, A_BOLD, A_DIM, A_HIDDEN, A_ITALIC, A_REVERSE, A_STRIKE, A_UNDERLINE, C_DEFAULT, C_INDEXED, C_KIND_MASK, C_RGB, Terminal, UL_FLAG_MASK, UL_OVERLINE, UL_STYLE_MASK, UL_STYLE_SHIFT};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -147,6 +147,50 @@ impl Theme {
                 0x1f1f28, 0xc84053, 0x6f894e, 0x77713f, 0x4d699b, 0xb35b79, 0x597b75, 0x545464,
                 0x8a8980, 0xd7474b, 0x6e915f, 0x836f4a, 0x6693bf, 0x624c83, 0x5e857a, 0x43436c,
             ],
+            (Scheme::Gruvbox, true) => [
+                0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
+                0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
+            ],
+            (Scheme::Gruvbox, false) => [
+                0xfbf1c7, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0x7c6f64,
+                0x928374, 0x9d0006, 0x79740e, 0xb57614, 0x076678, 0x8f3f71, 0x427b58, 0x3c3836,
+            ],
+            (Scheme::Solarized, true) | (Scheme::Solarized, false) => [
+                0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
+                0x002b36, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
+            ],
+            (Scheme::Dracula, true) => [
+                0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
+                0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92d0, 0xa4ffff, 0xffffff,
+            ],
+            (Scheme::Dracula, false) => [
+                0x1f1f1f, 0xcb3a2a, 0x14710a, 0x846e15, 0x036a96, 0xa3144d, 0x036a96, 0xfffbeb,
+                0x6c664b, 0xcb3a2a, 0x14710a, 0x846e15, 0x036a96, 0xa3144d, 0x036a96, 0x1f1f1f,
+            ],
+            (Scheme::Nord, true) => [
+                0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
+                0x4c566a, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
+            ],
+            (Scheme::Nord, false) => [
+                0x2e3440, 0xbf616a, 0x4c7a4f, 0x9a7a1c, 0x5e81ac, 0xa3547f, 0x2e7a85, 0x4c566a,
+                0x6b7485, 0xbf616a, 0x4c7a4f, 0x9a7a1c, 0x5e81ac, 0xa3547f, 0x2e7a85, 0x2e3440,
+            ],
+            (Scheme::CatppuccinMocha, true) => [
+                0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
+                0x585b70, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xa6adc8,
+            ],
+            (Scheme::CatppuccinMocha, false) => [
+                0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xacb0be,
+                0x6c6f85, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0x4c4f69,
+            ],
+            (Scheme::TokyoNight, true) => [
+                0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
+                0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
+            ],
+            (Scheme::TokyoNight, false) => [
+                0x1a1b26, 0xf52a65, 0x587539, 0x8c6c3e, 0x2e7de9, 0x9854f1, 0x007197, 0xa8aecb,
+                0x4c505e, 0xf52a65, 0x587539, 0x8c6c3e, 0x2e7de9, 0x9854f1, 0x007197, 0x3760bf,
+            ],
         };
         let mut palette = [0u32; 256];
         palette[..16].copy_from_slice(&base16);
@@ -169,6 +213,18 @@ impl Theme {
             (Scheme::Vscode, false) => (0x000000, 0xffffff, 0x000000, 0xadd6ff, 0xf3f3f3, 0x6f6f6f, 0xe8e8e8, 0x000000, 0x007acc, 0xd4d4d4),
             (Scheme::Kanso, true) => (0xdcd7ba, 0x1f1f28, 0xc8c093, 0x2d4f67, 0x16161d, 0x727169, 0x2a2a37, 0xdcd7ba, 0x7e9cd8, 0x363646),
             (Scheme::Kanso, false) => (0x545464, 0xf2ecbc, 0x545464, 0xc9d5e0, 0xe5deae, 0x77713f, 0xdcd5ac, 0x1f1f28, 0x4d699b, 0xd5cea3),
+            (Scheme::Gruvbox, true) => (0xebdbb2, 0x282828, 0xfe8019, 0x504945, 0x1d2021, 0xa89984, 0x3c3836, 0xfbf1c7, 0x83a598, 0x3c3836),
+            (Scheme::Gruvbox, false) => (0x3c3836, 0xfbf1c7, 0xaf3a03, 0xd5c4a1, 0xf2e5bc, 0x7c6f64, 0xebdbb2, 0x282828, 0x076678, 0xd5c4a1),
+            (Scheme::Solarized, true) => (0x839496, 0x002b36, 0x93a1a1, 0x073642, 0x001f27, 0x586e75, 0x073642, 0xfdf6e3, 0x268bd2, 0x073642),
+            (Scheme::Solarized, false) => (0x657b83, 0xfdf6e3, 0x586e75, 0xeee8d5, 0xf5efdc, 0x93a1a1, 0xeee8d5, 0x002b36, 0x268bd2, 0xeee8d5),
+            (Scheme::Dracula, true) => (0xf8f8f2, 0x282a36, 0xff79c6, 0x44475a, 0x21222c, 0x6272a4, 0x343746, 0xffffff, 0xbd93f9, 0x44475a),
+            (Scheme::Dracula, false) => (0x1f1f1f, 0xfffbeb, 0x644ac9, 0xcfcfde, 0xf1eddc, 0x6c664b, 0xe6dfc9, 0x1f1f1f, 0x036a96, 0xd9d2bd),
+            (Scheme::Nord, true) => (0xd8dee9, 0x2e3440, 0x88c0d0, 0x434c5e, 0x242933, 0x8fbcbb, 0x3b4252, 0xeceff4, 0x81a1c1, 0x3b4252),
+            (Scheme::Nord, false) => (0x2e3440, 0xeceff4, 0x5e81ac, 0xd8dee9, 0xe5e9f0, 0x4c566a, 0xdce1e8, 0x2e3440, 0x5e81ac, 0xc8d0dc),
+            (Scheme::CatppuccinMocha, true) => (0xcdd6f4, 0x1e1e2e, 0xf5e0dc, 0x45475a, 0x181825, 0x9399b2, 0x313244, 0xcdd6f4, 0xcba6f7, 0x313244),
+            (Scheme::CatppuccinMocha, false) => (0x4c4f69, 0xeff1f5, 0xdc8a78, 0xbcc0cc, 0xe6e9ef, 0x6c6f85, 0xccd0da, 0x4c4f69, 0x8839ef, 0xccd0da),
+            (Scheme::TokyoNight, true) => (0xc0caf5, 0x1a1b26, 0x7aa2f7, 0x33467c, 0x15161e, 0x565f89, 0x292e42, 0xc0caf5, 0x7aa2f7, 0x292e42),
+            (Scheme::TokyoNight, false) => (0x3760bf, 0xe1e2e7, 0x2e7de9, 0xb7c5e7, 0xd0d5e3, 0x6172b0, 0xc4c8da, 0x3760bf, 0x9854f1, 0xc4c8da),
             (_, true) => (0xd7dae0, 0x1b1e24, 0x61afef, 0x3e4b5e, 0x15171c, 0x8b93a1, 0x252a33, 0xe6e9ef, 0x61afef, 0x2c313c),
             (_, false) => (0x383a42, 0xfafafa, 0x4078f2, 0xc9d9fb, 0xe9eaef, 0x6b6f7b, 0xffffff, 0x1e2127, 0x4078f2, 0xd4d6dc),
         };
@@ -300,7 +356,11 @@ pub struct Renderer {
     pub ligatures: bool,
     shapes: HashMap<ShapeKey, Rc<Shaped>>,
     image_cache: HashMap<(usize, usize), Rc<DecodedImage>>,
+    image_cache_bytes: usize,
 }
+
+const IMAGE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const IMAGE_CACHE_MAX_ENTRIES: usize = 32;
 
 struct DecodedImage {
     w: usize,
@@ -362,6 +422,7 @@ impl Renderer {
             ligatures: true,
             shapes: HashMap::new(),
             image_cache: HashMap::new(),
+            image_cache_bytes: 0,
         }
     }
 }
@@ -370,7 +431,7 @@ impl Renderer {
     #[cfg(test)]
     pub fn new(px: f32, alpha: u8, dark: bool, font: Option<&str>) -> Option<Renderer> {
         let fonts = FontSet::new(px, 1.0, font)?;
-        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, overrides: Overrides::default(), ligatures: true, shapes: HashMap::new(), image_cache: HashMap::new() })
+        Some(Renderer { fonts, theme: Theme::new(alpha, dark), scheme: Scheme::Default, overrides: Overrides::default(), ligatures: true, shapes: HashMap::new(), image_cache: HashMap::new(), image_cache_bytes: 0 })
     }
 
     pub fn new_with_config(cfg: &Config, dark: bool) -> Option<Renderer> {
@@ -403,6 +464,7 @@ impl Renderer {
             ligatures: cfg.ligatures,
             shapes: HashMap::new(),
             image_cache: HashMap::new(),
+            image_cache_bytes: 0,
         };
         r.apply_overrides();
         Some(r)
@@ -472,6 +534,8 @@ impl Renderer {
     /// rebuild lazily on the next frame).
     pub fn trim_caches(&mut self) {
         self.shapes.clear();
+        self.image_cache.clear();
+        self.image_cache_bytes = 0;
         self.fonts.clear_glyph_cache();
     }
 
@@ -538,13 +602,20 @@ impl Renderer {
 
 #[inline]
 fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -> u32 {
+    if packed & C_KIND_MASK == C_DEFAULT {
+        return default_rgb;
+    }
+    let mut rgb = theme.resolve(packed, default_rgb);
     if packed & C_KIND_MASK == C_INDEXED {
         let idx = (packed & 0xff) as usize;
-        if let Some(rgb) = term.palette_override[idx] {
-            return rgb;
+        if let Some(over) = term.palette_override[idx] {
+            rgb = over;
         }
     }
-    theme.resolve(packed, default_rgb)
+    if term.reverse_video {
+        rgb ^= 0x00ff_ffff;
+    }
+    rgb
 }
 
     #[allow(clippy::too_many_arguments)]
@@ -600,6 +671,17 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
 
 /// Render one pane's terminal into the buffer. `pane` is the pixel rect of the pane.
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    fn underline_style_color(theme: &Theme, term: &Terminal, cell: &crate::term::Cell, fg_rgb: u32) -> (u8, u32) {
+        let style = ((cell.ul_color >> UL_STYLE_SHIFT) & 0xF).max(1) as u8;
+        let raw = cell.ul_color & !(UL_STYLE_MASK | UL_FLAG_MASK);
+        let color = if (raw & C_KIND_MASK) != C_DEFAULT {
+            Self::resolve_term(theme, term, raw, fg_rgb)
+        } else {
+            fg_rgb
+        };
+        (style, color)
+    }
+
     pub fn render_pane(
         &mut self,
         buf: &mut [u32],
@@ -620,10 +702,11 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
             return;
         }
         let clip = pane.intersect(&Rect::new(0, 0, bw as i32, bh as i32));
-        let fg_default = if term.fg_explicit { term.query_fg } else { self.theme.fg };
-        let bg_default = if term.bg_explicit { term.query_bg } else { self.theme.bg };
-        let cursor_color = term.cursor_override.unwrap_or(self.theme.cursor);
-        let selection_color = self.theme.selection;
+        let inv = |c: u32| if term.reverse_video { c ^ 0x00ff_ffff } else { c };
+        let fg_default = inv(if term.fg_explicit { term.query_fg } else { self.theme.fg });
+        let bg_default = inv(if term.bg_explicit { term.query_bg } else { self.theme.bg });
+        let cursor_color = inv(term.cursor_override.unwrap_or(self.theme.cursor));
+        let selection_color = inv(self.theme.selection);
         let dpi = self.fonts.dpi.max(1.0);
         let thick = dpi.round().max(1.0) as i32;
         // Pane base background with configured alpha. Skipped in partial
@@ -696,6 +779,10 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 }
                 let is_cursor = block_cursor && cursor.1 == y && cursor.0 == x;
                 let ch = cell.ch();
+                if ch == '\u{10EEEE}' {
+                    x += 1;
+                    continue;
+                }
                 let cluster_text = if cell.cluster != 0 { Some(term.cluster_text(&cell)) } else { None };
                 let attrs = cell.attrs();
                 let blink_off = attrs & A_BLINK != 0 && !view.blink_on;
@@ -728,10 +815,14 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                         }
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
-                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, cw * 2, thick), fg_rgb, 255);
+                        let (ustyle, ucolor) = Self::underline_style_color(&self.theme, term, &cell, fg_rgb);
+                        draw_underline(buf, bw, bh, clip, cell_x, row_y, cw * 2, chh, thick, ustyle, ucolor);
                     }
                     if attrs & A_STRIKE != 0 && !is_cursor {
                         fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw * 2, thick), fg_rgb, 255);
+                    }
+                    if cell.ul_color & UL_OVERLINE != 0 && !is_cursor {
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y, cw * 2, thick), fg_rgb, 255);
                     }
                     x += 2;
                     continue;
@@ -754,10 +845,14 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                         }
                     }
                     if attrs & A_UNDERLINE != 0 && !is_cursor {
-                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, cw, thick), fg_rgb, 255);
+                        let (ustyle, ucolor) = Self::underline_style_color(&self.theme, term, &cell, fg_rgb);
+                        draw_underline(buf, bw, bh, clip, cell_x, row_y, cw, chh, thick, ustyle, ucolor);
                     }
                     if attrs & A_STRIKE != 0 && !is_cursor {
                         fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh * 45 / 100, cw, thick), fg_rgb, 255);
+                    }
+                    if cell.ul_color & UL_OVERLINE != 0 && !is_cursor {
+                        fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y, cw, thick), fg_rgb, 255);
                     }
                     x += 1;
                     continue;
@@ -847,16 +942,23 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                 // Decoration lines across the run.
                 let end_x = pane.x + rx as i32 * cw;
                 if attrs & A_UNDERLINE != 0 {
-                    fill_rect(buf, bw, bh, clip, Rect::new(cell_x, row_y + chh - thick - 1, end_x - cell_x, thick), fg_rgb, 255);
+                    let (ustyle, ucolor) = Self::underline_style_color(&self.theme, term, &cell, fg_rgb);
+                    draw_underline(buf, bw, bh, clip, cell_x, row_y, end_x - cell_x, chh, thick, ustyle, ucolor);
                 }
                 if attrs & A_STRIKE != 0 {
                     let sy = row_y + chh * 45 / 100;
                     fill_rect(buf, bw, bh, clip, Rect::new(cell_x, sy, end_x - cell_x, thick), fg_rgb, 255);
                 }
+                for cx in run_start..rx {
+                    if line[cx].ul_color & UL_OVERLINE != 0 {
+                        let ox = pane.x + cx as i32 * cw;
+                        fill_rect(buf, bw, bh, clip, Rect::new(ox, row_y, cw, thick), fg_rgb, 255);
+                    }
+                }
                 x = rx.max(x + 1);
             }
             // OSC 8 hyperlink underline.
-            let link_color = self.theme.palette[4];
+            let link_color = inv(self.theme.palette[4]);
             for hx in 0..ncols {
                 let c = line[hx];
                 if c.link != 0 && !c.is_widecont() {
@@ -881,12 +983,12 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
         // vesper graphics placements: decode once per frame, draw once in z-order.
         // Skipped in partial mode: placements are multi-row and unchanged
         // since the copied frame.
-        if only_rows.is_none() && !term.images.is_empty() {
-            let mut imgs: Vec<&crate::term::ImagePlacement> = term.images.iter().collect();
-            imgs.sort_by_key(|img| img.z);
+        if only_rows.is_none() && (!term.images.is_empty() || !term.image_ids.is_empty()) {
             let top_line = sb.saturating_sub(view.scroll_offset.min(sb));
+            let mut imgs: Vec<crate::term::ImagePlacement> = term.resolved_images(top_line, rows);
+            imgs.sort_by_key(|img| img.z);
             for img in imgs {
-                let Some(data) = term.image_data.get(img.data_id.saturating_sub(1) as usize) else { continue };
+                let Some(data) = term.image_frame_bytes(img.data_id) else { continue };
                 if data.is_empty() {
                     continue;
                 }
@@ -895,36 +997,50 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
                     d.clone()
                 } else {
                     let Some(d) = decode_png_rgba(data) else { continue };
+                    let bytes = d.rgba.len();
                     let rc = Rc::new(d);
-                    if self.image_cache.len() > 32 {
+                    if self.image_cache.len() >= IMAGE_CACHE_MAX_ENTRIES
+                        || self.image_cache_bytes.saturating_add(bytes) > IMAGE_CACHE_MAX_BYTES
+                    {
                         self.image_cache.clear();
+                        self.image_cache_bytes = 0;
                     }
                     self.image_cache.insert(cache_key, rc.clone());
+                    self.image_cache_bytes = self.image_cache_bytes.saturating_add(bytes);
                     rc
                 };
                 let cell_w = cw * img.cell_w as i32;
                 let cell_h = chh * img.cell_h as i32;
                 let dx = pane.x + img.col as i32 * cw;
                 let dy = pane.y + (img.line as isize - top_line as isize) as i32 * chh;
-                let step_x = cell_w as f32 / decoded.w.max(1) as f32;
-                let step_y = cell_h as f32 / decoded.h.max(1) as f32;
                 let clip_img = clip.intersect(&Rect::new(dx, dy, cell_w, cell_h));
                 if clip_img.w <= 0 || clip_img.h <= 0 {
                     continue;
                 }
-                for py in 0..decoded.h {
+                let sx = img.src_x.min(decoded.w);
+                let sy = img.src_y.min(decoded.h);
+                let sw = if img.src_w == 0 { decoded.w - sx } else { img.src_w.min(decoded.w - sx) };
+                let sh = if img.src_h == 0 { decoded.h - sy } else { img.src_h.min(decoded.h - sy) };
+                if sw == 0 || sh == 0 {
+                    continue;
+                }
+                let step_x = cell_w as f32 / sw as f32;
+                let step_y = cell_h as f32 / sh as f32;
+                for py in 0..sh {
+                    let src_y = sy + py;
                     let y0 = dy + (py as f32 * step_y) as i32;
                     let y1 = dy + ((py + 1) as f32 * step_y) as i32;
                     if y1 <= clip_img.y || y0 >= clip_img.y + clip_img.h {
                         continue;
                     }
-                    for px_i in 0..decoded.w {
+                    for px_i in 0..sw {
+                        let src_x = sx + px_i;
                         let x0 = dx + (px_i as f32 * step_x) as i32;
                         let x1 = dx + ((px_i + 1) as f32 * step_x) as i32;
                         if x1 <= clip_img.x || x0 >= clip_img.x + clip_img.w {
                             continue;
                         }
-                        let off = (py * decoded.w + px_i) * 4;
+                        let off = (src_y * decoded.w + src_x) * 4;
                         let r = decoded.rgba[off] as u32;
                         let g = decoded.rgba[off + 1] as u32;
                         let b = decoded.rgba[off + 2] as u32;
@@ -985,6 +1101,49 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
             pen += cw * w;
         }
         pen
+    }
+}
+
+fn draw_underline(buf: &mut [u32], bw: usize, bh: usize, clip: Rect, x: i32, row_y: i32, w: i32, chh: i32, thick: i32, style: u8, rgb: u32) {
+    if w <= 0 {
+        return;
+    }
+    let y1 = row_y + chh - thick - 1;
+    match style {
+        2 => {
+            fill_rect(buf, bw, bh, clip, Rect::new(x, y1 - thick - 1, w, thick), rgb, 255);
+            fill_rect(buf, bw, bh, clip, Rect::new(x, y1, w, thick), rgb, 255);
+        }
+        3 => {
+            let step = (thick * 2).max(2);
+            let mut dx = 0;
+            while dx < w {
+                let yy = if (dx / step) % 2 == 0 { y1 - 1 } else { y1 + 1 };
+                fill_rect(buf, bw, bh, clip, Rect::new(x + dx, yy, step.min(w - dx), thick), rgb, 255);
+                dx += step;
+            }
+        }
+        4 => {
+            let dot = thick.max(1);
+            let gap = (thick * 2).max(2);
+            let mut dx = 0;
+            while dx < w {
+                fill_rect(buf, bw, bh, clip, Rect::new(x + dx, y1, dot.min(w - dx), thick), rgb, 255);
+                dx += gap;
+            }
+        }
+        5 => {
+            let dash = (thick * 3).max(3);
+            let gap = (thick * 2).max(2);
+            let mut dx = 0;
+            while dx < w {
+                fill_rect(buf, bw, bh, clip, Rect::new(x + dx, y1, dash.min(w - dx), thick), rgb, 255);
+                dx += dash + gap;
+            }
+        }
+        _ => {
+            fill_rect(buf, bw, bh, clip, Rect::new(x, y1, w, thick), rgb, 255);
+        }
     }
 }
 
@@ -1244,5 +1403,58 @@ mod extra_tests {
         assert_eq!(Theme::new_with_scheme(255, false, Scheme::Vscode).bg, 0xffffff);
         assert_eq!(Theme::new_with_scheme(255, true, Scheme::Kanso).bg, 0x1f1f28);
         assert_eq!(Theme::new_with_scheme(255, false, Scheme::Kanso).bg, 0xf2ecbc);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::Gruvbox).bg, 0x282828);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::Solarized).bg, 0x002b36);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::Dracula).bg, 0x282a36);
+        assert_eq!(Theme::new_with_scheme(255, false, Scheme::Dracula).bg, 0xfffbeb);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::Nord).bg, 0x2e3440);
+        assert_eq!(Theme::new_with_scheme(255, false, Scheme::Nord).bg, 0xeceff4);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::CatppuccinMocha).bg, 0x1e1e2e);
+        assert_eq!(Theme::new_with_scheme(255, false, Scheme::CatppuccinMocha).bg, 0xeff1f5);
+        assert_eq!(Theme::new_with_scheme(255, true, Scheme::TokyoNight).bg, 0x1a1b26);
+        assert_eq!(Theme::new_with_scheme(255, false, Scheme::TokyoNight).bg, 0xe1e2e7);
     }
+    #[test]
+    fn reverse_video_inverts_rendered_colors() {
+        let (cw, ch) = (8usize, 16usize);
+        let (cols, rows) = (8usize, 2usize);
+        let (bw, bh) = (cw * cols, ch * rows);
+        let mut r = Renderer::with_test_font(cw, ch, 12, 255, true);
+        let mut term = crate::term::Terminal::new(cols, rows, 4096);
+        let mut p = vte::Parser::new();
+        let pane = Rect::new(0, 0, bw as i32, bh as i32);
+        let view = View { cursor_on: false, ..Default::default() };
+        let mut normal = vec![0u32; bw * bh];
+        r.render_pane(&mut normal, bw, bh, pane, &term, &view, None);
+        term.feed(&mut p, b"\x1b[?5h");
+        let mut flipped = vec![0u32; bw * bh];
+        r.render_pane(&mut flipped, bw, bh, pane, &term, &view, None);
+        assert_eq!(flipped[0], normal[0] ^ 0x00ff_ffff);
+    }
+
+    #[test]
+    fn image_cache_respects_byte_budget_and_trim() {
+        let mut r = Renderer::with_test_font(8, 16, 12, 255, true);
+        let big = || Rc::new(DecodedImage { w: 1, h: 1, rgba: vec![0u8; IMAGE_CACHE_MAX_BYTES / 2 + 1] });
+        r.image_cache.insert((1, 1), big());
+        r.image_cache_bytes = IMAGE_CACHE_MAX_BYTES / 2 + 1;
+        assert_eq!(r.image_cache.len(), 1);
+        // Adding another entry would exceed the byte cap: cache is cleared first.
+        let rc = big();
+        let bytes = rc.rgba.len();
+        if r.image_cache.len() >= IMAGE_CACHE_MAX_ENTRIES
+            || r.image_cache_bytes.saturating_add(bytes) > IMAGE_CACHE_MAX_BYTES
+        {
+            r.image_cache.clear();
+            r.image_cache_bytes = 0;
+        }
+        r.image_cache.insert((2, 2), rc);
+        r.image_cache_bytes += bytes;
+        assert_eq!(r.image_cache.len(), 1);
+        assert!(r.image_cache_bytes <= IMAGE_CACHE_MAX_BYTES);
+        r.trim_caches();
+        assert!(r.image_cache.is_empty());
+        assert_eq!(r.image_cache_bytes, 0);
+    }
+
 }

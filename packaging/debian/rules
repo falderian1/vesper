@@ -12,11 +12,15 @@ override_dh_auto_test:
 override_dh_auto_install:
 	install -Dm755 target/release/vesper debian/vesper/usr/bin/vesper
 	install -Dm644 vesper.desktop debian/vesper/usr/share/applications/vesper.desktop
+	install -Dm644 packaging/vesper.metainfo.xml debian/vesper/usr/share/metainfo/vesper.metainfo.xml
 	install -Dm644 icons/vesper.svg debian/vesper/usr/share/icons/hicolor/scalable/apps/vesper.svg
 	install -Dm644 config.example debian/vesper/usr/share/doc/vesper/config.example
 	install -Dm644 vesper.1 debian/vesper/usr/share/man/man1/vesper.1
 	install -Dm644 LICENSE debian/vesper/usr/share/doc/vesper/copyright
 	install -Dm644 vesper.ti debian/vesper/usr/share/doc/vesper/vesper.ti
+	install -Dm644 packaging/completions/vesper.bash debian/vesper/usr/share/bash-completion/completions/vesper
+	install -Dm644 packaging/completions/_vesper debian/vesper/usr/share/zsh/site-functions/_vesper
+	install -Dm644 packaging/completions/vesper.fish debian/vesper/usr/share/fish/vendor_completions.d/vesper.fish
 	tic -x -o debian/vesper/usr/share/terminfo vesper.ti
 
 override_dh_auto_clean:

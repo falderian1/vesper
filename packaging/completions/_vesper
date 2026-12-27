@@ -1,0 +1,25 @@
+#compdef vesper
+
+_vesper() {
+    _arguments -s \
+        '(-h --help)'{-h,--help}'[show help]' \
+        '(-V --version)'{-V,--version}'[show version]' \
+        '--config[configuration file]:file:_files' \
+        '(-d --cwd)'{-d,--cwd}'[working directory]:directory:_directories' \
+        '(-e --command)'{-e,--command}'[command to run via shell -c]:command:' \
+        '--geometry[initial window geometry WxH]:geometry:' \
+        '--fullscreen[start fullscreen]' \
+        '--title[window title]:title:' \
+        '--class[Wayland app id / window class]:class:' \
+        '--app-id[alias for --class]:id:' \
+        '--check-config[validate config and exit]' \
+        '--restore[restore saved tabs/panes layout]' \
+        '--daemon[run session daemon]' \
+        '(-s --session)'{-s,--session}'[attach or create daemon session]:name:' \
+        '--list-sessions[list daemon sessions]' \
+        '--kill-session[kill daemon session]:name:' \
+        '--rename-session[rename daemon session OLD=NEW]:spec:' \
+        '--new-session[attach a fresh named session]'
+}
+
+_vesper "$@"

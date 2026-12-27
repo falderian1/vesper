@@ -311,6 +311,31 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Return the POSIX ERE compile error message for `query`, if invalid.
+pub fn regex_error(query: &str) -> Option<String> {
+    let pat = match std::ffi::CString::new(query) {
+        Ok(p) => p,
+        Err(_) => return Some("pattern contains NUL".into()),
+    };
+    let mut re: libc::regex_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::regcomp(&mut re, pat.as_ptr(), libc::REG_EXTENDED) };
+    if rc == 0 {
+        unsafe { libc::regfree(&mut re); }
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let n = unsafe {
+        libc::regerror(rc, &re, buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+    };
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let msg = if n > 1 {
+        String::from_utf8_lossy(&buf[..end]).trim().to_string()
+    } else {
+        String::new()
+    };
+    Some(if msg.is_empty() { "invalid regular expression".into() } else { msg })
+}
+
 fn find_regex_matches(
     term: &Terminal,
     query: &str,
@@ -800,6 +825,13 @@ mod tests {
         assert_eq!(find_matches_opts(&t, "f[o]+", false, false, true).len(), 4);
         assert_eq!(find_matches_opts(&t, "f[o]+", true, false, true).len(), 2);
         assert!(find_matches_opts(&t, "[", false, false, true).is_empty());
+    }
+
+    #[test]
+    fn regex_error_reports_bad_patterns() {
+        assert!(regex_error("f[o]+").is_none());
+        assert!(regex_error("[").is_some());
+        assert!(regex_error("a(").is_some());
     }
 
     #[test]

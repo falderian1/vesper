@@ -9,3 +9,13 @@ Terminal=false
 Categories=System;TerminalEmulator;
 Keywords=shell;prompt;command;commandline;terminal;wayland;
 StartupNotify=true
+StartupWMClass=vesper
+Actions=new-session;fullscreen;
+
+[Desktop Action new-session]
+Name=New Session
+Exec=vesper --new-session
+
+[Desktop Action fullscreen]
+Name=New Fullscreen Window
+Exec=vesper --fullscreen

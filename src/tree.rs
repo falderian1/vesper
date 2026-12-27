@@ -41,6 +41,26 @@ pub fn leaves_of(node: &Node, out: &mut Vec<u64>) {
     }
 }
 
+fn leaf_count(node: &Node) -> usize {
+    match node {
+        Node::Leaf(_) => 1,
+        Node::Split { a, b, .. } => leaf_count(a) + leaf_count(b),
+    }
+}
+
+/// Balance every split proportionally to its leaf counts.
+pub fn equalize_node(node: &mut Node) {
+    if let Node::Split { ratio, a, b, .. } = node {
+        equalize_node(a);
+        equalize_node(b);
+        let la = leaf_count(a);
+        let lb = leaf_count(b);
+        if la + lb > 0 {
+            *ratio = (la as f32 / (la + lb) as f32).clamp(0.1, 0.9);
+        }
+    }
+}
+
 pub fn remove_leaf(node: Node, id: u64) -> Option<Node> {
     match node {
         Node::Leaf(x) => {
@@ -262,6 +282,25 @@ pub fn swap_leaves(node: &mut Node, a: u64, b: u64) {
     }
 }
 
+pub fn swap_adjacent_leaves(node: &mut Node, id: u64, delta: i32) -> bool {
+    let mut leaves = Vec::new();
+    leaves_of(node, &mut leaves);
+    if leaves.len() < 2 {
+        return false;
+    }
+    let Some(idx) = leaves.iter().position(|x| *x == id) else {
+        return false;
+    };
+    let n = leaves.len() as i32;
+    let target = (idx as i32 + delta).rem_euclid(n) as usize;
+    if target == idx {
+        return false;
+    }
+    let other = leaves[target];
+    swap_leaves(node, id, other);
+    true
+}
+
 pub fn split_leaf(node: &mut Node, id: u64, axis: Axis, new_id: u64) -> bool {
     match node {
         Node::Leaf(x) => {
@@ -348,6 +387,33 @@ mod tests {
         let mut leaves = Vec::new();
         leaves_of(&root, &mut leaves);
         assert_eq!(leaves, vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn swap_adjacent_leaves_wraps_around() {
+        let mut root = Node::Split {
+            axis: Axis::LeftRight,
+            ratio: 0.5,
+            a: Box::new(Node::Leaf(1)),
+            b: Box::new(Node::Split {
+                axis: Axis::TopBottom,
+                ratio: 0.5,
+                a: Box::new(Node::Leaf(2)),
+                b: Box::new(Node::Leaf(3)),
+            }),
+        };
+        let order = |r: &Node| {
+            let mut v = Vec::new();
+            leaves_of(r, &mut v);
+            v
+        };
+        assert!(swap_adjacent_leaves(&mut root, 1, 1));
+        assert_eq!(order(&root), vec![2, 1, 3]);
+        assert!(swap_adjacent_leaves(&mut root, 1, -1));
+        assert_eq!(order(&root), vec![1, 2, 3]);
+        assert!(swap_adjacent_leaves(&mut root, 1, -1));
+        assert_eq!(order(&root), vec![3, 2, 1]);
+        assert!(!swap_adjacent_leaves(&mut root, 99, 1));
     }
 
     #[test]

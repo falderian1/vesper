@@ -57,7 +57,7 @@
 # Fractional scales require wp_viewporter; otherwise vesper falls back to an integer scale.
 # scale = auto
 
-# Color scheme preset (each has dark/light variants): default | flexoki | vscode | kanso (alias: kanagawa).
+# Color scheme preset (each has dark/light variants): default | flexoki | vscode | kanso | gruvbox | solarized | dracula | nord | catppuccin-mocha | tokyo-night (aliases: kanagawa, catppuccin, mocha, tokyo, tokyonight).
 # scheme = default
 
 # Per-color overrides (hex #rrggbb, rrggbb, 0xrrggbb, or rgb:rr/gg/bb).
@@ -82,6 +82,7 @@
 # confirm_close = false
 # copy_on_select = false
 # osc52_write = true
+# screen_reader = false
 
 
 # Search scope: pane (focused pane, default) or all (all panes and tabs).
@@ -105,10 +106,21 @@
 # prev-pane, pane-zoom, next-tab, prev-tab, toggle-theme, theme-dark, theme-light,
 # theme-auto, url-hints, smart-select, action-menu, search, copy-mode, copy, paste,
 # zoom-in, zoom-out, zoom-reset, palette, scheme-default, scheme-flexoki,
-# scheme-vscode, scheme-kanso, fullscreen, maximize, minimize, config-errors,
+# scheme-vscode, scheme-kanso, scheme-gruvbox, scheme-solarized, scheme-dracula,
+# scheme-nord, scheme-catppuccin-mocha, scheme-tokyo-night, fullscreen, maximize,
+# minimize, config-errors,
 # reload-config, merge-tab, pane-move-tab, pane-next-tab, pane-prev-tab, detach-pane,
 # detach-tab, select-all, clear-scrollback, reset-terminal, prompt-prev, prompt-next,
-# search-regex, search-case, search-word, keybindings, export-scrollback, quit.
+# prompt-prev-failed, prompt-next-failed, prompt-first, prompt-last,
+# prompt-copy-command, prompt-copy-output, prompt-prev-output, prompt-next-output,
+# detach-session, new-session-window, list-sessions, attach-session,
+# equalize-splits, mark-prev, mark-next, move-tab-left, move-tab-right,
+# copy-line, prompt-copy-cwd, close-other-panes, close-other-tabs,
+# toggle-broadcast-input, resize-pane-left, resize-pane-right, resize-pane-up,
+# resize-pane-down, copy-user-vars, search-regex, search-case, search-word,
+# search-scope, search-clear, swap-pane-prev, swap-pane-next, last-tab,
+# rename-tab, close-tab, pick-tab, cycle-scheme, toggle-tab-bar, toggle-dnd,
+# dismiss-toasts, clear-notifications, keybindings, export-scrollback, quit.
 # The keybindings command defaults to Ctrl+Shift+? (show key bindings overlay).
 # Palette Ctrl+R on a Setting entry resets that key to default by removing it from this file.
 # Values overridden by VESPER_* environment variables show `[env]` in the palette.

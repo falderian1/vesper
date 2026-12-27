@@ -10,6 +10,7 @@ pub struct Pty {
     pub master: RawFd,
     pub pid: i32,
     pub dead: bool,
+    pub remote: Option<crate::session::RemotePty>,
 }
 
 #[repr(C)]
@@ -50,7 +51,22 @@ impl Pty {
         let bash = base == "bash";
         let zsh = base == "zsh";
         let fish = base == "fish";
+        let dash = base == "dash"
+            || (base == "sh"
+                && std::fs::canonicalize(&shell)
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n == "dash"))
+                    .unwrap_or(false));
+        let pwsh = base == "pwsh" || base == "powershell";
         let zdot_dir = if zsh { setup_zsh_integration() } else { None };
+        let dash_env = if dash && command.is_none() { setup_dash_integration() } else { None };
+        let pwsh_init_c = if pwsh && command.is_none() {
+            setup_pwsh_integration().and_then(|path| {
+                CString::new(format!(". '{}'", path.replace('\'', "''"))).ok()
+            })
+        } else {
+            None
+        };
         let fish_init_c = if fish && command.is_none() {
             CString::new(fish_init_command()).ok()
         } else {
@@ -94,13 +110,22 @@ impl Pty {
                 if bash {
                     let key = CString::new("PROMPT_COMMAND").unwrap();
                     let old = std::env::var("PROMPT_COMMAND").unwrap_or_default();
-                    let hook = "printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$?\"";
+                    let hook = "printf '\\033]133;D;%s\\007\\033]133;A;cwd=%s;user=%s;host=%s\\007' \"$?\" \"$PWD\" \"${USER:-}\" \"${HOSTNAME:-}\"; \
+                        if [[ -z ${_VESPER_OSC133:-} ]]; then \
+                          PS1=\"${PS1}\\[\\033]133;B\\007\\]\"; \
+                          PS0='\\033]133;C\\007'; \
+                          _VESPER_OSC133=1; \
+                        fi";
                     let val = if old.is_empty() { hook.to_string() } else { format!("{}; {}", hook, old) };
                     if let Ok(c) = CString::new(val) { libc::setenv(key.as_ptr(), c.as_ptr(), 1); }
                 }
                 if let Some(dir) = &zdot_dir {
                     let key = CString::new("ZDOTDIR").unwrap();
                     if let Ok(c) = CString::new(dir.as_str()) { libc::setenv(key.as_ptr(), c.as_ptr(), 1); }
+                }
+                if let Some(path) = &dash_env {
+                    let key = CString::new("ENV").unwrap();
+                    if let Ok(c) = CString::new(path.as_str()) { libc::setenv(key.as_ptr(), c.as_ptr(), 1); }
                 }
 
                 if let Some(c) = &cwd_c {
@@ -126,6 +151,12 @@ impl Pty {
                     let flag = CString::new("-C").unwrap();
                     let args = [argv0_c.as_ptr(), flag.as_ptr(), init.as_ptr(), ptr::null()];
                     libc::execvp(shell_c.as_ptr(), args.as_ptr());
+                } else if let Some(init) = &pwsh_init_c {
+                    let nologo = CString::new("-NoLogo").unwrap();
+                    let noexit = CString::new("-NoExit").unwrap();
+                    let command_flag = CString::new("-Command").unwrap();
+                    let args = [argv0_c.as_ptr(), nologo.as_ptr(), noexit.as_ptr(), command_flag.as_ptr(), init.as_ptr(), ptr::null()];
+                    libc::execvp(shell_c.as_ptr(), args.as_ptr());
                 } else {
                     let args = [argv0_c.as_ptr(), ptr::null()];
                     libc::execvp(shell_c.as_ptr(), args.as_ptr());
@@ -147,10 +178,31 @@ impl Pty {
                 libc::fcntl(master, libc::F_SETFD, fdflags | libc::FD_CLOEXEC);
             }
         }
-        Ok(Pty { master, pid, dead: false })
+        Ok(Pty { master, pid, dead: false, remote: None })
     }
 
-    pub fn resize(&self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
+    /// Attach to a persistent daemon session instead of spawning a local PTY.
+    pub fn attach(
+        name: &str,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        shell_override: Option<&str>,
+        cwd: Option<&str>,
+        command: Option<&str>,
+    ) -> io::Result<Pty> {
+        let remote = crate::session::attach(name, cols, rows, cell_w, cell_h, shell_override, cwd, command)?;
+        let master = remote.data_fd;
+        let pid = remote.pid;
+        Ok(Pty { master, pid, dead: false, remote: Some(remote) })
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
+        if let Some(remote) = &mut self.remote {
+            remote.resize(cols, rows, cell_w, cell_h);
+            return;
+        }
         let ws = WinSize {
             ws_row: rows.max(1),
             ws_col: cols.max(1),
@@ -217,6 +269,10 @@ impl Pty {
             }
             self.master = -1;
         }
+        if let Some(mut r) = self.remote.take() {
+            r.data_fd = -1;
+            drop(r);
+        }
         self.dead = true;
     }
 }
@@ -249,9 +305,11 @@ fn terminfo_has(name: &str) -> bool {
     dirs.iter().any(|d| d.join(&prefix).join(name).is_file() || d.join(name).is_file())
 }
 
-/// Fish OSC 133 prompt marks, injected via `fish -C` at spawn.
+/// Fish OSC 133 prompt marks and preexec command metadata, injected via `fish -C` at spawn.
 const FISH_INIT: &str = "function __vesper_prompt --on-event fish_prompt; \
-printf '\\033]133;D;%s\\007\\033]133;A\\007' $status; end";
+printf '\\033]133;D;%s\\007\\033]133;A;cwd=%s;user=%s;host=%s\\007' $status \"$PWD\" \"$USER\" \"$hostname\"; end; \
+function __vesper_preexec --on-event fish_preexec; \
+printf '\\033]133;B\\007\\033]133;C;cmdline=%s\\007' \"$argv\"; end";
 
 fn fish_init_command() -> &'static str {
     FISH_INIT
@@ -270,10 +328,65 @@ fn setup_zsh_integration() -> Option<String> {
     rc.push_str(" ]]; then source ");
     rc.push_str(&crate::util::shell_quote(&orig));
     rc.push_str("; fi\n");
-    rc.push_str("__vesper_prompt() { local s=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$s\"; }\n");
+    rc.push_str("__vesper_prompt() { local s=$?; printf '\\033]133;D;%s\\007\\033]133;A;cwd=%s;user=%s;host=%s\\007' \"$s\" \"$PWD\" \"$USER\" \"$HOST\"; }\n");
+    rc.push_str("__vesper_preexec() { printf '\\033]133;C;cmdline=%s\\007' \"$1\"; }\n");
     rc.push_str("precmd_functions+=(__vesper_prompt)\n");
+    rc.push_str("preexec_functions+=(__vesper_preexec)\n");
+    rc.push_str("PROMPT=\"${PROMPT}%{$'\\033]133;B\\007'%}\"\n");
     std::fs::write(dir.join(".zshrc"), rc).ok()?;
     Some(dir.to_string_lossy().into_owned())
+}
+
+fn unique_temp_dir(prefix: &str) -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("{}-{}-{}", prefix, std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn setup_dash_integration() -> Option<String> {
+    let dir = unique_temp_dir("vesper-dash")?;
+    let mut rc = String::new();
+    if let Ok(orig) = std::env::var("ENV") {
+        if !orig.is_empty() && std::path::Path::new(&orig).is_file() {
+            rc.push_str("if [ -f ");
+            rc.push_str(&crate::util::shell_quote(&orig));
+            rc.push_str(" ]; then . ");
+            rc.push_str(&crate::util::shell_quote(&orig));
+            rc.push_str("; fi\n");
+        }
+    }
+    rc.push_str("__vesper_prompt() { printf '\\033]133;D;%s\\007\\033]133;A;cwd=%s;user=%s;host=%s\\007' \"$1\" \"$PWD\" \"${USER:-}\" \"${HOSTNAME:-}\"; }\n");
+    rc.push_str("PS1='$(__vesper_prompt $?)'\"${PS1}\"'$(printf \"\\033]133;B\\007\")'\n");
+    let path = dir.join("env");
+    std::fs::write(&path, rc).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn setup_pwsh_integration() -> Option<String> {
+    let dir = unique_temp_dir("vesper-pwsh")?;
+    let script = r#"$__vesper_e = [char]27
+$__vesper_b = [char]7
+function global:prompt {
+  $code = 0
+  if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { $code = $LASTEXITCODE }
+  elseif (-not $?) { $code = 1 }
+  $cmd = ''
+  $h = Get-History -ErrorAction SilentlyContinue | Select-Object -Last 1
+  if ($h) { $cmd = $h.CommandLine }
+  $cwd = $PWD.Path
+  $user = $env:USER
+  $hostn = $env:COMPUTERNAME
+  if (-not $hostn) { $hostn = $env:HOSTNAME }
+  $osc = $__vesper_e + ']133;D;' + $code + ';cmdline=' + $cmd + $__vesper_b + $__vesper_e + ']133;A;cwd=' + $cwd + ';user=' + $user + ';host=' + $hostn + $__vesper_b + $__vesper_e + ']133;B' + $__vesper_b
+  [Console]::Out.Write($osc)
+  "PS $cwd> "
+}
+"#;
+    let path = dir.join("init.ps1");
+    std::fs::write(&path, script).ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 fn shell_command(override_shell: Option<&str>) -> (String, String) {
@@ -384,6 +497,10 @@ extern "C" fn exit_handler(_sig: libc::c_int) {
 impl Pty {
     /// Hang up the shell/process group and close the master on app shutdown.
     pub fn terminate(&mut self) {
+        if self.remote.is_some() {
+            self.close();
+            return;
+        }
         if self.pid > 0 {
             unsafe {
                 libc::kill(-self.pid, libc::SIGHUP);
@@ -405,6 +522,43 @@ mod tests {
         assert!(init.contains("fish_prompt"));
         assert!(init.contains("133;D"));
         assert!(init.contains("133;A"));
+        assert!(init.contains("fish_preexec"));
+        assert!(init.contains("133;B"));
+        assert!(init.contains("133;C;cmdline="));
+        assert!(init.contains("133;A;cwd="));
+        assert!(init.contains("user=%s;host=%s"));
+    }
+
+    #[test]
+    fn dash_and_pwsh_integrations_emit_osc133_context() {
+        let dash = setup_dash_integration().expect("dash env");
+        let rc = std::fs::read_to_string(&dash).unwrap();
+        assert!(rc.contains("133;D;%s"));
+        assert!(rc.contains("133;A;cwd=%s;user=%s;host=%s"));
+        assert!(rc.contains("133;B"));
+        if let Ok(status) = std::process::Command::new("dash").arg("-n").arg(&dash).status() {
+            assert!(status.success(), "dash ENV hook syntax");
+        }
+        let _ = std::fs::remove_file(&dash);
+        let pwsh = setup_pwsh_integration().expect("pwsh init");
+        let script = std::fs::read_to_string(&pwsh).unwrap();
+        assert!(script.contains("function global:prompt"));
+        assert!(script.contains("133;D;"));
+        assert!(script.contains("133;A;cwd="));
+        assert!(script.contains("133;B"));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&pwsh).parent().unwrap());
+    }
+
+    #[test]
+    fn zsh_integration_emits_osc133_prompt_metadata() {
+        let dir = setup_zsh_integration().expect("zdot dir");
+        let rc = std::fs::read_to_string(format!("{}/.zshrc", dir)).unwrap();
+        assert!(rc.contains("133;D"));
+        assert!(rc.contains("133;A"));
+        assert!(rc.contains("133;B"));
+        assert!(rc.contains("133;C;cmdline="));
+        assert!(rc.contains("133;A;cwd=%s;user=%s;host=%s"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -461,10 +615,10 @@ mod tests {
 
     #[test]
     fn pty_io_errors_set_dead_and_surface_error() {
-        let mut p = Pty { master: -1, pid: 0, dead: false };
+        let mut p = Pty { master: -1, pid: 0, dead: false, remote: None };
         assert!(p.write(b"x").is_err());
         assert!(p.dead);
-        let mut p = Pty { master: -1, pid: 0, dead: false };
+        let mut p = Pty { master: -1, pid: 0, dead: false, remote: None };
         let mut buf = [0u8; 4];
         assert!(p.read(&mut buf).is_err());
         assert!(p.dead);

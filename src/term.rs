@@ -4,12 +4,19 @@ use std::collections::{HashMap, VecDeque};
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
-// Cell layout: 20 bytes (5 x u32). Low 21 bits of ch_attrs hold the codepoint, upper bits attrs.
+// Cell layout: 24 bytes (6 x u32). Low 21 bits of ch_attrs hold the codepoint, upper bits attrs.
 pub const CH_MASK: u32 = 0x1F_FFFF;
 pub const A_BOLD: u32 = 1 << 21;
 pub const A_DIM: u32 = 1 << 22;
 pub const A_ITALIC: u32 = 1 << 23;
 pub const A_UNDERLINE: u32 = 1 << 24;
+pub const UL_STYLE_SHIFT: u32 = 26;
+pub const UL_STYLE_MASK: u32 = 0x3C00_0000;
+/// Overline decoration flag in Cell.ul_color (SGR 53/55).
+pub const UL_OVERLINE: u32 = 1 << 24;
+/// DECSCA protected-cell flag in Cell.ul_color.
+pub const UL_PROTECTED: u32 = 1 << 25;
+pub const UL_FLAG_MASK: u32 = UL_OVERLINE | UL_PROTECTED;
 pub const A_BLINK: u32 = 1 << 25;
 pub const A_REVERSE: u32 = 1 << 26;
 pub const A_HIDDEN: u32 = 1 << 27;
@@ -19,6 +26,183 @@ pub const A_WIDECONT: u32 = 1 << 30; // continuation cell
 pub const A_WRAPPED: u32 = 1 << 31; // last cell of a soft-wrapped row
 /// Sentinel stored in Cell.cluster marking reflow padding (non-content).
 pub const PAD_CLUSTER: u32 = 1 << 31;
+
+/// OSC 22 mouse pointer shape advertised by the terminal application.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PointerShape {
+    #[default]
+    Default,
+    Text,
+    Pointer,
+    Crosshair,
+    Wait,
+    Progress,
+    Help,
+    Move,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    VerticalText,
+    Cell,
+    ContextMenu,
+    ZoomIn,
+    ZoomOut,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
+    AllScroll,
+}
+
+impl PointerShape {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "normal" | "left_ptr" | "arrow" => Some(Self::Default),
+            "text" | "ibeam" | "xterm" => Some(Self::Text),
+            "pointer" | "hand" | "hand1" | "hand2" | "pointing_hand" => Some(Self::Pointer),
+            "crosshair" | "cross" | "tcross" => Some(Self::Crosshair),
+            "wait" | "watch" => Some(Self::Wait),
+            "progress" | "left_ptr_watch" => Some(Self::Progress),
+            "help" | "question_arrow" => Some(Self::Help),
+            "move" | "fleur" => Some(Self::Move),
+            "not-allowed" | "no-drop" | "crossed_circle" | "forbidden" => Some(Self::NotAllowed),
+            "grab" | "openhand" => Some(Self::Grab),
+            "grabbing" | "closedhand" => Some(Self::Grabbing),
+            "vertical-text" | "vertical_text" => Some(Self::VerticalText),
+            "cell" | "plus" => Some(Self::Cell),
+            "context-menu" => Some(Self::ContextMenu),
+            "zoom-in" | "zoom_in" => Some(Self::ZoomIn),
+            "zoom-out" | "zoom_out" => Some(Self::ZoomOut),
+            "ew-resize" | "col-resize" | "sb_h_double_arrow" | "size_hor" => Some(Self::EwResize),
+            "ns-resize" | "row-resize" | "sb_v_double_arrow" | "size_ver" => Some(Self::NsResize),
+            "nwse-resize" | "top_left_corner" | "size_fdiag" => Some(Self::NwseResize),
+            "nesw-resize" | "top_right_corner" | "size_bdiag" => Some(Self::NeswResize),
+            "all-scroll" | "size_all" => Some(Self::AllScroll),
+            _ => None,
+        }
+    }
+}
+
+fn default_tabstops(cols: usize) -> Vec<bool> {
+    (0..cols).map(|x| x > 0 && x % 8 == 0).collect()
+}
+
+fn resize_tabstops(stops: &mut Vec<bool>, cols: usize) {
+    if cols < stops.len() {
+        stops.truncate(cols);
+    }
+    for x in stops.len()..cols {
+        stops.push(x > 0 && x % 8 == 0);
+    }
+}
+
+fn next_tabstop(stops: &[bool], start: usize, cols: usize) -> usize {
+    let last = cols.saturating_sub(1);
+    if start >= cols {
+        return last;
+    }
+    (start..cols)
+        .find(|&i| stops.get(i).copied().unwrap_or(false))
+        .unwrap_or(last)
+}
+
+fn prev_tabstop(stops: &[bool], from: usize) -> usize {
+    if stops.is_empty() {
+        return 0;
+    }
+    let mut i = from.min(stops.len() - 1);
+    loop {
+        if stops[i] {
+            return i;
+        }
+        if i == 0 {
+            return 0;
+        }
+        i -= 1;
+    }
+}
+
+fn pval(slices: &[&[u16]], idx: usize, def: usize) -> usize {
+    match slices.get(idx) {
+        Some(sl) => {
+            let v = sl.first().copied().unwrap_or(0) as usize;
+            if v == 0 { def } else { v }
+        }
+        None => def,
+    }
+}
+
+fn rect_bounds(
+    rows: usize,
+    cols: usize,
+    top: usize,
+    left: usize,
+    bottom: usize,
+    right: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let t = top.clamp(1, rows) - 1;
+    let l = left.clamp(1, cols) - 1;
+    let b = bottom.clamp(1, rows) - 1;
+    let r = right.clamp(1, cols) - 1;
+    if t > b || l > r { None } else { Some((t, l, b, r)) }
+}
+
+fn erase_cell_selective(s: &mut Screen, y: usize, x: usize, bg: u32) {
+    let cols = s.cols;
+    let i = y * cols + x;
+    let cell = s.cells[i];
+    let protected = cell.ul_color & UL_PROTECTED != 0
+        || (cell.is_widecont() && x > 0 && s.cells[i - 1].ul_color & UL_PROTECTED != 0)
+        || (cell.is_wide() && x + 1 < cols && s.cells[i + 1].ul_color & UL_PROTECTED != 0);
+    if !protected {
+        s.cells[i] = Cell::blank(bg);
+    }
+}
+
+fn translate_charset(cs: u8, c: char) -> char {
+    match cs {
+        1 => match c {
+            '_' => ' ',
+            '`' => '◆',
+            'a' => '▒',
+            'b' => '␉',
+            'c' => '␌',
+            'd' => '␍',
+            'e' => '␊',
+            'f' => '°',
+            'g' => '±',
+            'h' => '␤',
+            'i' => '␋',
+            'j' => '┘',
+            'k' => '┐',
+            'l' => '┌',
+            'm' => '└',
+            'n' => '┼',
+            'o' => '⎺',
+            'p' => '⎻',
+            'q' => '─',
+            'r' => '⎼',
+            's' => '⎽',
+            't' => '├',
+            'u' => '┤',
+            'v' => '┴',
+            'w' => '┬',
+            'x' => '│',
+            'y' => '≤',
+            'z' => '≥',
+            '{' => 'π',
+            '|' => '≠',
+            '}' => '£',
+            '~' => '·',
+            _ => c,
+        },
+        2 if c == '#' => '£',
+        _ => c,
+    }
+}
 
 pub const C_DEFAULT: u32 = 0;
 pub const C_INDEXED: u32 = 1 << 30;
@@ -35,6 +219,16 @@ pub fn color_rgb(r: u8, g: u8, b: u8) -> u32 {
     C_RGB | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
+/// Numeric value used by kitty unicode placeholders for foreground/underline colors.
+#[inline]
+pub fn placeholder_color_id(c: u32) -> u32 {
+    match c & C_KIND_MASK {
+        C_RGB => c & 0x00ff_ffff,
+        C_INDEXED => c & 0x00ff_ffff,
+        _ => 0,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct Cell {
@@ -43,12 +237,13 @@ pub struct Cell {
     pub bg: u32,
     pub link: u32,
     pub cluster: u32,
+    pub ul_color: u32,
 }
 
 impl Cell {
     #[inline]
     pub fn blank(bg: u32) -> Self {
-        Cell { ch_attrs: b' ' as u32, fg: C_DEFAULT, bg, link: 0, cluster: 0 }
+        Cell { ch_attrs: b' ' as u32, fg: C_DEFAULT, bg, link: 0, cluster: 0, ul_color: 0 }
     }
     #[inline]
     pub fn ch(&self) -> char {
@@ -76,7 +271,7 @@ impl Cell {
     }
     #[inline]
     pub fn pad(bg: u32) -> Self {
-        Cell { ch_attrs: b' ' as u32, fg: C_DEFAULT, bg, link: 0, cluster: PAD_CLUSTER }
+        Cell { ch_attrs: b' ' as u32, fg: C_DEFAULT, bg, link: 0, cluster: PAD_CLUSTER, ul_color: 0 }
     }
 }
 
@@ -89,6 +284,8 @@ struct SavedCursor {
     attrs: u32,
     origin: bool,
     wrap_pending: bool,
+    charsets: [u8; 4],
+    gl: u8,
 }
 
 #[derive(Clone)]
@@ -104,6 +301,8 @@ pub struct Screen {
     pub origin: bool,
     pub insert: bool,
     pub autowrap: bool,
+    pub margin_left: usize,
+    pub margin_right: usize,
     saved: Option<SavedCursor>,
 }
 
@@ -121,6 +320,8 @@ impl Screen {
             origin: false,
             insert: false,
             autowrap: true,
+            margin_left: 0,
+            margin_right: cols.saturating_sub(1),
             saved: None,
         }
     }
@@ -211,6 +412,33 @@ pub struct Terminal {
     pub bracketed_paste: bool,
     pub app_cursor: bool,
     pub app_keypad: bool,
+    /// LNM (ANSI mode 20): Enter sends CR LF / newline instead of CR.
+    pub newline_mode: bool,
+    /// DECBKM (?67): Backspace sends BS (0x08) instead of DEL (0x7f).
+    pub backspace_bs: bool,
+    /// OSC 22 pointer shape requested by the application.
+    pub pointer_shape: PointerShape,
+    /// DECSCNM (?5): swap default foreground and background.
+    pub reverse_video: bool,
+    /// Reverse wraparound (?45): BS at left margin wraps to previous line.
+    pub reverse_wrap: bool,
+    /// Alternate-screen wheel scrolling (?1007): wheel sends cursor keys.
+    pub alternate_scroll: bool,
+    /// DECLRMM (?69): enable left/right margins.
+    left_right_margin: bool,
+    /// G0..G3 character set designations: 0 ASCII, 1 DEC special graphics, 2 UK.
+    charsets: [u8; 4],
+    gl: u8,
+    single_shift: Option<u8>,
+    /// iTerm2 SetUserVar key/value pairs.
+    pub user_vars: Vec<(String, String)>,
+    /// iTerm2 SetBadgeFormat value.
+    pub badge_format: Option<String>,
+    title_stack: Vec<String>,
+    saved_modes: Vec<(u16, bool)>,
+    tabstops: Vec<bool>,
+    overline: bool,
+    protected: bool,
     /// Mouse reporting modes: bit 0 = 1000 (press/release), bit 1 = 1002 (button-motion),
     /// bit 2 = 1003 (any-motion).
     pub mouse_mode: u8,
@@ -226,6 +454,12 @@ pub struct Terminal {
     pub notifications: Vec<(String, String)>,
     /// OSC 133 prompt marks (absolute history line indices).
     pub prompt_marks: Vec<PromptMark>,
+    pub marks: Vec<usize>,
+    pub progress: Option<(u8, u8)>,
+    underline_style: u8,
+    prompt_cmd_start: Option<(usize, usize)>,
+    prompt_aid: Option<u32>,
+    last_cmdline: Option<String>,
     pub focus_report: bool,
     pub blink_enabled: bool,
     /// xterm modifyOtherKeys level (0 = off, 1/2 enabled).
@@ -242,7 +476,16 @@ pub struct Terminal {
     pub images: Vec<ImagePlacement>,
     pub image_data: Vec<Vec<u8>>,
     pub image_next_id: u32,
+    pub image_ids: HashMap<u32, u32>,
+    pub image_numbers: HashMap<u32, u32>,
+    pub image_anims: HashMap<u32, KittyAnim>,
+    pub image_root_transient: HashMap<u32, bool>,
+    pub image_virtual_dims: HashMap<(u32, u32), (usize, usize)>,
+    pub ul_color: u32,
+    pending_prefix: String,
     pub image_revision: u64,
+    pub anim_now_ms: u64,
+    kitty_pending: Option<KittyUpload>,
     dcs_kind: u8,
     graphics_capture: Vec<u8>,
     apc_sixel: Vec<u8>,
@@ -253,19 +496,354 @@ pub struct Terminal {
 #[derive(Clone, Debug)]
 pub struct ImagePlacement {
     pub id: u32,
+    pub placement_id: u32,
     pub data_id: u32,
     pub line: usize,
     pub col: usize,
     pub cell_w: usize,
     pub cell_h: usize,
     pub z: i32,
+    pub src_x: usize,
+    pub src_y: usize,
+    pub src_w: usize,
+    pub src_h: usize,
+    pub parent_id: u32,
+    pub parent_placement_id: u32,
+    pub rel_h: i32,
+    pub rel_v: i32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+pub struct KittyAnim {
+    /// All frames as PNG buffers; frame 0 mirrors the root image data.
+    pub frames: Vec<Vec<u8>>,
+    /// Per-frame display gap in ms (<= 0 means gapless).
+    pub gaps: Vec<i64>,
+    pub current: usize,
+    pub playing: bool,
+    /// 2 = loading mode (stop at last frame), 3 = loop mode.
+    pub mode: u8,
+    /// Remaining full loops; None = infinite.
+    pub loops_left: Option<u32>,
+    pub start_ms: u64,
+    pub transient: Vec<bool>,
+}
+
+struct KittyUpload {
+    ctrl: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct KittyCtrl {
+    action: char,
+    id: u32,
+    image_number: u32,
+    placement_id: u32,
+    parent_id: u32,
+    parent_placement_id: u32,
+    rel_h: i32,
+    rel_v: i32,
+    cols: usize,
+    rows: usize,
+    z: i32,
+    fmt: u32,
+    width: usize,
+    height: usize,
+    src_x: usize,
+    src_y: usize,
+    src_w: usize,
+    src_h: usize,
+    delete: char,
+    gap: i64,
+    replace: bool,
+    bg_color: u32,
+    medium: char,
+    payload_size: usize,
+    payload_offset: usize,
+    feature: char,
+    unicode_query: bool,
+    transient: bool,
+    quiet: u8,
+}
+
+impl KittyCtrl {
+    fn parse(ctrl: &str) -> Self {
+        let mut c = KittyCtrl {
+            action: 'T',
+            id: 0,
+            image_number: 0,
+            placement_id: 0,
+            parent_id: 0,
+            parent_placement_id: 0,
+            rel_h: 0,
+            rel_v: 0,
+            cols: 0,
+            rows: 0,
+            z: 0,
+            fmt: 100,
+            width: 0,
+            height: 0,
+            src_x: 0,
+            src_y: 0,
+            src_w: 0,
+            src_h: 0,
+            delete: 'a',
+            gap: 0,
+            replace: false,
+            bg_color: 0,
+            medium: 'd',
+            payload_size: 0,
+            payload_offset: 0,
+            feature: '\0',
+            unicode_query: false,
+            transient: false,
+            quiet: 0,
+        };
+        for kv in ctrl.split(',') {
+            let Some((k, v)) = kv.split_once('=') else { continue };
+            match k {
+                "a" => c.action = v.chars().next().unwrap_or('T'),
+                "i" => c.id = v.parse().unwrap_or(0),
+                "I" => c.image_number = v.parse().unwrap_or(0),
+                "p" => c.placement_id = v.parse().unwrap_or(0),
+                "P" => c.parent_id = v.parse().unwrap_or(0),
+                "Q" => c.parent_placement_id = v.parse().unwrap_or(0),
+                "H" => c.rel_h = v.parse().unwrap_or(0),
+                "V" => c.rel_v = v.parse().unwrap_or(0),
+                "c" => c.cols = v.parse().unwrap_or(0),
+                "r" => c.rows = v.parse().unwrap_or(0),
+                "z" => {
+                    let g: i64 = v.parse().unwrap_or(0);
+                    c.gap = g;
+                    c.z = g.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                }
+                "f" => c.fmt = v.parse().unwrap_or(100),
+                "s" => c.width = v.parse().unwrap_or(0),
+                "v" => c.height = v.parse().unwrap_or(0),
+                "x" => c.src_x = v.parse().unwrap_or(0),
+                "y" => c.src_y = v.parse().unwrap_or(0),
+                "w" => c.src_w = v.parse().unwrap_or(0),
+                "h" => c.src_h = v.parse().unwrap_or(0),
+                "d" => c.delete = v.chars().next().unwrap_or('a'),
+                "X" => c.replace = v == "1",
+                "Y" => c.bg_color = v.parse().or_else(|_| u32::from_str_radix(v.trim_start_matches("0x"), 16)).unwrap_or(0),
+                "t" => c.medium = v.chars().next().unwrap_or('d'),
+                "S" => c.payload_size = v.parse().unwrap_or(0),
+                "O" => c.payload_offset = v.parse().unwrap_or(0),
+                "e" => c.feature = v.chars().next().unwrap_or('\0'),
+                "U" => c.unicode_query = v == "1",
+                "N" => c.transient = v == "1",
+                "q" => c.quiet = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        c
+    }
+}
+
+const KITTY_ROWCOL_DIACRITICS: &[u32] = &[
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369, 0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597, 0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+    0x05A8, 0x05A9, 0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611, 0x0612, 0x0613, 0x0614, 0x0615, 0x0616, 0x0617, 0x0657, 0x0658,
+    0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6, 0x06D7, 0x06D8, 0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2,
+    0x06E4, 0x06E7, 0x06E8, 0x06EB, 0x06EC, 0x0730, 0x0732, 0x0733, 0x0735, 0x0736, 0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743,
+    0x0745, 0x0747, 0x0749, 0x074A, 0x07EB, 0x07EC, 0x07ED, 0x07EE, 0x07EF, 0x07F0, 0x07F1, 0x07F3, 0x0816, 0x0817, 0x0818, 0x0819,
+    0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822, 0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A, 0x082B, 0x082C,
+    0x082D, 0x0951, 0x0953, 0x0954, 0x0F82, 0x0F83, 0x0F86, 0x0F87, 0x135D, 0x135E, 0x135F, 0x17DD, 0x193A, 0x1A17, 0x1A75, 0x1A76,
+    0x1A77, 0x1A78, 0x1A79, 0x1A7A, 0x1A7B, 0x1A7C, 0x1B6B, 0x1B6D, 0x1B6E, 0x1B6F, 0x1B70, 0x1B71, 0x1B72, 0x1B73, 0x1CD0, 0x1CD1,
+    0x1CD2, 0x1CDA, 0x1CDB, 0x1CE0, 0x1DC0, 0x1DC1, 0x1DC3, 0x1DC4, 0x1DC5, 0x1DC6, 0x1DC7, 0x1DC8, 0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1,
+    0x1DD2, 0x1DD3, 0x1DD4, 0x1DD5, 0x1DD6, 0x1DD7, 0x1DD8, 0x1DD9, 0x1DDA, 0x1DDB, 0x1DDC, 0x1DDD, 0x1DDE, 0x1DDF, 0x1DE0, 0x1DE1,
+    0x1DE2, 0x1DE3, 0x1DE4, 0x1DE5, 0x1DE6, 0x1DFE, 0x20D0, 0x20D1, 0x20D4, 0x20D5, 0x20D6, 0x20D7, 0x20DB, 0x20DC, 0x20E1, 0x20E7,
+    0x20E9, 0x20F0, 0x2CEF, 0x2CF0, 0x2CF1, 0x2DE0, 0x2DE1, 0x2DE2, 0x2DE3, 0x2DE4, 0x2DE5, 0x2DE6, 0x2DE7, 0x2DE8, 0x2DE9, 0x2DEA,
+    0x2DEB, 0x2DEC, 0x2DED, 0x2DEE, 0x2DEF, 0x2DF0, 0x2DF1, 0x2DF2, 0x2DF3, 0x2DF4, 0x2DF5, 0x2DF6, 0x2DF7, 0x2DF8, 0x2DF9, 0x2DFA,
+    0x2DFB, 0x2DFC, 0x2DFD, 0x2DFE, 0x2DFF, 0xA66F, 0xA67C, 0xA67D, 0xA6F0, 0xA6F1, 0xA8E0, 0xA8E1, 0xA8E2, 0xA8E3, 0xA8E4, 0xA8E5,
+    0xA8E6, 0xA8E7, 0xA8E8, 0xA8E9, 0xA8EA, 0xA8EB, 0xA8EC, 0xA8ED, 0xA8EE, 0xA8EF, 0xA8F0, 0xA8F1, 0xAAB0, 0xAAB2, 0xAAB3, 0xAAB7,
+    0xAAB8, 0xAABE, 0xAABF, 0xAAC1, 0xFE20, 0xFE21, 0xFE22, 0xFE23, 0xFE24, 0xFE25, 0xFE26, 0x10A0F, 0x10A38, 0x1D185, 0x1D186, 0x1D187,
+    0x1D188, 0x1D189, 0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243, 0x1D244,
+];
+
+#[derive(Clone, Debug)]
 pub struct PromptMark {
     pub line: usize,
     pub kind: char,
+    pub exit_code: Option<i32>,
+    pub cmdline: Option<String>,
+    pub aid: Option<u32>,
+    pub cwd: Option<String>,
+    pub user: Option<String>,
+    pub host: Option<String>,
+    pub ts_ms: u64,
 }
+
+/// Grouped prompt/command block assembled from OSC 133 A/B/C/D marks.
+#[derive(Clone, Debug, Default)]
+pub struct PromptEntry {
+    pub prompt_line: usize,
+    pub command_line: Option<usize>,
+    pub output_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub exit_code: Option<i32>,
+    pub cmdline: Option<String>,
+    pub aid: Option<u32>,
+    pub cwd: Option<String>,
+    pub user: Option<String>,
+    pub host: Option<String>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl PromptEntry {
+    pub fn failed(&self) -> bool {
+        matches!(self.exit_code, Some(code) if code != 0)
+    }
+    pub fn duration_ms(&self) -> Option<u64> {
+        (self.end_ms >= self.start_ms && self.end_ms > 0).then_some(self.end_ms - self.start_ms)
+    }
+}
+
+pub fn prompt_entries_from_marks(marks: &[PromptMark]) -> Vec<PromptEntry> {
+    let mut out = Vec::new();
+    let mut cur: Option<PromptEntry> = None;
+    for m in marks {
+        match m.kind {
+            'A' => {
+                if let Some(e) = cur.take() {
+                    out.push(e);
+                }
+                cur = Some(PromptEntry {
+                    prompt_line: m.line,
+                    cmdline: m.cmdline.clone(),
+                    aid: m.aid,
+                    cwd: m.cwd.clone(),
+                    user: m.user.clone(),
+                    host: m.host.clone(),
+                    start_ms: m.ts_ms,
+                    end_ms: m.ts_ms,
+                    ..Default::default()
+                });
+            }
+            'B' => {
+                let e = cur.get_or_insert_with(|| PromptEntry {
+                    prompt_line: m.line,
+                    start_ms: m.ts_ms,
+                    end_ms: m.ts_ms,
+                    ..Default::default()
+                });
+                e.command_line = Some(m.line);
+                if e.aid.is_none() {
+                    e.aid = m.aid;
+                }
+                if e.cwd.is_none() {
+                    e.cwd = m.cwd.clone();
+                }
+                if e.user.is_none() {
+                    e.user = m.user.clone();
+                }
+                if e.host.is_none() {
+                    e.host = m.host.clone();
+                }
+                e.end_ms = e.end_ms.max(m.ts_ms);
+            }
+            'C' => {
+                let e = cur.get_or_insert_with(|| PromptEntry {
+                    prompt_line: m.line,
+                    start_ms: m.ts_ms,
+                    end_ms: m.ts_ms,
+                    ..Default::default()
+                });
+                e.output_line = Some(m.line);
+                if m.cmdline.is_some() {
+                    e.cmdline = m.cmdline.clone();
+                }
+                if e.aid.is_none() {
+                    e.aid = m.aid;
+                }
+                if e.cwd.is_none() {
+                    e.cwd = m.cwd.clone();
+                }
+                if e.user.is_none() {
+                    e.user = m.user.clone();
+                }
+                if e.host.is_none() {
+                    e.host = m.host.clone();
+                }
+                e.end_ms = e.end_ms.max(m.ts_ms);
+            }
+            'D' => {
+                let e = cur.get_or_insert_with(|| PromptEntry {
+                    prompt_line: m.line,
+                    start_ms: m.ts_ms,
+                    end_ms: m.ts_ms,
+                    ..Default::default()
+                });
+                e.end_line = Some(m.line);
+                e.exit_code = m.exit_code;
+                if m.cmdline.is_some() {
+                    e.cmdline = m.cmdline.clone();
+                }
+                if e.aid.is_none() {
+                    e.aid = m.aid;
+                }
+                if e.cwd.is_none() {
+                    e.cwd = m.cwd.clone();
+                }
+                if e.user.is_none() {
+                    e.user = m.user.clone();
+                }
+                if e.host.is_none() {
+                    e.host = m.host.clone();
+                }
+                e.end_ms = m.ts_ms.max(e.end_ms);
+                out.push(cur.take().unwrap());
+            }
+            _ => {}
+        }
+    }
+    if let Some(e) = cur {
+        out.push(e);
+    }
+    out
+}
+
+pub fn mark_jump_target(marks: &[usize], view_top: usize, forward: bool) -> Option<usize> {
+    let mut lines = marks.to_vec();
+    lines.sort_unstable();
+    lines.dedup();
+    if forward {
+        lines.into_iter().find(|&l| l > view_top)
+    } else {
+        lines.into_iter().rev().find(|&l| l < view_top)
+    }
+}
+
+/// Pick the previous/next prompt entry at/around `view_top`.
+pub fn prompt_entry_target(entries: &[PromptEntry], view_top: usize, forward: bool, failed_only: bool) -> Option<&PromptEntry> {
+    let mut hits: Vec<&PromptEntry> = entries
+        .iter()
+        .filter(|e| !failed_only || e.failed())
+        .collect();
+    hits.sort_by_key(|e| e.prompt_line);
+    hits.dedup_by_key(|e| e.prompt_line);
+    if forward {
+        hits.into_iter().find(|e| e.prompt_line > view_top)
+    } else {
+        hits.into_iter().rev().find(|e| e.prompt_line < view_top)
+    }
+}
+
+/// Pick the previous/next command output start line from prompt entries.
+pub fn prompt_output_target(entries: &[PromptEntry], view_top: usize, forward: bool) -> Option<&PromptEntry> {
+    let mut hits: Vec<&PromptEntry> = entries.iter().filter(|e| e.output_line.is_some()).collect();
+    hits.sort_by_key(|e| e.output_line.unwrap_or(0));
+    if forward {
+        hits.into_iter().find(|e| e.output_line.unwrap_or(0) > view_top)
+    } else {
+        hits.into_iter().rev().find(|e| e.output_line.unwrap_or(0) < view_top)
+    }
+}
+
 
 #[derive(Clone, Copy)]
 struct ReflowCursor {
@@ -400,6 +978,23 @@ impl Terminal {
             bracketed_paste: false,
             app_cursor: false,
             app_keypad: false,
+            newline_mode: false,
+            backspace_bs: false,
+            pointer_shape: PointerShape::Default,
+            reverse_video: false,
+            reverse_wrap: false,
+            alternate_scroll: true,
+            left_right_margin: false,
+            charsets: [0; 4],
+            gl: 0,
+            single_shift: None,
+            user_vars: Vec::new(),
+            badge_format: None,
+            title_stack: Vec::new(),
+            saved_modes: Vec::new(),
+            tabstops: default_tabstops(cols),
+            overline: false,
+            protected: false,
             mouse_mode: 0,
             mouse_sgr: false,
             title: String::new(),
@@ -409,6 +1004,12 @@ impl Terminal {
             clipboard_queries: Vec::new(),
             notifications: Vec::new(),
             prompt_marks: Vec::new(),
+            marks: Vec::new(),
+            progress: None,
+            underline_style: 0,
+            prompt_cmd_start: None,
+            prompt_aid: None,
+            last_cmdline: None,
             focus_report: false,
             blink_enabled: true,
             modify_other_keys: 0,
@@ -421,7 +1022,16 @@ impl Terminal {
             images: Vec::new(),
             image_data: Vec::new(),
             image_next_id: 1,
+            image_ids: HashMap::new(),
+            image_numbers: HashMap::new(),
+            image_anims: HashMap::new(),
+            image_root_transient: HashMap::new(),
+            image_virtual_dims: HashMap::new(),
+            ul_color: 0,
+            pending_prefix: String::new(),
             image_revision: 0,
+            anim_now_ms: 0,
+            kitty_pending: None,
             dcs_kind: 0,
             graphics_capture: Vec::new(),
             apc_sixel: Vec::new(),
@@ -499,12 +1109,17 @@ impl Terminal {
         if oc == cols && or == rows {
             return;
         }
+        resize_tabstops(&mut self.tabstops, cols);
         self.reflow_main(cols, rows);
+        self.main.margin_left = 0;
+        self.main.margin_right = cols.saturating_sub(1);
         if let Some(alt) = self.alt.as_mut() {
             let bg = self.bg;
             resize_screen(alt, cols, rows, bg);
             alt.scroll_top = 0;
             alt.scroll_bottom = alt.rows - 1;
+            alt.margin_left = 0;
+            alt.margin_right = cols.saturating_sub(1);
         }
     }
 
@@ -547,6 +1162,8 @@ impl Terminal {
                 origin: old.origin,
                 insert: old.insert,
                 autowrap: old.autowrap,
+                margin_left: 0,
+                margin_right: new_cols - 1,
                 saved: old.saved,
             };
             return;
@@ -574,6 +1191,8 @@ impl Terminal {
                 origin: old.origin,
                 insert: old.insert,
                 autowrap: old.autowrap,
+                margin_left: 0,
+                margin_right: new_cols - 1,
                 saved: old.saved,
             };
             return;
@@ -804,6 +1423,8 @@ impl Terminal {
             origin: old_main.origin,
             insert: old_main.insert,
             autowrap: old_main.autowrap,
+            margin_left: 0,
+            margin_right: new_cols - 1,
             saved: old_main.saved,
         };
     }
@@ -840,6 +1461,10 @@ impl Terminal {
             self.prompt_marks.retain(|m| m.line >= dropped);
             for m in &mut self.prompt_marks {
                 m.line -= dropped;
+            }
+            self.marks.retain(|&l| l >= dropped);
+            for l in &mut self.marks {
+                *l -= dropped;
             }
             let before = self.images.len();
             self.images.retain(|img| img.line + img.cell_h > dropped);
@@ -882,6 +1507,10 @@ impl Terminal {
             for m in &mut self.prompt_marks {
                 m.line -= sb;
             }
+            self.marks.retain(|&l| l >= sb);
+            for l in &mut self.marks {
+                *l -= sb;
+            }
             let before = self.images.len();
             self.images.retain(|img| img.line + img.cell_h > sb);
             for img in &mut self.images {
@@ -904,6 +1533,35 @@ impl Terminal {
     pub fn reset_full(&mut self) {
         let (cols, rows, cap) = (self.cols(), self.rows(), self.scrollback_cap);
         *self = Terminal::new(cols, rows, cap);
+    }
+
+    pub fn prompt_entries(&self) -> Vec<PromptEntry> {
+        prompt_entries_from_marks(&self.prompt_marks)
+    }
+
+    pub fn line_text(&self, line: usize) -> String {
+        let Some(cells) = self.line_cells(line) else { return String::new() };
+        let mut out = String::new();
+        push_cells_trimmed(self, &mut out, cells);
+        out.trim_end().to_string()
+    }
+
+    /// Text between the command output start (OSC 133 C) and the next prompt (D/end).
+    pub fn prompt_output_text(&self, entry: &PromptEntry) -> String {
+        let Some(start) = entry.output_line else { return String::new() };
+        let last = self.scrollback.len() + self.rows().saturating_sub(1);
+        let end = entry.end_line.map(|l| l.saturating_sub(1)).unwrap_or(last);
+        if start > end || start > last {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        for line in start..=end.min(last) {
+            lines.push(self.line_text(line));
+        }
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n").trim_end().to_string()
     }
 
     pub fn cluster_text(&self, cell: &Cell) -> String {
@@ -1031,12 +1689,72 @@ impl Terminal {
             base
         };
         text.push(mark);
-        let id = self.cluster_id_for(text);
-        let s = self.screen_mut();
-        if idx < s.cells.len() {
-            s.cells[idx].cluster = id;
+        let id = self.cluster_id_for(text.clone());
+        {
+            let s = self.screen_mut();
+            if idx < s.cells.len() {
+                s.cells[idx].cluster = id;
+            }
         }
+        self.maybe_widen_cluster(idx, &text);
         true
+    }
+
+    /// If a cluster acquired a wide presentation (VS16 emoji, keycap, flag
+    /// pair, etc.) after its base cell was printed narrow, expand the cell to
+    /// a wide lead + continuation pair, shifting the rest of the row right.
+    fn maybe_widen_cluster(&mut self, idx: usize, text: &str) {
+        if grapheme_width(text) <= 1 {
+            return;
+        }
+        let cols = self.cols();
+        let rows = self.rows();
+        if cols < 2 {
+            return;
+        }
+        let row = idx / cols;
+        let x = idx % cols;
+        if row >= rows || x + 1 >= cols {
+            return;
+        }
+        let row_start = row * cols;
+        let (base, last_wrapped, can_widen) = {
+            let s = self.screen();
+            let base = s.cells[idx];
+            let last = s.cells[row_start + cols - 1];
+            (base, last.is_wrapped(), !base.is_wide() && !base.is_widecont() && !last.is_widecont())
+        };
+        if !can_widen {
+            return;
+        }
+        let attrs = base.attrs() & !(A_WIDE | A_WIDECONT);
+        let mut cont = Cell::blank(base.bg);
+        cont.ch_attrs = A_WIDECONT | (b' ' as u32) | attrs;
+        cont.fg = base.fg;
+        cont.bg = base.bg;
+        cont.link = base.link;
+        cont.ul_color = 0;
+        let alt = self.alt_active;
+        let s = if alt { self.alt.as_mut().unwrap() } else { &mut self.main };
+        for i in (x + 1..cols - 1).rev() {
+            s.cells[row_start + i + 1] = s.cells[row_start + i];
+        }
+        s.cells[row_start + x].ch_attrs |= A_WIDE;
+        s.cells[row_start + x + 1] = cont;
+        if last_wrapped {
+            s.cells[row_start + cols - 1].ch_attrs |= A_WRAPPED;
+        }
+        if s.cy == row && s.cx > x {
+            if s.wrap_pending {
+                // Cell at the last column became part of a wide pair.
+                s.cx = cols - 1;
+            } else if s.cx + 1 < cols {
+                s.cx += 1;
+            } else {
+                s.cx = cols - 1;
+                s.wrap_pending = true;
+            }
+        }
     }
 
     fn line_cells_mut_cell(&self, idx: usize) -> Option<Cell> {
@@ -1044,20 +1762,6 @@ impl Terminal {
     }
 
     // ---- screen helpers ----
-
-    fn erase_rows(&mut self, y0: usize, y1: usize) {
-        let bg = self.bg;
-        if self.alt_active {
-            let alt = self.alt.as_mut().unwrap();
-            for y in y0..y1 {
-                alt.clear_row(y, bg);
-            }
-        } else {
-            for y in y0..y1 {
-                self.main.clear_row(y, bg);
-            }
-        }
-    }
 
     fn linefeed(&mut self) {
         let bg = self.bg;
@@ -1125,7 +1829,9 @@ impl Terminal {
             self.append_cluster(idx, mark);
             return;
         }
-        let is_joiner = matches!(mark, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}');
+        let is_joiner = matches!(mark, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}')
+            || is_variation_selector(mark)
+            || is_emoji_tag(mark);
         if !is_joiner {
             if let Some(ch) = compose_mark(cell.ch(), mark) {
                 self.screen_mut().cells[idx].ch_attrs = (cell.ch_attrs & !CH_MASK) | (ch as u32);
@@ -1134,8 +1840,9 @@ impl Terminal {
         }
         let mut text = cell.ch().to_string();
         text.push(mark);
-        let id = self.cluster_id_for(text);
+        let id = self.cluster_id_for(text.clone());
         self.screen_mut().cells[idx].cluster = id;
+        self.maybe_widen_cluster(idx, &text);
     }
 
     fn prev_cell_idx(&self) -> Option<usize> {
@@ -1166,19 +1873,116 @@ impl Terminal {
         }
     }
 
+    fn translate_charset(&mut self, c: char) -> char {
+        if !c.is_ascii() {
+            return c;
+        }
+        let cs = match self.single_shift.take() {
+            Some(s) => s,
+            None => self.gl,
+        } & 3;
+        translate_charset(self.charsets[cs as usize], c)
+    }
+
+    pub fn set_user_var(&mut self, name: &str, value: &str) {
+        let key: String = name.trim().chars().filter(|c| !c.is_control() && *c != '=').collect();
+        if key.is_empty() {
+            return;
+        }
+        let val: String = value.chars().filter(|c| !c.is_control()).take(4096).collect();
+        if let Some(slot) = self.user_vars.iter_mut().find(|(k, _)| k == &key) {
+            *slot = (key, val);
+        } else {
+            if self.user_vars.len() >= 64 {
+                self.user_vars.remove(0);
+            }
+            self.user_vars.push((key, val));
+        }
+    }
+
+    pub fn user_vars_text(&self) -> String {
+        let mut out = String::new();
+        for (k, v) in &self.user_vars {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn badge_text(&self) -> Option<String> {
+        let fmt = self.badge_format.as_deref()?;
+        let mut out = String::new();
+        let mut rest = fmt;
+        while let Some(pos) = rest.find("\\(") {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 2..];
+            if let Some(end) = after.find(')') {
+                let expr = &after[..end];
+                let val = if let Some(name) = expr.strip_prefix("user.") {
+                    self.user_vars
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("")
+                } else {
+                    match expr {
+                        "session.name" => if self.title.is_empty() { "vesper" } else { &self.title },
+                        "session.cwd" => self.cwd.as_deref().unwrap_or(""),
+                        _ => "",
+                    }
+                };
+                out.push_str(val);
+                rest = &after[end + 1..];
+            } else {
+                out.push_str(&rest[pos..]);
+                rest = "";
+            }
+        }
+        out.push_str(rest);
+        let clean: String = out.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(64).collect())
+        }
+    }
+
     fn puts(&mut self, c: char) {
-        // ZWJ sequence continuation: append to the previous cell's cluster.
-        if let Some(prev) = self.prev_cluster() {
-            let join = prev.ends_with('\u{200D}')
-                || prev.chars().last().map(is_virama).unwrap_or(false)
-                || matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
-                || (is_regional_indicator(c) && prev.chars().count() == 1 && prev.chars().next().map(is_regional_indicator).unwrap_or(false));
-            if join {
-                if let Some(idx) = self.prev_cell_idx() {
-                    self.append_cluster(idx, c);
-                    return;
+        let c = self.translate_charset(c);
+        // Fast path: printable ASCII never joins a previous grapheme cluster
+        // and is never an extender/prepend, avoiding per-char cluster copies.
+        let plain_ascii = c.is_ascii() && !c.is_ascii_control();
+        if !plain_ascii {
+            // UAX #29 Prepend characters attach to the following cluster.
+            if is_grapheme_prepend(c) {
+                self.pending_prefix.push(c);
+                return;
+            }
+            // Combining marks/extenders attach to the previous cell (and compose
+            // accents when possible); this keeps dead-key/compose behavior.
+            if is_grapheme_extend(c) {
+                self.attach_mark(c);
+                return;
+            }
+            // Grapheme cluster continuation: spacing marks, Hangul jamo/syllables,
+            // emoji ZWJ sequences, regional indicator pairs and Indic conjuncts
+            // (InCB linker context) stay in one cell.
+            if let Some(prev) = self.prev_cluster() {
+                if should_join_prev(&prev, c) {
+                    if let Some(idx) = self.prev_cell_idx() {
+                        self.append_cluster(idx, c);
+                        return;
+                    }
                 }
             }
+        }
+        if is_grapheme_extend(c) {
+            self.attach_mark(c);
+            return;
         }
         let w = c.width().unwrap_or(1);
         if w == 0 {
@@ -1250,7 +2054,8 @@ impl Terminal {
         }
 
         let link = self.current_link;
-        let mut cell = Cell { ch_attrs: c as u32 | attrs, fg, bg, link, cluster: 0 };
+        let ul = self.cell_ul();
+        let mut cell = Cell { ch_attrs: c as u32 | attrs, fg, bg, link, cluster: 0, ul_color: ul };
         if w == 2 {
             cell.ch_attrs |= A_WIDE;
         }
@@ -1262,7 +2067,7 @@ impl Terminal {
         let i = s.idx(cx, cy);
         s.cells[i] = cell;
         if w == 2 && cx + 1 < s.cols {
-            let cont = Cell { ch_attrs: A_WIDECONT | (b' ' as u32) | attrs, fg, bg, link, cluster: 0 };
+            let cont = Cell { ch_attrs: A_WIDECONT | (b' ' as u32) | attrs, fg, bg, link, cluster: 0, ul_color: 0 };
             s.cells[i + 1] = cont;
         }
         self.last_printed = Some(cell);
@@ -1274,35 +2079,96 @@ impl Terminal {
             s.cx = cx + w;
             s.wrap_pending = false;
         }
+        if !self.pending_prefix.is_empty() {
+            let mut text = std::mem::take(&mut self.pending_prefix);
+            text.push(c);
+            let id = self.cluster_id_for(text);
+            self.screen_mut().cells[i].cluster = id;
+            if let Some(cell) = self.screen().cells.get(i).copied() {
+                self.last_printed = Some(cell);
+            }
+        }
     }
 
     fn carriage_return(&mut self) {
+        let margins = self.left_right_margin;
         let s = self.screen_mut();
-        s.cx = 0;
+        s.cx = if margins { s.margin_left } else { 0 };
         s.wrap_pending = false;
     }
 
-    fn tab(&mut self) {
-        let cols = self.cols();
-        let s = self.screen_mut();
-        let mut x = (s.cx / 8 + 1) * 8;
-        if x >= cols {
-            x = cols - 1;
+    fn cell_ul(&self) -> u32 {
+        let mut ul = self.ul_color & !(UL_STYLE_MASK | UL_FLAG_MASK);
+        if self.overline {
+            ul |= UL_OVERLINE;
         }
+        if self.protected {
+            ul |= UL_PROTECTED;
+        }
+        ul | (((self.underline_style as u32) & 0xF) << UL_STYLE_SHIFT)
+    }
+
+    fn tab(&mut self) {
+        let margins = self.left_right_margin;
+        let (cx, cols, ml, mr) = {
+            let s = self.screen();
+            (s.cx, s.cols, s.margin_left, s.margin_right)
+        };
+        let right = if margins && cx >= ml && cx <= mr { mr } else { cols - 1 };
+        let x = if cx + 1 > right {
+            right
+        } else {
+            next_tabstop(&self.tabstops, cx + 1, right + 1).min(right)
+        };
+        let s = self.screen_mut();
         s.cx = x;
         s.wrap_pending = false;
     }
 
+    fn set_tabstop(&mut self) {
+        let cx = self.screen().cx;
+        if cx < self.tabstops.len() {
+            self.tabstops[cx] = true;
+        }
+    }
+
     fn backspace(&mut self) {
+        let margins = self.left_right_margin;
+        let reverse_wrap = self.reverse_wrap;
         let s = self.screen_mut();
         s.wrap_pending = false;
-        if s.cx > 0 {
+        let left = if margins { s.margin_left } else { 0 };
+        if s.cx > left {
             s.cx -= 1;
+        } else if reverse_wrap && s.cy > 0 {
+            s.cy -= 1;
+            s.cx = if margins { s.margin_right } else { s.cols - 1 };
+        } else {
+            s.cx = left;
+        }
+    }
+
+    fn set_left_right_margins(&mut self, left: usize, right: usize) {
+        let cols = self.cols();
+        if left >= 1 && left < right && right <= cols {
+            let origin = self.screen().origin;
+            let s = self.screen_mut();
+            s.margin_left = left - 1;
+            s.margin_right = right - 1;
+            s.wrap_pending = false;
+            if origin {
+                s.cx = s.margin_left;
+                s.cy = s.scroll_top;
+            } else {
+                s.cx = s.cx.clamp(s.margin_left, s.margin_right);
+            }
         }
     }
 
     fn save_cursor(&mut self) {
         let (fg, bg, attrs) = (self.fg, self.bg, self.attrs);
+        let charsets = self.charsets;
+        let gl = self.gl;
         let s = self.screen_mut();
         s.saved = Some(SavedCursor {
             cx: s.cx,
@@ -1312,6 +2178,8 @@ impl Terminal {
             attrs,
             origin: s.origin,
             wrap_pending: s.wrap_pending,
+            charsets,
+            gl,
         });
     }
 
@@ -1323,6 +2191,8 @@ impl Terminal {
             self.fg = sc.fg;
             self.bg = sc.bg;
             self.attrs = sc.attrs;
+            self.charsets = sc.charsets;
+            self.gl = sc.gl;
             let s = self.screen_mut();
             s.cx = sc.cx.min(cols - 1);
             s.cy = sc.cy.min(rows - 1);
@@ -1379,6 +2249,9 @@ impl Terminal {
     fn sgr_reset(&mut self) {
         self.fg = C_DEFAULT;
         self.bg = C_DEFAULT;
+        self.ul_color = 0;
+        self.underline_style = 0;
+        self.overline = false;
         self.attrs = 0;
     }
 
@@ -1397,14 +2270,26 @@ impl Terminal {
                 1 => self.attrs |= A_BOLD,
                 2 => self.attrs |= A_DIM,
                 3 => self.attrs |= A_ITALIC,
-                4 => self.attrs |= A_UNDERLINE,
+                4 => {
+                    let style = if p.len() > 1 { p[1] as u8 } else { 1 };
+                    if style == 0 {
+                        self.attrs &= !A_UNDERLINE;
+                        self.underline_style = 0;
+                    } else {
+                        self.attrs |= A_UNDERLINE;
+                        self.underline_style = style.min(5);
+                    }
+                }
                 5 | 6 => self.attrs |= A_BLINK,
                 7 => self.attrs |= A_REVERSE,
                 8 => self.attrs |= A_HIDDEN,
                 9 => self.attrs |= A_STRIKE,
                 21 | 22 => self.attrs &= !(A_BOLD | A_DIM),
                 23 => self.attrs &= !A_ITALIC,
-                24 => self.attrs &= !A_UNDERLINE,
+                24 => {
+                    self.attrs &= !A_UNDERLINE;
+                    self.underline_style = 0;
+                }
                 25 => self.attrs &= !A_BLINK,
                 27 => self.attrs &= !A_REVERSE,
                 28 => self.attrs &= !A_HIDDEN,
@@ -1427,6 +2312,14 @@ impl Terminal {
                     i += used;
                 }
                 49 => self.bg = C_DEFAULT,
+                53 => self.overline = true,
+                55 => self.overline = false,
+                58 => {
+                    let (color, used) = parse_extended_color(&slices, i);
+                    self.ul_color = color.unwrap_or(0);
+                    i += used;
+                }
+                59 => self.ul_color = 0,
                 90..=97 => self.fg = color_indexed((code - 90 + 8) as u8),
                 100..=107 => self.bg = color_indexed((code - 100 + 8) as u8),
                 _ => {}
@@ -1437,63 +2330,256 @@ impl Terminal {
 
     // ---- CSI ----
 
+    fn private_mode_enabled(&self, mode: u16) -> bool {
+        match mode {
+            1 => self.app_cursor,
+            6 => self.main.origin,
+            5 => self.reverse_video,
+            7 => self.main.autowrap,
+            12 => self.blink_enabled,
+            25 => self.cursor_visible,
+            47 | 1047 => self.alt_active,
+            66 => self.app_keypad,
+            67 => self.backspace_bs,
+            45 => self.reverse_wrap,
+            69 => self.left_right_margin,
+            9 | 1000 => self.mouse_mode & 1 != 0,
+            1002 => self.mouse_mode & 2 != 0,
+            1003 => self.mouse_mode & 4 != 0,
+            1004 => self.focus_report,
+            1005 => self.mouse_utf8,
+            1006 => self.mouse_sgr,
+            1015 => self.mouse_urxvt,
+            1007 => self.alternate_scroll,
+            1016 => self.mouse_pixels,
+            2004 => self.bracketed_paste,
+            2026 => self.sync_output,
+            _ => false,
+        }
+    }
+
+    fn apply_private_mode(&mut self, mode: u16, enable: bool) {
+        match mode {
+            1 => self.app_cursor = enable,
+            6 => {
+                let s = self.screen_mut();
+                s.origin = enable;
+                s.cx = 0;
+                s.cy = if enable { s.scroll_top } else { 0 };
+                s.wrap_pending = false;
+            }
+            5 => self.reverse_video = enable,
+            7 => self.screen_mut().autowrap = enable,
+            25 => self.cursor_visible = enable,
+            47 | 1047 => {
+                if enable {
+                    self.enter_alt(false, mode == 1047);
+                } else {
+                    self.leave_alt(false);
+                }
+            }
+            1048 => {
+                if enable {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
+            1049 => {
+                if enable {
+                    self.enter_alt(true, true);
+                } else {
+                    self.leave_alt(true);
+                }
+            }
+            12 => self.blink_enabled = enable,
+            66 => self.app_keypad = enable,
+            67 => self.backspace_bs = enable,
+            45 => self.reverse_wrap = enable,
+            69 => {
+                self.left_right_margin = enable;
+                let cols = self.cols();
+                let s = self.screen_mut();
+                if enable {
+                    s.margin_left = 0;
+                    s.margin_right = cols - 1;
+                } else {
+                    s.margin_left = 0;
+                    s.margin_right = cols - 1;
+                    s.cx = s.cx.min(cols - 1);
+                }
+            }
+            1004 => self.focus_report = enable,
+            2004 => self.bracketed_paste = enable,
+            2026 => self.sync_output = enable,
+            1005 => self.mouse_utf8 = enable,
+            1015 => self.mouse_urxvt = enable,
+            1007 => self.alternate_scroll = enable,
+            1016 => self.mouse_pixels = enable,
+            9 | 1000 => set_flag(&mut self.mouse_mode, 1, enable),
+            1002 => set_flag(&mut self.mouse_mode, 2, enable),
+            1003 => set_flag(&mut self.mouse_mode, 4, enable),
+            1006 => self.mouse_sgr = enable,
+            _ => {}
+        }
+    }
+
     fn mode(&mut self, params: &Params, private: bool, enable: bool) {
         if !private {
             for p in params.iter() {
-                if p[0] == 4 {
-                    self.screen_mut().insert = enable;
+                match p[0] {
+                    4 => self.screen_mut().insert = enable,
+                    20 => self.newline_mode = enable,
+                    _ => {}
                 }
             }
             return;
         }
         for p in params.iter() {
-            match p[0] {
-                1 => self.app_cursor = enable,
-                6 => {
-                    let s = self.screen_mut();
-                    s.origin = enable;
-                    s.cx = 0;
-                    s.cy = if enable { s.scroll_top } else { 0 };
-                    s.wrap_pending = false;
-                }
-                7 => self.screen_mut().autowrap = enable,
-                25 => self.cursor_visible = enable,
-                47 | 1047 => {
-                    if enable {
-                        self.enter_alt(false, p[0] == 1047);
-                    } else {
-                        self.leave_alt(false);
-                    }
-                }
-                1048 => {
-                    if enable {
-                        self.save_cursor();
-                    } else {
-                        self.restore_cursor();
-                    }
-                }
-                1049 => {
-                    if enable {
-                        self.enter_alt(true, true);
-                    } else {
-                        self.leave_alt(true);
-                    }
-                }
-                12 => {
-                    self.blink_enabled = enable;
-                }
-                1004 => self.focus_report = enable,
-                2004 => self.bracketed_paste = enable,
-                2026 => self.sync_output = enable,
-                1005 => self.mouse_utf8 = enable,
-                1015 => self.mouse_urxvt = enable,
-                1016 => self.mouse_pixels = enable,
-                9 | 1000 => set_flag(&mut self.mouse_mode, 1, enable),
-                1002 => set_flag(&mut self.mouse_mode, 2, enable),
-                1003 => set_flag(&mut self.mouse_mode, 4, enable),
-                1006 => self.mouse_sgr = enable,
-                _ => {}
+            self.apply_private_mode(p[0], enable);
+        }
+    }
+
+    fn xtsave(&mut self, params: &Params) {
+        for p in params.iter() {
+            let mode = p[0];
+            if self.decrqm_status(true, mode) != 0 {
+                let on = self.private_mode_enabled(mode);
+                self.saved_modes.retain(|(m, _)| *m != mode);
+                self.saved_modes.push((mode, on));
             }
+        }
+    }
+
+    fn xtrestore(&mut self, params: &Params) {
+        let requested: Vec<u16> = params.iter().map(|p| p[0]).collect();
+        let to_apply: Vec<(u16, bool)> = if requested.is_empty() {
+            self.saved_modes.clone()
+        } else {
+            requested
+                .iter()
+                .filter_map(|m| self.saved_modes.iter().rev().find(|(sm, _)| sm == m).copied())
+                .collect()
+        };
+        for (mode, on) in to_apply {
+            if self.decrqm_status(true, mode) != 0 {
+                self.apply_private_mode(mode, on);
+            }
+        }
+    }
+
+    fn rect_erase(&mut self, t: usize, l: usize, b: usize, r: usize) {
+        let bg = self.bg;
+        let cols = self.cols();
+        let s = self.screen_mut();
+        for y in t..=b {
+            s.clear_wide_at(y, l, bg);
+            s.clear_wide_at(y, r, bg);
+            for x in l..=r {
+                s.cells[y * cols + x] = Cell::blank(bg);
+            }
+            s.normalize_row(y, bg);
+        }
+    }
+
+    fn rect_erase_selective(&mut self, t: usize, l: usize, b: usize, r: usize) {
+        let bg = self.bg;
+        let s = self.screen_mut();
+        for y in t..=b {
+            for x in l..=r {
+                erase_cell_selective(s, y, x, bg);
+            }
+            s.normalize_row(y, bg);
+        }
+    }
+
+    fn rect_fill(&mut self, ch: char, t: usize, l: usize, b: usize, r: usize) {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(1).clamp(1, 2);
+        let attrs = self.attrs;
+        let fg = self.fg;
+        let bg = self.bg;
+        let link = self.current_link;
+        let ul = self.cell_ul();
+        let cols = self.cols();
+        let s = self.screen_mut();
+        for y in t..=b {
+            s.clear_wide_at(y, l, bg);
+            s.clear_wide_at(y, r, bg);
+            let mut x = l;
+            while x <= r {
+                let i = y * cols + x;
+                if w == 2 {
+                    if x < r {
+                        s.cells[i] = Cell {
+                            ch_attrs: ch as u32 | attrs | A_WIDE,
+                            fg,
+                            bg,
+                            link,
+                            cluster: 0,
+                            ul_color: ul,
+                        };
+                        s.cells[i + 1] = Cell {
+                            ch_attrs: A_WIDECONT | (b' ' as u32) | attrs,
+                            fg,
+                            bg,
+                            link,
+                            cluster: 0,
+                            ul_color: 0,
+                        };
+                        x += 2;
+                        continue;
+                    }
+                    s.cells[i] = Cell::blank(bg);
+                } else {
+                    s.cells[i] = Cell {
+                        ch_attrs: ch as u32 | attrs,
+                        fg,
+                        bg,
+                        link,
+                        cluster: 0,
+                        ul_color: ul,
+                    };
+                }
+                x += 1;
+            }
+            s.normalize_row(y, bg);
+        }
+    }
+
+    fn rect_copy(&mut self, src: (usize, usize, usize, usize), dst_top: usize, dst_left: usize) {
+        let rows = self.rows();
+        let cols = self.cols();
+        if dst_top >= rows || dst_left >= cols {
+            return;
+        }
+        let (t, l, b, r) = src;
+        let dh = b - t + 1;
+        let dw = r - l + 1;
+        let mut snap = Vec::with_capacity(dh * dw);
+        {
+            let s = self.screen();
+            for y in t..=b {
+                snap.extend_from_slice(&s.row(y)[l..=r]);
+            }
+        }
+        let bg = self.bg;
+        let s = self.screen_mut();
+        for sy in 0..dh {
+            let dy = dst_top + sy;
+            if dy >= rows {
+                break;
+            }
+            let end_x = (dst_left + dw - 1).min(cols - 1);
+            s.clear_wide_at(dy, dst_left, bg);
+            s.clear_wide_at(dy, end_x, bg);
+            for sx in 0..dw {
+                let dx = dst_left + sx;
+                if dx >= cols {
+                    break;
+                }
+                s.cells[dy * cols + dx] = snap[sy * dw + sx];
+            }
+            s.normalize_row(dy, bg);
         }
     }
 
@@ -1526,10 +2612,100 @@ impl Terminal {
         };
         let rows = self.rows();
         let cols = self.cols();
+        if intermediates == b"$" {
+            match action {
+                'z' | '{' => {
+                    let args = (
+                        pval(&slices, 0, 1),
+                        pval(&slices, 1, 1),
+                        pval(&slices, 2, rows),
+                        pval(&slices, 3, cols),
+                    );
+                    if let Some((t, l, b, r)) = rect_bounds(rows, cols, args.0, args.1, args.2, args.3) {
+                        if action == 'z' {
+                            self.rect_erase(t, l, b, r);
+                        } else {
+                            self.rect_erase_selective(t, l, b, r);
+                        }
+                    }
+                    return;
+                }
+                'x' => {
+                    let ch = char::from_u32(pval(&slices, 0, b' ' as usize) as u32).unwrap_or(' ');
+                    let args = (
+                        pval(&slices, 1, 1),
+                        pval(&slices, 2, 1),
+                        pval(&slices, 3, rows),
+                        pval(&slices, 4, cols),
+                    );
+                    if let Some((t, l, b, r)) = rect_bounds(rows, cols, args.0, args.1, args.2, args.3) {
+                        self.rect_fill(ch, t, l, b, r);
+                    }
+                    return;
+                }
+                'v' => {
+                    let args = (
+                        pval(&slices, 0, 1),
+                        pval(&slices, 1, 1),
+                        pval(&slices, 2, rows),
+                        pval(&slices, 3, cols),
+                    );
+                    if let Some(src) = rect_bounds(rows, cols, args.0, args.1, args.2, args.3) {
+                        let dst_top = pval(&slices, 6, 1);
+                        let dst_left = pval(&slices, 7, 1);
+                        self.rect_copy(src, dst_top - 1, dst_left - 1);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if intermediates == b"*" && action == 'y' {
+            // DECRQCRA: checksum rectangular area.
+            let id = slices.first().and_then(|sl| sl.first()).copied().unwrap_or(0);
+            let args = (
+                pval(&slices, 2, 1),
+                pval(&slices, 3, 1),
+                pval(&slices, 4, rows),
+                pval(&slices, 5, cols),
+            );
+            if let Some((t, l, b, r)) = rect_bounds(rows, cols, args.0, args.1, args.2, args.3) {
+                let mut sum: u32 = 0;
+                let s = self.screen();
+                for y in t..=b {
+                    for x in l..=r {
+                        sum = sum.wrapping_add(s.cells[y * cols + x].ch() as u32);
+                    }
+                }
+                let reply = format!("\x1bP{}!~{:04X}\x1b\\", id, sum & 0xFFFF);
+                self.replies.extend_from_slice(reply.as_bytes());
+            }
+            return;
+        }
+        if action == 'q' && intermediates == b"\"" {
+            // DECSCA: select character protection attribute.
+            let v = slices.first().and_then(|sl| sl.first()).copied().unwrap_or(0);
+            self.protected = v == 1;
+            return;
+        }
+        if action == 'q' && intermediates == b">" {
+            let reply = format!("\x1bP>|vesper {}\x1b\\", env!("CARGO_PKG_VERSION"));
+            self.replies.extend_from_slice(reply.as_bytes());
+            return;
+        }
         if action == 'q' && intermediates == b" " {
             let style = n(0, 0) as u8;
             self.cursor_style = if style <= 6 { style } else { 0 };
             return;
+        }
+        if action == 'm' && intermediates == b"?" {
+            // XTQMODKEYS: query the current modifyOtherKeys setting.
+            let code = slices.first().and_then(|s| s.first()).copied().unwrap_or(0);
+            if code == 4 {
+                let reply = format!("\x1b[>4;{}m", self.modify_other_keys);
+                self.replies.extend_from_slice(reply.as_bytes());
+                return;
+            }
         }
         if action == 'm' && intermediates == b">" {
             // xterm modifyOtherKeys: CSI > 4 ; 2 m enables format 2.
@@ -1593,30 +2769,38 @@ impl Terminal {
                 s.wrap_pending = false;
             }
             'C' | 'a' => {
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
-                s.cx = (s.cx + count(0)).min(cols - 1);
+                let max_x = if margins && s.cx <= s.margin_right { s.margin_right } else { cols - 1 };
+                s.cx = (s.cx + count(0)).min(max_x);
                 s.wrap_pending = false;
             }
             'D' => {
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
-                s.cx = s.cx.saturating_sub(count(0));
+                let min_x = if margins && s.cx <= s.margin_right { s.margin_left } else { 0 };
+                s.cx = s.cx.saturating_sub(count(0)).max(min_x);
                 s.wrap_pending = false;
             }
             'E' => {
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
                 s.cy = (s.cy + count(0)).min(rows - 1);
-                s.cx = 0;
+                s.cx = if margins { s.margin_left } else { 0 };
                 s.wrap_pending = false;
             }
             'F' => {
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
                 s.cy = s.cy.saturating_sub(count(0));
-                s.cx = 0;
+                s.cx = if margins { s.margin_left } else { 0 };
                 s.wrap_pending = false;
             }
             'G' | '`' => {
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
-                s.cx = (n(0, 1) - 1).min(cols - 1);
+                let col = (n(0, 1) - 1).min(cols - 1);
+                s.cx = if margins { col.clamp(s.margin_left, s.margin_right) } else { col };
                 s.wrap_pending = false;
             }
             'd' => {
@@ -1626,12 +2810,22 @@ impl Terminal {
                 s.wrap_pending = false;
             }
             'H' | 'f' => {
-                let base = if self.screen().origin { self.screen().scroll_top } else { 0 };
+                let margins = self.left_right_margin;
+                let origin = self.screen().origin;
+                let base = if origin { self.screen().scroll_top } else { 0 };
                 let r = n(0, 1) - 1;
                 let c = n(1, 1) - 1;
                 let s = self.screen_mut();
                 s.cy = (base + r).min(rows - 1);
-                s.cx = c.min(cols - 1);
+                s.cx = if margins {
+                    if origin {
+                        (s.margin_left + c).min(s.margin_right)
+                    } else {
+                        c.min(cols - 1).clamp(s.margin_left, s.margin_right)
+                    }
+                } else {
+                    c.min(cols - 1)
+                };
                 s.wrap_pending = false;
             }
             'J' => {
@@ -1640,25 +2834,40 @@ impl Terminal {
                 let bg = self.bg;
                 match mode {
                     0 => {
-                        // cursor to end
                         let s = self.screen_mut();
                         for x in cx..cols {
-                            let i = s.idx(x, cy);
-                            s.cells[i] = Cell::blank(bg);
+                            erase_cell_selective(s, cy, x, bg);
                         }
                         s.normalize_row(cy, bg);
-                        self.erase_rows(cy + 1, rows);
+                        for y in cy + 1..rows {
+                            for x in 0..cols {
+                                erase_cell_selective(s, y, x, bg);
+                            }
+                            s.normalize_row(y, bg);
+                        }
                     }
                     1 => {
-                        self.erase_rows(0, cy);
                         let s = self.screen_mut();
+                        for y in 0..cy {
+                            for x in 0..cols {
+                                erase_cell_selective(s, y, x, bg);
+                            }
+                            s.normalize_row(y, bg);
+                        }
                         for x in 0..=cx.min(cols - 1) {
-                            let i = s.idx(x, cy);
-                            s.cells[i] = Cell::blank(bg);
+                            erase_cell_selective(s, cy, x, bg);
                         }
                         s.normalize_row(cy, bg);
                     }
-                    2 => self.erase_rows(0, rows),
+                    2 => {
+                        let s = self.screen_mut();
+                        for y in 0..rows {
+                            for x in 0..cols {
+                                erase_cell_selective(s, y, x, bg);
+                            }
+                            s.normalize_row(y, bg);
+                        }
+                    }
                     3 => self.clear_scrollback(),
                     _ => {}
                 }
@@ -1667,20 +2876,29 @@ impl Terminal {
                 let mode = n(0, 0);
                 let (cx, cy) = self.cursor();
                 let bg = self.bg;
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
-                let start = cy * cols;
+                let (start, end) = if margins {
+                    (s.margin_left, s.margin_right)
+                } else {
+                    (0, cols - 1)
+                };
                 match mode {
                     0 => {
-                        for x in cx..cols {
-                            s.cells[start + x] = Cell::blank(bg);
+                        for x in cx..=end {
+                            erase_cell_selective(s, cy, x, bg);
                         }
                     }
                     1 => {
-                        for x in 0..=cx {
-                            s.cells[start + x] = Cell::blank(bg);
+                        for x in start..=cx {
+                            erase_cell_selective(s, cy, x, bg);
                         }
                     }
-                    2 => s.clear_row(cy, bg),
+                    2 => {
+                        for x in start..=end {
+                            erase_cell_selective(s, cy, x, bg);
+                        }
+                    }
                     _ => {}
                 }
                 s.normalize_row(cy, bg);
@@ -1724,32 +2942,34 @@ impl Terminal {
                 }
             }
             'P' => {
-                let cnt = count(0).min(cols);
                 let (cx, cy) = self.cursor();
                 let bg = self.bg;
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
                 let start = cy * cols;
-                let tail = cols - cx;
-                let cnt = cnt.min(tail);
+                let region_end = if margins && cx >= s.margin_left && cx <= s.margin_right { s.margin_right + 1 } else { cols };
+                let tail = region_end - cx;
+                let cnt = count(0).min(tail);
                 if cnt < tail {
-                    s.cells.copy_within(start + cx + cnt..start + cols, start + cx);
+                    s.cells.copy_within(start + cx + cnt..start + region_end, start + cx);
                 }
-                for x in (cols - cnt)..cols {
+                for x in (region_end - cnt)..region_end {
                     s.cells[start + x] = Cell::blank(bg);
                 }
                 s.normalize_row(cy, bg);
                 s.wrap_pending = false;
             }
             '@' => {
-                let cnt = count(0).min(cols);
                 let (cx, cy) = self.cursor();
                 let bg = self.bg;
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
                 let start = cy * cols;
-                let tail = cols - cx;
-                let cnt = cnt.min(tail);
+                let region_end = if margins && cx >= s.margin_left && cx <= s.margin_right { s.margin_right + 1 } else { cols };
+                let tail = region_end - cx;
+                let cnt = count(0).min(tail);
                 if cnt < tail {
-                    s.cells.copy_within(start + cx..start + cols - cnt, start + cx + cnt);
+                    s.cells.copy_within(start + cx..start + region_end - cnt, start + cx + cnt);
                 }
                 for x in cx..cx + cnt {
                     s.cells[start + x] = Cell::blank(bg);
@@ -1761,22 +2981,26 @@ impl Terminal {
                 let cnt = count(0);
                 let (cx, cy) = self.cursor();
                 let bg = self.bg;
+                let margins = self.left_right_margin;
                 let s = self.screen_mut();
                 let start = cy * cols;
-                for x in cx..(cx + cnt).min(cols) {
+                let max_end = if margins && cx >= s.margin_left && cx <= s.margin_right { s.margin_right + 1 } else { cols };
+                for x in cx..(cx + cnt).min(max_end) {
                     s.cells[start + x] = Cell::blank(bg);
                 }
                 s.normalize_row(cy, bg);
             }
             'Z' => {
-                // Cursor backward tab.
-                let s = self.screen_mut();
+                // Cursor backward tab using custom stops.
+                let mut cx = self.screen().cx;
                 for _ in 0..count(0) {
-                    if s.cx == 0 {
+                    if cx == 0 {
                         break;
                     }
-                    s.cx = (s.cx - 1) / 8 * 8;
+                    cx = prev_tabstop(&self.tabstops, cx - 1);
                 }
+                let s = self.screen_mut();
+                s.cx = cx;
                 s.wrap_pending = false;
             }
             'I' => {
@@ -1786,7 +3010,7 @@ impl Terminal {
             }
             'S' => self.scroll_up_region_only(count(0)),
             'T' => self.scroll_down_region_only(count(0)),
-            'r' => {
+            'r' if intermediates.is_empty() => {
                 let top = n(0, 1) - 1;
                 let bottom = n(1, rows) - 1;
                 if top < bottom && bottom < rows {
@@ -1799,7 +3023,17 @@ impl Terminal {
                     s.wrap_pending = false;
                 }
             }
-            's' if intermediates.is_empty() => self.save_cursor(),
+            's' if intermediates.is_empty() => {
+                if self.left_right_margin {
+                    let margins = self.left_right_margin;
+                    let (l, r) = if margins { (n(0, 1), n(1, cols)) } else { (1, cols) };
+                    self.set_left_right_margins(l, r);
+                } else {
+                    self.save_cursor();
+                }
+            }
+            's' if private => self.xtsave(params),
+            'r' if private => self.xtrestore(params),
             'u' if intermediates.is_empty() => self.restore_cursor(),
             'm' if intermediates.is_empty() => self.sgr(params),
             'h' => self.mode(params, private, true),
@@ -1867,10 +3101,90 @@ impl Terminal {
                         );
                         self.replies.extend_from_slice(reply.as_bytes());
                     }
+                    15 => {
+                        let reply = format!(
+                            "\x1b[5;{};{}t",
+                            rows * self.cell_h_px as usize,
+                            cols * self.cell_w_px as usize
+                        );
+                        self.replies.extend_from_slice(reply.as_bytes());
+                    }
+                    16 => {
+                        let reply = format!("\x1b[6;{};{}t", self.cell_h_px, self.cell_w_px);
+                        self.replies.extend_from_slice(reply.as_bytes());
+                    }
+                    19 => {
+                        let reply = format!("\x1b[9;{};{}t", rows, cols);
+                        self.replies.extend_from_slice(reply.as_bytes());
+                    }
+                    20 => {
+                        let reply = format!("\x1b]L{}\x1b\\", self.title);
+                        self.replies.extend_from_slice(reply.as_bytes());
+                    }
+                    21 => {
+                        let reply = format!("\x1b]l{}\x1b\\", self.title);
+                        self.replies.extend_from_slice(reply.as_bytes());
+                    }
+                    22 => {
+                        if self.title_stack.len() >= 10 {
+                            self.title_stack.remove(0);
+                        }
+                        self.title_stack.push(self.title.clone());
+                    }
+                    23 => {
+                        if let Some(prev) = self.title_stack.pop() {
+                            self.title = prev;
+                        }
+                    }
                     _ => {}
                 }
             }
-            'g' | 'q' | 't' | 'p' | '!' | '~' => {}
+            'p' if intermediates == b"!" => {
+                // DECSTR soft reset.
+                self.sgr_reset();
+                self.fg = C_DEFAULT;
+                self.bg = C_DEFAULT;
+                self.app_cursor = false;
+                self.app_keypad = false;
+                self.newline_mode = false;
+                self.backspace_bs = false;
+                self.protected = false;
+                self.pointer_shape = PointerShape::Default;
+                self.charsets = [0; 4];
+                self.gl = 0;
+                self.single_shift = None;
+                self.modify_other_keys = 0;
+                self.reverse_video = false;
+                self.reverse_wrap = false;
+                self.alternate_scroll = true;
+                self.left_right_margin = false;
+                self.tabstops = default_tabstops(cols);
+                let s = self.screen_mut();
+                s.insert = false;
+                s.origin = false;
+                s.autowrap = true;
+                s.scroll_top = 0;
+                s.scroll_bottom = rows.saturating_sub(1);
+                s.margin_left = 0;
+                s.margin_right = cols - 1;
+                s.cx = 0;
+                s.cy = 0;
+                s.wrap_pending = false;
+            }
+            'g' if intermediates.is_empty() => {
+                let mode = slices.first().and_then(|sl| sl.first()).copied().unwrap_or(0);
+                match mode {
+                    0 => {
+                        let cx = self.screen().cx;
+                        if cx < self.tabstops.len() {
+                            self.tabstops[cx] = false;
+                        }
+                    }
+                    3 => self.tabstops.fill(false),
+                    _ => {}
+                }
+            }
+            'q' | 't' | 'p' | '!' | '~' => {}
             _ => {}
         }
     }
@@ -1878,33 +3192,17 @@ impl Terminal {
     fn decrqm_status(&self, private: bool, mode: u16) -> u8 {
         if private {
             match mode {
-                1 => return if self.app_cursor { 1 } else { 2 },
-                6 => return if self.main.origin { 1 } else { 2 },
-                7 => return if self.main.autowrap { 1 } else { 2 },
-                12 => return if self.blink_enabled { 1 } else { 2 },
-                25 => return if self.cursor_visible { 1 } else { 2 },
-                47 | 1047 => return if self.alt_active { 1 } else { 2 },
                 1048 | 1049 => return 2,
-                9 | 1000 | 1002 | 1003 => {
-                    let bit = match mode {
-                        1002 => 2,
-                        1003 => 4,
-                        _ => 1,
-                    };
-                    return if self.mouse_mode & bit != 0 { 1 } else { 2 };
+                1 | 5 | 6 | 7 | 12 | 25 | 45 | 47 | 66 | 67 | 69 | 1047 | 9 | 1000 | 1002
+                | 1003 | 1004 | 1005 | 1006 | 1007 | 1015 | 1016 | 2004 | 2026 => {
+                    return if self.private_mode_enabled(mode) { 1 } else { 2 };
                 }
-                1004 => return if self.focus_report { 1 } else { 2 },
-                1005 => return if self.mouse_utf8 { 1 } else { 2 },
-                1006 => return if self.mouse_sgr { 1 } else { 2 },
-                1015 => return if self.mouse_urxvt { 1 } else { 2 },
-                1016 => return if self.mouse_pixels { 1 } else { 2 },
-                2004 => return if self.bracketed_paste { 1 } else { 2 },
-                2026 => return if self.sync_output { 1 } else { 2 },
                 _ => return 0,
             }
         }
         match mode {
             4 => if self.main.insert { 1 } else { 2 },
+            20 => if self.newline_mode { 1 } else { 2 },
             _ => 0,
         }
     }
@@ -1966,11 +3264,11 @@ impl Terminal {
                 }
             }
             b"9" => {
-                // OSC 9;4;state[;progress] is a ConEmu/Windows Terminal progress
-                // report, not a notification. Ignore it so progress bars do not
-                // spam the desktop with "4;<state>" notifications.
-                let progress = params.get(1).map(|p| *p == b"4").unwrap_or(false);
-                if !progress {
+                if params.get(1).map(|p| *p == b"4").unwrap_or(false) {
+                    let state = params.get(2).and_then(|p| String::from_utf8_lossy(p).parse::<u8>().ok()).unwrap_or(0);
+                    let val = params.get(3).and_then(|p| String::from_utf8_lossy(p).parse::<u8>().ok()).unwrap_or(0).min(100);
+                    self.progress = if state == 0 { None } else { Some((state, val)) };
+                } else {
                     let body = params[1..].iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(";");
                     let body: String = body.chars().filter(|c| !c.is_control()).collect();
                     if !body.is_empty() {
@@ -1987,6 +3285,114 @@ impl Terminal {
                     self.notifications.push((clean(title), clean(body)));
                 }
             }
+            b"1337" => {
+                let joined = params[1..]
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                if let Some(rest) = joined.strip_prefix("Notify=") {
+                    let (title, body) = rest.split_once(';').unwrap_or(("vesper", rest));
+                    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+                    self.notifications.push((clean(title), clean(body)));
+                } else if joined.starts_with("SetMark") {
+                    let line = self.scrollback.len() + self.cursor().1;
+                    if self.marks.last().copied() != Some(line) {
+                        self.marks.push(line);
+                        self.marks.sort_unstable();
+                        self.marks.dedup();
+                    }
+                } else if let Some(rest) = joined.strip_prefix("SetUserVar=") {
+                    if let Some((name, b64)) = rest.split_once('=') {
+                        if let Some(raw) = base64_decode(b64) {
+                            let value = String::from_utf8_lossy(&raw);
+                            let clean_name: String = name.chars().filter(|c| !c.is_control()).collect();
+                            let clean_val: String = value.chars().filter(|c| !c.is_control()).collect();
+                            self.set_user_var(clean_name.trim(), &clean_val);
+                        }
+                    }
+                } else if let Some(rest) = joined.strip_prefix("SetBadgeFormat=") {
+                    if let Some(raw) = base64_decode(rest) {
+                        let clean: String = String::from_utf8_lossy(&raw).chars().filter(|c| !c.is_control()).collect();
+                        self.badge_format = if clean.is_empty() {
+                            None
+                        } else {
+                            Some(clean.chars().take(256).collect())
+                        };
+                    }
+                } else if let Some(pos) = joined.find("File=") {
+                    let rest = &joined[pos + 5..];
+                    if let Some(colon) = rest.rfind(':') {
+                        let args = &rest[..colon];
+                        let payload = &rest[colon + 1..];
+                        if let Some(bytes) = base64_decode(payload) {
+                            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                if let Some((w, h)) = decoded_png_dims(&bytes) {
+                                    let arg_val = |key: &str| -> Option<&str> {
+                                        args.split(';').find_map(|a| a.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+                                    };
+                                    let dim = |key: &str, total: usize, px: usize, cell_px: usize| -> Option<usize> {
+                                        let v = arg_val(key)?;
+                                        if v.ends_with('%') {
+                                            let p: f32 = v.trim_end_matches('%').parse().ok()?;
+                                            Some(((total as f32 * p / 100.0).round() as usize).max(1))
+                                        } else if let Some(pxv) = v.strip_suffix("px") {
+                                            let n: usize = pxv.parse().ok()?;
+                                            Some((n / cell_px.max(1)).max(1))
+                                        } else if v == "auto" || v.is_empty() {
+                                            None
+                                        } else {
+                                            let n: usize = v.parse().ok()?;
+                                            let _ = px;
+                                            Some((n / cell_px.max(1)).max(1))
+                                        }
+                                    };
+                                    let cols = dim("width", self.cols(), w, self.cell_w_px as usize).unwrap_or((w / 8).max(1));
+                                    let rows = dim("height", self.rows(), h, self.cell_h_px as usize).unwrap_or((h / 16).max(1));
+                                    let data_id = self.image_data.len() as u32 + 1;
+                                    let id = self.image_next_id;
+                                    self.image_next_id += 1;
+                                    self.image_data.push(bytes);
+                                    let line = self.scrollback.len() + self.cursor().1;
+                                    let col = self.cursor().0;
+                                    self.images.push(ImagePlacement {
+                                        id,
+                                        placement_id: 0,
+                                        data_id,
+                                        line,
+                                        col,
+                                        cell_w: cols.clamp(1, 4096),
+                                        cell_h: rows.clamp(1, 4096),
+                                        z: 0,
+                                        src_x: 0,
+                                        src_y: 0,
+                                        src_w: 0,
+                                        src_h: 0,
+                                        parent_id: 0,
+                                        parent_placement_id: 0,
+                                        rel_h: 0,
+                                        rel_v: 0,
+                                    });
+                                    self.image_revision = self.image_revision.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b"22" => {
+                match params.get(1) {
+                    Some(raw) => {
+                        let name = String::from_utf8_lossy(raw);
+                        if name.trim().is_empty() {
+                            self.pointer_shape = PointerShape::Default;
+                        } else if let Some(shape) = PointerShape::from_name(&name) {
+                            self.pointer_shape = shape;
+                        }
+                    }
+                    None => self.pointer_shape = PointerShape::Default,
+                }
+            }
             b"52" => {
                 // OSC 52 ; target ; base64 payload (or ? query)
                 let target_raw = params.get(1).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
@@ -2000,13 +3406,131 @@ impl Terminal {
                     }
                 }
             }
-            b"133" => {
-                // FinalTerm / iTerm2 shell integration prompt marks.
+            b"133" | b"633" => {
+                // FinalTerm / iTerm2 shell integration prompt marks with optional
+                // key=value metadata (aid, cmdline, exit) and command extraction
+                // between B and C marks.
                 let sub = params.get(1).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
                 if let Some(kind) = sub.chars().next() {
                     if matches!(kind, 'A' | 'B' | 'C' | 'D') && !self.alt_active {
-                        let line = self.scrollback.len() + self.cursor().1;
-                        self.prompt_marks.push(PromptMark { line, kind });
+                        let mut exit_code: Option<i32> = None;
+                        let mut cmdline: Option<String> = None;
+                        let mut aid: Option<u32> = None;
+                        let mut cwd: Option<String> = None;
+                        let mut user: Option<String> = None;
+                        let mut host: Option<String> = None;
+                        for p in params.iter().skip(2) {
+                            let text = String::from_utf8_lossy(p);
+                            for tok in text.split(';') {
+                                let tok = tok.trim();
+                                if tok.is_empty() {
+                                    continue;
+                                }
+                                if let Some((k, v)) = tok.split_once('=') {
+                                    let val = v.trim();
+                                    match k.trim().to_ascii_lowercase().as_str() {
+                                        "cmdline" | "command" | "cmd" => {
+                                            let clean: String = val.chars().filter(|c| !c.is_control()).collect();
+                                            if !clean.is_empty() {
+                                                cmdline = Some(clean);
+                                            }
+                                        }
+                                        "aid" => {
+                                            if let Ok(n) = val.parse::<u32>() {
+                                                aid = Some(n);
+                                            }
+                                        }
+                                        "exit" | "exit_code" | "status" => {
+                                            if let Ok(n) = val.parse::<i32>() {
+                                                exit_code = Some(n);
+                                            }
+                                        }
+                                        "cwd" | "dir" | "pwd" => {
+                                            let clean: String = val.chars().filter(|c| !c.is_control()).collect();
+                                            if !clean.is_empty() {
+                                                cwd = Some(crate::util::percent_decode(&clean));
+                                            }
+                                        }
+                                        "user" | "username" => {
+                                            let clean: String = val.chars().filter(|c| !c.is_control()).collect();
+                                            if !clean.is_empty() {
+                                                user = Some(clean);
+                                            }
+                                        }
+                                        "host" | "hostname" => {
+                                            let clean: String = val.chars().filter(|c| !c.is_control()).collect();
+                                            if !clean.is_empty() {
+                                                host = Some(clean);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else if kind == 'D' && exit_code.is_none() {
+                                    if let Ok(n) = tok.parse::<i32>() {
+                                        exit_code = Some(n);
+                                    }
+                                }
+                            }
+                        }
+                        let (cx, cy) = self.cursor();
+                        let line = self.scrollback.len() + cy;
+                        match kind {
+                            'A' => {
+                                self.prompt_aid = aid;
+                                self.prompt_cmd_start = None;
+                            }
+                            'B' => {
+                                self.prompt_cmd_start = Some((line, cx));
+                            }
+                            'C' | 'D' => {
+                                if cmdline.is_none() {
+                                    if let Some(start) = self.prompt_cmd_start.take() {
+                                        let end = if cx > 0 {
+                                            (line, cx - 1)
+                                        } else if line > start.0 {
+                                            let prev = line - 1;
+                                            let last = self.line_cells(prev).map(|c| c.len().saturating_sub(1)).unwrap_or(0);
+                                            (prev, last)
+                                        } else {
+                                            start
+                                        };
+                                        let text = self.extract_cells_range(start, end);
+                                        if !text.is_empty() {
+                                            cmdline = Some(text);
+                                        }
+                                    }
+                                }
+                                if kind == 'D' && cmdline.is_none() {
+                                    cmdline = self.last_cmdline.clone();
+                                }
+                                if kind == 'C' {
+                                    if let Some(c) = &cmdline {
+                                        if !c.is_empty() {
+                                            self.last_cmdline = Some(c.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        let mark_aid = aid.or(self.prompt_aid);
+                        if kind == 'D' {
+                            self.prompt_aid = None;
+                        }
+                        if cwd.is_none() {
+                            cwd = self.cwd.clone();
+                        }
+                        self.prompt_marks.push(PromptMark {
+                            line,
+                            kind,
+                            exit_code,
+                            cmdline,
+                            aid: mark_aid,
+                            cwd,
+                            user,
+                            host,
+                            ts_ms: self.anim_now_ms,
+                        });
                     }
                 }
             }
@@ -2160,6 +3684,8 @@ fn resize_screen(s: &mut Screen, cols: usize, rows: usize, bg: u32) {
     s.rows = rows;
     s.scroll_top = 0;
     s.scroll_bottom = rows - 1;
+    s.margin_left = 0;
+    s.margin_right = cols.saturating_sub(1);
     s.cx = s.cx.min(cols - 1);
     s.cy = s.cy.min(rows - 1);
     if s.cx == cols - 1 {
@@ -2234,6 +3760,91 @@ fn parse_extended_color(slices: &[&[u16]], i: usize) -> (Option<u32>, usize) {
     }
 }
 
+impl Terminal {
+    fn dcs_decrqss_reply(&mut self, req: &str) {
+        let ok: Option<String> = match req.trim() {
+            "m" => Some(self.sgr_report()),
+            "r" => {
+                let s = self.screen();
+                Some(format!("{};{}r", s.scroll_top + 1, s.scroll_bottom + 1))
+            }
+            " q" => Some(format!("{} q", self.cursor_style)),
+            "\"p" => Some("64;1\"p".into()),
+            "\"q" => Some(format!("{}\"q", if self.protected { 1 } else { 0 })),
+            _ => None,
+        };
+        let reply = match ok {
+            Some(body) => format!("\x1bP1$r{}\x1b\\", body),
+            None => "\x1bP0$r\x1b\\".into(),
+        };
+        self.replies.extend_from_slice(reply.as_bytes());
+    }
+
+    fn dcs_xtgettcap_reply(&mut self, body: &str) {
+        let decode_hex = |h: &str| -> Option<String> {
+            if h.len() % 2 != 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(h.len() / 2);
+            for i in (0..h.len()).step_by(2) {
+                out.push(u8::from_str_radix(&h[i..i + 2], 16).ok()?);
+            }
+            Some(String::from_utf8(out).ok()?)
+        };
+        let encode_hex = |s: &str| -> String {
+            s.as_bytes().iter().map(|b| format!("{:02X}", b)).collect::<String>()
+        };
+        for tok in body.split(';').filter(|t| !t.is_empty()) {
+            let Some(name) = decode_hex(tok.trim()) else { continue };
+            let hexname = encode_hex(&name);
+            let value: Option<&str> = match name.to_ascii_lowercase().as_str() {
+                "tn" => Some("vesper"),
+                "co" | "colors" => Some("256"),
+                "rgb" => Some("8/8/8"),
+                "cup" => Some("\x1b[%i;%jH"),
+                "setaf" => Some("\x1b[38;5;%p1%dm"),
+                "setab" => Some("\x1b[48;5;%p1%dm"),
+                "kbs" => Some("\x7f"),
+                "bel" => Some("\x07"),
+                "smkx" => Some("\x1b[?1h\x1b="),
+                "rmkx" => Some("\x1b[?1l\x1b>"),
+                _ => None,
+            };
+            let reply = match value {
+                Some(v) => format!("\x1bP1+r{hexname}={}\x1b\\", encode_hex(v)),
+                None => format!("\x1bP0+r{hexname}\x1b\\"),
+            };
+            self.replies.extend_from_slice(reply.as_bytes());
+        }
+    }
+
+    fn sgr_report(&self) -> String {
+        let mut parts = vec!["0".to_string()];
+        if self.attrs & A_BOLD != 0 { parts.push("1".into()); }
+        if self.attrs & A_DIM != 0 { parts.push("2".into()); }
+        if self.attrs & A_ITALIC != 0 { parts.push("3".into()); }
+        if self.attrs & A_UNDERLINE != 0 {
+            if self.underline_style > 1 { parts.push(format!("4:{}", self.underline_style)); } else { parts.push("4".into()); }
+        }
+        if self.attrs & A_BLINK != 0 { parts.push("5".into()); }
+        if self.attrs & A_REVERSE != 0 { parts.push("7".into()); }
+        if self.attrs & A_HIDDEN != 0 { parts.push("8".into()); }
+        if self.attrs & A_STRIKE != 0 { parts.push("9".into()); }
+        if self.overline { parts.push("53".into()); }
+        let push_color = |parts: &mut Vec<String>, code: u32, c: u32| {
+            match c & C_KIND_MASK {
+                C_RGB => parts.push(format!("{};2;{};{};{}", code, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff)),
+                C_INDEXED => parts.push(format!("{};5;{}", code, c & 0xff)),
+                _ => {}
+            }
+        };
+        push_color(&mut parts, 38, self.fg);
+        push_color(&mut parts, 48, self.bg);
+        format!("{}m", parts.join(";"))
+    }
+
+}
+
 impl Perform for Terminal {
     fn print(&mut self, c: char) {
         self.puts(c);
@@ -2246,6 +3857,8 @@ impl Perform for Terminal {
             0x09 => self.tab(),
             0x0A..=0x0C => self.linefeed(),
             0x0D => self.carriage_return(),
+            0x0E => self.gl = 1,
+            0x0F => self.gl = 0,
             _ => {}
         }
     }
@@ -2261,10 +3874,41 @@ impl Perform for Terminal {
         if ignore {
             return;
         }
+        if intermediates == b"#" && byte == b'8' {
+            // DECALN: fill the screen with 'E' and home the cursor.
+            let bg = self.bg;
+            let s = self.screen_mut();
+            for cell in s.cells.iter_mut() {
+                *cell = Cell { ch_attrs: 'E' as u32, fg: C_DEFAULT, bg, link: 0, cluster: 0, ul_color: 0 };
+            }
+            s.cx = 0;
+            s.cy = 0;
+            s.wrap_pending = false;
+            return;
+        }
+        if let Some(g) = match intermediates {
+            b"(" => Some(0usize),
+            b")" => Some(1),
+            b"*" => Some(2),
+            b"+" => Some(3),
+            _ => None,
+        } {
+            match byte {
+                b'B' => self.charsets[g] = 0,
+                b'0' => self.charsets[g] = 1,
+                b'A' => self.charsets[g] = 2,
+                _ => {}
+            }
+            return;
+        }
         if !intermediates.is_empty() {
             return;
         }
         match byte {
+            b'N' => self.single_shift = Some(2),
+            b'O' => self.single_shift = Some(3),
+            b'n' => self.gl = 2,
+            b'o' => self.gl = 3,
             b'7' => self.save_cursor(),
             b'8' => self.restore_cursor(),
             b'D' => self.linefeed(),
@@ -2272,6 +3916,7 @@ impl Perform for Terminal {
                 self.carriage_return();
                 self.linefeed();
             }
+            b'H' => self.set_tabstop(),
             b'M' => self.reverse_index(),
             b'c' => self.reset(),
             b'=' => self.app_keypad = true,
@@ -2286,9 +3931,13 @@ impl Perform for Terminal {
 
     fn hook(&mut self, _params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
         // DCS W : vesper PNG upload/place commands (base64 body).
-        // DCS w : kitty graphics-compatible PNG/raw passthrough (very small subset).
+        // DCS q : sixel/sixel passthrough; DCS $ q : DECRQSS subset.
         self.graphics_capture.clear();
-        if intermediates.is_empty() {
+        if intermediates == b"$" && action == 'q' {
+            self.dcs_kind = b'R';
+        } else if intermediates == b"+" && action == 'q' {
+            self.dcs_kind = b'T';
+        } else if intermediates.is_empty() {
             self.dcs_kind = match action {
                 'W' => b'W',
                 'q' => b'S',
@@ -2314,6 +3963,14 @@ impl Perform for Terminal {
         }
         let body = String::from_utf8_lossy(&self.graphics_capture).into_owned();
         self.graphics_capture.clear();
+        if kind == b'R' {
+            self.dcs_decrqss_reply(&body);
+            return;
+        }
+        if kind == b'T' {
+            self.dcs_xtgettcap_reply(&body);
+            return;
+        }
         if kind == b'S' {
             if let Some(bytes) = decode_sixel(body.as_bytes()) {
                 let (w, h) = decoded_png_dims(&bytes).unwrap_or((1, 1));
@@ -2324,12 +3981,21 @@ impl Perform for Terminal {
                 let (cx, cy) = self.cursor();
                 self.images.push(ImagePlacement {
                     id: self.image_next_id,
+                    placement_id: 0,
                     data_id,
                     line: sb + cy,
                     col: cx,
                     cell_w: (w / 8).max(1),
                     cell_h: (h / 16).max(1),
                     z: 0,
+                    src_x: 0,
+                    src_y: 0,
+                    src_w: 0,
+                    src_h: 0,
+                    parent_id: 0,
+                    parent_placement_id: 0,
+                    rel_h: 0,
+                    rel_v: 0,
                 });
                 self.image_next_id += 1;
             }
@@ -2391,12 +4057,21 @@ impl Perform for Terminal {
                 self.image_revision = self.image_revision.wrapping_add(1);
                 self.images.push(ImagePlacement {
                     id,
+                    placement_id: 0,
                     data_id,
                     line,
                     col,
                     cell_w: cw.clamp(1, 4096),
                     cell_h: ch.clamp(1, 4096),
                     z: 0,
+                    src_x: 0,
+                    src_y: 0,
+                    src_w: 0,
+                    src_h: 0,
+                    parent_id: 0,
+                    parent_placement_id: 0,
+                    rel_h: 0,
+                    rel_v: 0,
                 });
             }
             b'c' => {
@@ -2404,6 +4079,10 @@ impl Perform for Terminal {
                     self.images.clear();
                     if b == 1 {
                         self.image_data.clear();
+                        self.image_anims.clear();
+                        self.image_root_transient.clear();
+                        self.image_virtual_dims.clear();
+                        self.image_numbers.clear();
                     }
                 } else {
                     self.images.retain(|p| p.id != a);
@@ -2420,76 +4099,871 @@ impl Perform for Terminal {
 }
 
 impl Terminal {
-    fn apply_kitty_graphics(&mut self, ctrl: &str, bytes: &[u8]) {
-        if self.image_data.len() > 256 {
-            return;
+    fn kitty_palette(&self) -> [u32; 256] {
+        let mut pal = [0u32; 256];
+        for (i, slot) in pal.iter_mut().enumerate() {
+            *slot = default_palette_rgb(i);
         }
-        let mut action = 'T';
-        let mut id: u32 = 0;
-        let mut cols: usize = 0;
-        let mut rows: usize = 0;
-        let mut z: i32 = 0;
-        let mut fmt: u32 = 100;
-        for kv in ctrl.split(',') {
-            let Some((k, v)) = kv.split_once('=') else { continue };
-            match k {
-                "a" => action = v.chars().next().unwrap_or('T'),
-                "i" => id = v.parse().unwrap_or(0),
-                "c" => cols = v.parse().unwrap_or(0),
-                "r" => rows = v.parse().unwrap_or(0),
-                "z" => z = v.parse().unwrap_or(0),
-                "f" => fmt = v.parse().unwrap_or(100),
-                _ => {}
+        if self.bg_explicit {
+            pal[248] = self.query_bg;
+        }
+        if self.fg_explicit {
+            pal[249] = self.query_fg;
+            pal[255] = self.query_fg;
+        }
+        for i in 0..16 {
+            if let Some(c) = self.palette_override[i] {
+                pal[i] = c;
             }
         }
-        match action {
-            'q' => return,
-            'd' => {
-                if id == 0 {
-                    self.images.clear();
-                } else {
-                    self.images.retain(|p| p.id != id);
+        pal
+    }
+
+    fn kitty_reply(&mut self, id: u32, body: &str) {
+        let head = if id != 0 { format!("i={};", id) } else { String::new() };
+        self.replies.extend_from_slice(format!("\x1b_G{}{}\x1b\\", head, body).as_bytes());
+    }
+
+    fn kitty_query_reply(&mut self, c: &KittyCtrl) {
+        if c.quiet == 2 {
+            return;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        if c.id != 0 {
+            keys.push(format!("i={}", c.id));
+        }
+        match c.feature {
+            '\0' => {}
+            'f' => {
+                keys.push("e=f".into());
+                keys.push("r=1".into());
+                keys.push("X=1".into());
+            }
+            'a' => keys.push("e=a".into()),
+            'c' => keys.push("e=c".into()),
+            'T' => {
+                keys.push("e=T".into());
+                if c.unicode_query {
+                    keys.push("U=1".into());
+                }
+            }
+            other => {
+                self.kitty_reply(c.id, &format!("EINVAL:unsupported feature e={}", other));
+                return;
+            }
+        }
+        let ctrl = if keys.is_empty() { String::new() } else { format!("{};", keys.join(",")) };
+        self.kitty_reply(0, &format!("{}OK", ctrl));
+    }
+
+    fn kitty_anim_mut(&mut self, data_id: u32) -> Option<&mut KittyAnim> {
+        if !self.image_anims.contains_key(&data_id) {
+            let root = self.image_data.get(data_id.saturating_sub(1) as usize)?.clone();
+            if root.is_empty() {
+                return None;
+            }
+            self.image_anims.insert(data_id, KittyAnim {
+                frames: vec![root],
+                gaps: vec![0],
+                current: 0,
+                playing: false,
+                mode: 3,
+                loops_left: None,
+                start_ms: self.anim_now_ms,
+                transient: vec![self.image_root_transient.get(&data_id).copied().unwrap_or(false)],
+            });
+        }
+        self.image_anims.get_mut(&data_id)
+    }
+
+    fn upload_kitty_frame(&mut self, c: &KittyCtrl, bytes: &[u8]) {
+        if matches!(c.fmt, 8 | 16) {
+            if c.id != 0 && c.quiet != 2 {
+                self.kitty_reply(c.id, "EINVAL:Indexed formats do not support frames");
+            }
+            return;
+        }
+        let img_id = if c.id != 0 {
+            c.id
+        } else if c.image_number != 0 {
+            self.image_numbers.get(&c.image_number).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let Some(&data_id) = self.image_ids.get(&img_id) else {
+            if c.id != 0 && c.quiet != 2 {
+                self.kitty_reply(c.id, "ENOENT:Unknown image id");
+            }
+            return;
+        };
+        let payload = match kitty_resolve_payload(c, bytes) {
+            Some(v) => v,
+            None => {
+                if c.id != 0 && c.quiet != 2 {
+                    self.kitty_reply(c.id, "EBADF:Failed to read image data");
                 }
                 return;
             }
-            't' | 'T' => {}
+        };
+        let Some((png, _pw, _ph)) = kitty_image_bytes(c, &payload, &self.kitty_palette()) else {
+            if c.id != 0 && c.quiet != 2 {
+                self.kitty_reply(c.id, "EINVAL:Invalid frame data");
+            }
+            return;
+        };
+        let Some((_fw, _fh, _)) = decode_png_rgba_full(&png) else { return };
+        let root = self.image_data.get(data_id.saturating_sub(1) as usize).cloned().unwrap_or_default();
+        let Some((cw, ch, _root_rgba)) = decode_png_rgba_full(&root) else { return };
+        let existing = self.image_anims.get(&data_id);
+        let root_transient = self.image_root_transient.get(&data_id).copied().unwrap_or(false);
+        let edit_frame = if c.rows > 0 { Some(c.rows - 1) } else { None };
+        let bg_frame = if c.cols > 0 { Some(c.cols - 1) } else { None };
+        let base_transient = edit_frame
+            .or(bg_frame)
+            .map(|idx| {
+                existing
+                    .and_then(|a| a.transient.get(idx).copied())
+                    .unwrap_or_else(|| idx == 0 && root_transient)
+            })
+            .unwrap_or(false);
+        let frame_transient = c.transient || base_transient;
+        let (base_w, base_h) = if let Some(idx) = edit_frame {
+            existing
+                .and_then(|a| a.frames.get(idx))
+                .and_then(|f| decoded_png_dims(f))
+                .unwrap_or((cw, ch))
+        } else if let Some(idx) = bg_frame {
+            existing
+                .and_then(|a| a.frames.get(idx))
+                .and_then(|f| decoded_png_dims(f))
+                .unwrap_or((cw, ch))
+        } else {
+            (cw, ch)
+        };
+        let mut canvas = vec![0u8; base_w * base_h * 4];
+        let bg_source = edit_frame.or(bg_frame);
+        if let Some(idx) = bg_source {
+            if let Some(frame) = existing.and_then(|a| a.frames.get(idx)) {
+                if let Some((bw, bh, rgba)) = decode_png_rgba_full(frame) {
+                    if bw == base_w && bh == base_h {
+                        canvas = rgba;
+                    }
+                }
+            }
+        } else if c.bg_color != 0 {
+            let y = c.bg_color;
+            let r = ((y >> 24) & 0xff) as u8;
+            let g = ((y >> 16) & 0xff) as u8;
+            let b = ((y >> 8) & 0xff) as u8;
+            let a = (y & 0xff) as u8;
+            for px in canvas.chunks_exact_mut(4) {
+                px.copy_from_slice(&[r, g, b, a]);
+            }
+        }
+        let Some((pw, ph, src_rgba)) = decode_png_rgba_full(&png) else { return };
+        let ox = c.src_x.min(base_w);
+        let oy = c.src_y.min(base_h);
+        let copy_w = pw.min(base_w.saturating_sub(ox));
+        let copy_h = ph.min(base_h.saturating_sub(oy));
+        for py in 0..copy_h {
+            for px in 0..copy_w {
+                let si = (py * pw + px) * 4;
+                let di = ((oy + py) * base_w + (ox + px)) * 4;
+                let s = [src_rgba[si], src_rgba[si + 1], src_rgba[si + 2], src_rgba[si + 3]];
+                if c.replace || s[3] == 255 {
+                    canvas[di..di + 4].copy_from_slice(&s);
+                } else if s[3] > 0 {
+                    let sa = s[3] as u32;
+                    let da = canvas[di + 3] as u32;
+                    let out_a = sa + (da * (255 - sa) + 127) / 255;
+                    if out_a > 0 {
+                        for k in 0..3 {
+                            let sc = s[k] as u32;
+                            let dc = canvas[di + k] as u32;
+                            let num = sc * sa * 255 + dc * da * (255 - sa);
+                            canvas[di + k] = ((num / (255 * out_a)).min(255)) as u8;
+                        }
+                        canvas[di + 3] = out_a as u8;
+                    }
+                }
+            }
+        }
+        let out_png = encode_png_rgba(base_w, base_h, &canvas).unwrap_or(png);
+        if let Some(idx) = edit_frame {
+            if idx == 0 {
+                if let Some(slot) = self.image_data.get_mut(data_id.saturating_sub(1) as usize) {
+                    *slot = out_png.clone();
+                }
+                self.image_root_transient.insert(data_id, frame_transient);
+                if let Some(anim) = self.image_anims.get_mut(&data_id) {
+                    if let Some(f) = anim.frames.get_mut(0) {
+                        *f = out_png;
+                    }
+                    if let Some(tr) = anim.transient.get_mut(0) {
+                        *tr = frame_transient;
+                    }
+                }
+            } else if let Some(anim) = self.kitty_anim_mut(data_id) {
+                if idx < anim.frames.len() {
+                    anim.frames[idx] = out_png;
+                    if let Some(tr) = anim.transient.get_mut(idx) {
+                        *tr = frame_transient;
+                    }
+                    if c.gap != 0 {
+                        if let Some(g) = anim.gaps.get_mut(idx) {
+                            *g = c.gap;
+                        }
+                    }
+                }
+            }
+        } else if let Some(anim) = self.kitty_anim_mut(data_id) {
+            anim.frames.push(out_png);
+            anim.gaps.push(if c.gap != 0 { c.gap } else { 40 });
+            anim.transient.push(frame_transient);
+        }
+        self.image_revision = self.image_revision.wrapping_add(1);
+        if c.id != 0 && c.quiet != 2 {
+            self.kitty_reply(c.id, "OK");
+        }
+    }
+
+    fn control_kitty_animation(&mut self, c: &KittyCtrl) {
+        let Some(&data_id) = self.image_ids.get(&c.id) else {
+            if c.id != 0 && c.quiet != 2 {
+                self.kitty_reply(c.id, "ENOENT:Unknown image id");
+            }
+            return;
+        };
+        let now = self.anim_now_ms;
+        let Some(anim) = self.kitty_anim_mut(data_id) else { return };
+        if c.cols > 0 && !anim.frames.is_empty() {
+            anim.current = (c.cols - 1).min(anim.frames.len() - 1);
+            anim.start_ms = now;
+        }
+        if c.rows > 0 && c.gap != 0 {
+            if let Some(g) = anim.gaps.get_mut(c.rows - 1) {
+                *g = c.gap;
+            }
+        } else if c.gap != 0 {
+            if let Some(g) = anim.gaps.get_mut(anim.current) {
+                *g = c.gap;
+            }
+        }
+        if c.width > 0 {
+            match c.width {
+                1 => {
+                    anim.playing = false;
+                    anim.loops_left = None;
+                }
+                2 => {
+                    anim.playing = true;
+                    anim.mode = 2;
+                }
+                3 => {
+                    anim.playing = true;
+                    anim.mode = 3;
+                }
+                _ => {}
+            }
+            anim.start_ms = now;
+        }
+        if c.height > 0 {
+            anim.loops_left = match c.height {
+                0 | 1 => None,
+                n => Some((n - 1) as u32),
+            };
+        }
+        self.image_revision = self.image_revision.wrapping_add(1);
+        if c.id != 0 && c.quiet != 2 {
+            self.kitty_reply(c.id, "OK");
+        }
+    }
+
+    fn apply_kitty_graphics(&mut self, ctrl: &str, bytes: &[u8]) {
+        let mut c = KittyCtrl::parse(ctrl);
+        if c.id != 0 && c.image_number != 0 {
+            if c.id != 0 && c.quiet != 2 {
+                self.kitty_reply(c.id, "EINVAL:Cannot specify both i and I");
+            }
+            return;
+        }
+        if matches!(c.action, 'p' | 'd' | 'f' | 'a') && c.id == 0 && c.image_number != 0 {
+            if let Some(&id) = self.image_numbers.get(&c.image_number) {
+                c.id = id;
+            }
+        }
+        match c.action {
+            'q' => {
+                self.kitty_query_reply(&c);
+                return;
+            }
+            'd' => {
+                self.delete_kitty(&c);
+                return;
+            }
+            'f' => {
+                self.upload_kitty_frame(&c, bytes);
+                return;
+            }
+            'a' => {
+                self.control_kitty_animation(&c);
+                return;
+            }
+            't' | 'T' | 'p' => {}
             _ => return,
         }
-        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        if c.action == 'p' {
+            if c.unicode_query {
+                self.place_kitty_virtual_placement(&c);
+            } else {
+                self.place_kitty_existing(&c);
+            }
             return;
         }
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || fmt != 100 {
+        if bytes.len() > 16 * 1024 * 1024 {
             return;
         }
-        let Some((w, h)) = decoded_png_dims(bytes) else { return };
-        let data_id = self.image_data.len() as u32 + 1;
-        self.image_data.push(bytes.to_vec());
+        let payload = match kitty_resolve_payload(&c, bytes) {
+            Some(v) => v,
+            None => {
+                if c.id != 0 && c.quiet != 2 {
+                    self.kitty_reply(c.id, "EBADF:Failed to read image data");
+                }
+                return;
+            }
+        };
+        if payload.is_empty() || payload.len() > 16 * 1024 * 1024 {
+            if c.id != 0 && c.quiet != 2 {
+                self.kitty_reply(c.id, "EINVAL:Invalid image data");
+            }
+            return;
+        }
+        let Some((png, w, h)) = kitty_image_bytes(&c, &payload, &self.kitty_palette()) else {
+            if c.id != 0 && c.quiet != 2 {
+                self.kitty_reply(c.id, "EINVAL:Invalid image data");
+            }
+            return;
+        };
+        let mut created_number: Option<u32> = None;
+        let (img_id, existing) = if c.id != 0 {
+            let data_id = self.image_ids.get(&c.id).copied().map(|d| d as usize).filter(|&i| i > 0 && i <= self.image_data.len() && !self.image_data[i - 1].is_empty());
+            (c.id, data_id)
+        } else if c.image_number != 0 {
+            let v = self.image_next_id;
+            self.image_next_id += 1;
+            self.image_numbers.insert(c.image_number, v);
+            created_number = Some(c.image_number);
+            (v, None)
+        } else {
+            let v = self.image_next_id;
+            self.image_next_id += 1;
+            (v, None)
+        };
+        let data_id = match existing {
+            Some(idx) => {
+                self.image_data[idx - 1] = png;
+                self.image_anims.remove(&(idx as u32));
+                idx as u32
+            }
+            None => {
+                if self.image_data.len() >= 256 && !self.evict_transient_image() {
+                    return;
+                }
+                self.image_data.push(png);
+                self.image_data.len() as u32
+            }
+        };
+        self.image_root_transient.insert(data_id, c.transient);
+        self.image_ids.insert(img_id, data_id);
         self.image_revision = self.image_revision.wrapping_add(1);
-        if action == 't' {
+        if let Some(num) = created_number {
+            if c.quiet != 2 {
+                let reply = format!("\x1b_Gi={},I={};OK\x1b\\", img_id, num);
+                self.replies.extend_from_slice(reply.as_bytes());
+            }
+        } else if c.id != 0 && c.quiet != 2 {
+            self.kitty_reply(c.id, "OK");
+        }
+        if c.unicode_query {
+            self.place_kitty_virtual_for(img_id, &c, w, h);
             return;
+        }
+        if c.action == 't' {
+            return;
+        }
+        let placement_id = c.placement_id;
+        if placement_id != 0 {
+            self.images.retain(|p| !(p.id == img_id && p.placement_id == placement_id));
+        } else {
+            self.images.retain(|p| p.id != img_id);
         }
         let sb = self.scrollback.len();
         let line = sb + self.cursor().1;
         let col = self.cursor().0;
-        let img_id = if id != 0 {
-            id
-        } else {
-            let v = self.image_next_id;
-            self.image_next_id += 1;
-            v
-        };
-        self.images.retain(|p| p.id != img_id);
-        let cell_w = if cols > 0 { cols } else { (w / 8).max(1) };
-        let cell_h = if rows > 0 { rows } else { (h / 16).max(1) };
+        let (cell_w, cell_h) = kitty_cell_dims(&c, w, h);
         self.images.push(ImagePlacement {
             id: img_id,
+            placement_id,
             data_id,
             line,
             col,
-            cell_w: cell_w.clamp(1, 4096),
-            cell_h: cell_h.clamp(1, 4096),
-            z,
+            cell_w,
+            cell_h,
+            z: c.z,
+            src_x: c.src_x,
+            src_y: c.src_y,
+            src_w: c.src_w,
+            src_h: c.src_h,
+            parent_id: c.parent_id,
+            parent_placement_id: c.parent_placement_id,
+            rel_h: c.rel_h,
+            rel_v: c.rel_v,
         });
+    }
+
+    fn evict_transient_image(&mut self) -> bool {
+        let len = self.image_data.len() as u32;
+        let victim = (1..=len).find(|&d| {
+            self.image_is_transient(d) && !self.images.iter().any(|p| p.data_id == d)
+        });
+        let Some(d) = victim else { return false };
+        self.image_ids.retain(|_, &mut v| v != d);
+        self.image_anims.remove(&d);
+        self.image_root_transient.remove(&d);
+        self.image_virtual_dims.retain(|(img_id, _), _| self.image_ids.contains_key(img_id));
+        if let Some(slot) = self.image_data.get_mut(d.saturating_sub(1) as usize) {
+            slot.clear();
+        }
+        true
+    }
+
+    fn place_kitty_virtual_for(&mut self, img_id: u32, c: &KittyCtrl, w: usize, h: usize) {
+        if img_id == 0 || !self.image_ids.contains_key(&img_id) {
+            return;
+        }
+        let cols = if c.cols > 0 { c.cols } else { (w.max(1) / 8).max(1) };
+        let rows = if c.rows > 0 { c.rows } else { (h.max(1) / 16).max(1) };
+        self.image_virtual_dims.insert((img_id, c.placement_id), (cols.clamp(1, 4096), rows.clamp(1, 4096)));
+        self.image_revision = self.image_revision.wrapping_add(1);
+    }
+
+    fn place_kitty_virtual_placement(&mut self, c: &KittyCtrl) {
+        let Some(&data_id) = self.image_ids.get(&c.id) else { return };
+        let Some(data) = self.image_data.get(data_id.saturating_sub(1) as usize) else { return };
+        if data.is_empty() {
+            return;
+        }
+        let Some((w, h)) = decoded_png_dims(data) else { return };
+        if c.id != 0 && c.quiet != 2 {
+            self.kitty_reply(c.id, "OK");
+        }
+        self.place_kitty_virtual_for(c.id, c, w, h);
+    }
+
+    /// Whether the current frame (or root) carries the kitty transient hint.
+    pub fn image_is_transient(&self, data_id: u32) -> bool {
+        if let Some(anim) = self.image_anims.get(&data_id) {
+            if let Some(&tr) = anim.transient.get(anim.current.min(anim.transient.len().saturating_sub(1))) {
+                return tr;
+            }
+        }
+        self.image_root_transient.get(&data_id).copied().unwrap_or(false)
+    }
+
+    fn place_kitty_existing(&mut self, c: &KittyCtrl) {
+        if c.id == 0 {
+            return;
+        }
+        let Some(&data_id) = self.image_ids.get(&c.id) else { return };
+        let Some(data) = self.image_data.get(data_id.saturating_sub(1) as usize) else { return };
+        if data.is_empty() {
+            return;
+        }
+        let Some((w, h)) = decoded_png_dims(data) else { return };
+        if c.placement_id != 0 {
+            self.images.retain(|p| !(p.id == c.id && p.placement_id == c.placement_id));
+        }
+        let sb = self.scrollback.len();
+        let line = sb + self.cursor().1;
+        let col = self.cursor().0;
+        let (cell_w, cell_h) = kitty_cell_dims(c, w, h);
+        self.images.push(ImagePlacement {
+            id: c.id,
+            placement_id: c.placement_id,
+            data_id,
+            line,
+            col,
+            cell_w,
+            cell_h,
+            z: c.z,
+            src_x: c.src_x,
+            src_y: c.src_y,
+            src_w: c.src_w,
+            src_h: c.src_h,
+            parent_id: c.parent_id,
+            parent_placement_id: c.parent_placement_id,
+            rel_h: c.rel_h,
+            rel_v: c.rel_v,
+        });
+        self.image_revision = self.image_revision.wrapping_add(1);
+    }
+
+    fn delete_kitty(&mut self, c: &KittyCtrl) {
+        let lower = c.delete.to_ascii_lowercase();
+        let delete_data = c.delete.is_ascii_uppercase();
+        let before_imgs = self.images.len();
+        let mut removed_data_ids: Vec<(u32, u32)> = Vec::new();
+        match lower {
+            'a' => {
+                let all = c.id == 0 && c.placement_id == 0;
+                let mut kept = Vec::with_capacity(self.images.len());
+                for p in self.images.drain(..) {
+                    let hit = all
+                        || (c.id != 0 && p.id == c.id)
+                        || (c.placement_id != 0 && p.placement_id == c.placement_id);
+                    if hit {
+                        removed_data_ids.push((p.id, p.data_id));
+                    } else {
+                        kept.push(p);
+                    }
+                }
+                self.images = kept;
+                if delete_data {
+                    if c.id == 0 && c.placement_id == 0 {
+                        self.image_ids.clear();
+                        self.image_data.clear();
+                        self.image_anims.clear();
+                        self.image_root_transient.clear();
+                        self.image_virtual_dims.clear();
+                        self.image_numbers.clear();
+                    } else {
+                        let ids: Vec<u32> = removed_data_ids.iter().map(|(id, _)| *id).collect();
+                        self.remove_kitty_data_ids(&ids);
+                    }
+                }
+            }
+            'i' => {
+                let all = c.id == 0;
+                let mut kept = Vec::with_capacity(self.images.len());
+                for p in self.images.drain(..) {
+                    let hit = all || p.id == c.id;
+                    if hit {
+                        removed_data_ids.push((p.id, p.data_id));
+                    } else {
+                        kept.push(p);
+                    }
+                }
+                self.images = kept;
+                if delete_data {
+                    if all {
+                        self.image_ids.clear();
+                        self.image_data.clear();
+                        self.image_anims.clear();
+                        self.image_root_transient.clear();
+                        self.image_virtual_dims.clear();
+                        self.image_numbers.clear();
+                    } else {
+                        let ids = vec![c.id];
+                        self.remove_kitty_data_ids(&ids);
+                    }
+                }
+            }
+            'p' => {
+                if c.placement_id != 0 {
+                    let mut kept = Vec::with_capacity(self.images.len());
+                    for p in self.images.drain(..) {
+                        let hit = p.placement_id == c.placement_id && (c.id == 0 || p.id == c.id);
+                        if hit {
+                            removed_data_ids.push((p.id, p.data_id));
+                        } else {
+                            kept.push(p);
+                        }
+                    }
+                    self.images = kept;
+                    if delete_data {
+                        let ids: Vec<u32> = removed_data_ids.iter().map(|(id, _)| *id).collect();
+                        self.remove_kitty_data_ids(&ids);
+                    }
+                }
+            }
+            'c' => {
+                let sb = self.scrollback.len();
+                let line = sb + self.cursor().1;
+                let col = self.cursor().0;
+                let mut kept = Vec::with_capacity(self.images.len());
+                for p in self.images.drain(..) {
+                    let hit = col >= p.col
+                        && col < p.col.saturating_add(p.cell_w)
+                        && line >= p.line
+                        && line < p.line.saturating_add(p.cell_h);
+                    if hit {
+                        removed_data_ids.push((p.id, p.data_id));
+                    } else {
+                        kept.push(p);
+                    }
+                }
+                self.images = kept;
+                if delete_data && !removed_data_ids.is_empty() {
+                    let ids: Vec<u32> = removed_data_ids.iter().map(|(id, _)| *id).collect();
+                    self.remove_kitty_data_ids(&ids);
+                }
+            }
+            _ => {}
+        }
+        self.prune_orphan_relative_placements();
+        if self.images.len() != before_imgs || delete_data {
+            self.image_revision = self.image_revision.wrapping_add(1);
+        }
+    }
+
+    fn remove_kitty_data_ids(&mut self, ids: &[u32]) {
+        for &id in ids {
+            if let Some(data_id) = self.image_ids.remove(&id) {
+                self.image_numbers.retain(|_, &mut v| v != id);
+                self.image_anims.remove(&data_id);
+                self.image_root_transient.remove(&data_id);
+                self.image_virtual_dims.retain(|(img_id, _), _| *img_id != id);
+                if let Some(data) = self.image_data.get_mut(data_id.saturating_sub(1) as usize) {
+                    data.clear();
+                }
+            }
+        }
+    }
+
+    /// Current frame PNG for an image data id (animated if frames exist).
+    pub fn image_frame_bytes(&self, data_id: u32) -> Option<&[u8]> {
+        if let Some(anim) = self.image_anims.get(&data_id) {
+            if !anim.frames.is_empty() {
+                let idx = anim.current.min(anim.frames.len() - 1);
+                if let Some(f) = anim.frames.get(idx) {
+                    if !f.is_empty() {
+                        return Some(f.as_slice());
+                    }
+                }
+            }
+        }
+        self.image_data
+            .get(data_id.saturating_sub(1) as usize)
+            .map(|v| v.as_slice())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Advance terminal-driven animations to `now_ms`; returns true when a frame changed.
+    pub fn tick_animations(&mut self, now_ms: u64) -> bool {
+        self.anim_now_ms = now_ms;
+        let mut changed = false;
+        for anim in self.image_anims.values_mut() {
+            if !anim.playing || anim.frames.len() <= 1 {
+                continue;
+            }
+            let mut guard = anim.frames.len() * 4 + 16;
+            while guard > 0 {
+                guard -= 1;
+                let idx = anim.current.min(anim.frames.len() - 1);
+                let gap = anim.gaps.get(idx).copied().unwrap_or(0).max(0) as u64;
+                if gap > 0 {
+                    if now_ms.saturating_sub(anim.start_ms) < gap {
+                        break;
+                    }
+                    anim.start_ms += gap;
+                }
+                if idx + 1 < anim.frames.len() {
+                    anim.current = idx + 1;
+                    changed = true;
+                    if gap > 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if anim.mode == 2 {
+                    anim.playing = false;
+                    break;
+                }
+                if let Some(rem) = anim.loops_left {
+                    if rem <= 1 {
+                        anim.loops_left = Some(0);
+                        anim.playing = false;
+                        break;
+                    }
+                    anim.loops_left = Some(rem - 1);
+                }
+                anim.current = 0;
+                changed = true;
+                if gap > 0 {
+                    break;
+                }
+            }
+        }
+        if changed {
+            self.image_revision = self.image_revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn next_animation_deadline(&self) -> Option<u64> {
+        self.image_anims
+            .values()
+            .filter(|a| a.playing && a.frames.len() > 1)
+            .map(|a| {
+                let idx = a.current.min(a.frames.len() - 1);
+                let gap = a.gaps.get(idx).copied().unwrap_or(40).max(1) as u64;
+                a.start_ms.saturating_add(gap)
+            })
+            .min()
+    }
+
+    /// Build virtual placements from visible U+10EEEE unicode placeholder cells.
+    /// Foreground color encodes the image id (indexed or truecolor), optional
+    /// diacritics encode row/column/MSB, and underline color encodes placement id.
+    pub fn placeholder_images(&self, top_line: usize, rows: usize) -> Vec<ImagePlacement> {
+        let mut out_map: HashMap<(u32, u32, usize, usize), (usize, usize, usize, usize)> = HashMap::new();
+        for ry in 0..rows {
+            let line = top_line.saturating_add(ry);
+            let Some(cells) = self.line_cells(line) else { continue };
+            let mut prev: Option<(u32, u32, usize, usize, u32)> = None;
+            for (cx, cell) in cells.iter().enumerate() {
+                if cell.is_widecont() || cell.ch() != '\u{10EEEE}' {
+                    prev = None;
+                    continue;
+                }
+                let fg_id = placeholder_color_id(cell.fg);
+                if fg_id == 0 && (cell.fg & C_KIND_MASK) == C_DEFAULT {
+                    prev = None;
+                    continue;
+                }
+                let ul_id = placeholder_color_id(cell.ul_color);
+                let cluster = self.cluster_str(cell).unwrap_or("");
+                let mut dvals: Vec<usize> = Vec::new();
+                for ch in cluster.chars().skip(1) {
+                    if let Some(idx) = KITTY_ROWCOL_DIACRITICS.iter().position(|&c| c == ch as u32) {
+                        dvals.push(idx);
+                        if dvals.len() == 3 {
+                            break;
+                        }
+                    }
+                }
+                let same_prev = prev.filter(|p| p.0 == cell.fg && p.1 == ul_id);
+                let (row, col, msb) = match dvals.len() {
+                    0 => match same_prev {
+                        Some(p) => (p.2, p.3 + 1, p.4),
+                        None => (0, 0, 0),
+                    },
+                    1 => {
+                        let row = dvals[0];
+                        let col = match same_prev {
+                            Some(p) if p.2 == row => p.3 + 1,
+                            _ => 0,
+                        };
+                        let msb = same_prev.map(|p| p.4).unwrap_or(0);
+                        (row, col, msb)
+                    }
+                    2 => {
+                        let msb = same_prev.map(|p| p.4).unwrap_or(0);
+                        (dvals[0], dvals[1], msb)
+                    }
+                    _ => (dvals[0], dvals[1], dvals[2] as u32),
+                };
+                prev = Some((cell.fg, ul_id, row, col, msb));
+                let img_id = fg_id | (msb << 24);
+                if !self.image_ids.contains_key(&img_id) {
+                    continue;
+                }
+                if cx < col || line < row {
+                    continue;
+                }
+                let anchor_col = cx - col;
+                let anchor_line = line - row;
+                let entry = out_map
+                    .entry((img_id, ul_id, anchor_line, anchor_col))
+                    .or_insert((row, col, row, col));
+                entry.2 = entry.2.max(row);
+                entry.3 = entry.3.max(col);
+            }
+        }
+        let mut out = Vec::new();
+        for ((id, pid, line, col), (_r0, _c0, max_row, max_col)) in out_map {
+            let Some(&data_id) = self.image_ids.get(&id) else { continue };
+            let (w, h) = self
+                .image_virtual_dims
+                .get(&(id, pid))
+                .or_else(|| self.image_virtual_dims.get(&(id, 0)))
+                .copied()
+                .unwrap_or((max_col + 1, max_row + 1));
+            let cell_w = w.max(max_col + 1);
+            let cell_h = h.max(max_row + 1);
+            out.push(ImagePlacement {
+                id,
+                placement_id: pid,
+                data_id,
+                line,
+                col,
+                cell_w,
+                cell_h,
+                z: 0,
+                src_x: 0,
+                src_y: 0,
+                src_w: 0,
+                src_h: 0,
+                parent_id: 0,
+                parent_placement_id: 0,
+                rel_h: 0,
+                rel_v: 0,
+            });
+        }
+        out
+    }
+
+    /// Resolve explicit placements plus unicode placeholders, expanding relative
+    /// placements (P/Q with H/V offsets) in chains up to depth 32.
+    pub fn resolved_images(&self, top_line: usize, rows: usize) -> Vec<ImagePlacement> {
+        let mut resolved: Vec<ImagePlacement> = self.images.iter().filter(|p| p.parent_id == 0).cloned().collect();
+        resolved.extend(self.placeholder_images(top_line, rows));
+        let mut pending: Vec<ImagePlacement> = self.images.iter().filter(|p| p.parent_id != 0).cloned().collect();
+        for _ in 0..32 {
+            if pending.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            let mut progress = false;
+            for rel in pending {
+                let parent = resolved.iter().find(|p| {
+                    p.id == rel.parent_id
+                        && (rel.parent_placement_id == 0 || p.placement_id == rel.parent_placement_id)
+                });
+                if let Some(parent) = parent {
+                    let mut placed = rel;
+                    let line = parent.line as isize + placed.rel_v as isize;
+                    let col = parent.col as isize + placed.rel_h as isize;
+                    if line >= 0 && col >= 0 {
+                        placed.line = line as usize;
+                        placed.col = col as usize;
+                        resolved.push(placed);
+                        progress = true;
+                    }
+                } else {
+                    next.push(rel);
+                }
+            }
+            pending = next;
+            if !progress {
+                break;
+            }
+        }
+        resolved
+    }
+
+    fn prune_orphan_relative_placements(&mut self) {
+        loop {
+            let ids: Vec<(u32, u32)> = self.images.iter().map(|p| (p.id, p.placement_id)).collect();
+            let before = self.images.len();
+            self.images.retain(|p| {
+                p.parent_id == 0
+                    || ids.iter().any(|&(id, pid)| id == p.parent_id && (p.parent_placement_id == 0 || pid == p.parent_placement_id))
+            });
+            if self.images.len() == before {
+                break;
+            }
+        }
     }
 
     /// Feed raw PTY bytes through the parser.
@@ -2545,7 +5019,7 @@ impl Terminal {
                 let ctrl = String::from_utf8_lossy(ctrl).into_owned();
                 let payload = String::from_utf8_lossy(payload);
                 let bytes = base64_decode(&payload).unwrap_or_default();
-                self.apply_kitty_graphics(&ctrl, &bytes);
+                self.handle_kitty_apc(&ctrl, &bytes);
                 return;
             }
             if let Some(bytes) = base64_decode(&String::from_utf8_lossy(body)) {
@@ -2557,6 +5031,52 @@ impl Terminal {
             return;
         }
         self.apc_sixel = data;
+    }
+
+    fn handle_kitty_apc(&mut self, ctrl: &str, bytes: &[u8]) {
+        let more = ctrl.split(',').any(|kv| matches!(kv.split_once('='), Some(("m", "1"))));
+        if let Some(pending) = self.kitty_pending.as_mut() {
+            if pending.bytes.len() + bytes.len() > 16 * 1024 * 1024 {
+                self.kitty_pending = None;
+                return;
+            }
+            pending.bytes.extend_from_slice(bytes);
+            if !more {
+                let done = self.kitty_pending.take().unwrap();
+                self.apply_kitty_graphics(&done.ctrl, &done.bytes);
+            }
+            return;
+        }
+        if more {
+            if bytes.len() <= 16 * 1024 * 1024 {
+                self.kitty_pending = Some(KittyUpload { ctrl: ctrl.to_string(), bytes: bytes.to_vec() });
+            }
+            return;
+        }
+        self.apply_kitty_graphics(ctrl, bytes);
+    }
+
+    fn extract_cells_range(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        if start > end {
+            return String::new();
+        }
+        let mut out = String::new();
+        for line in start.0..=end.0 {
+            let Some(cells) = self.line_cells(line) else { break };
+            let c0 = if line == start.0 { start.1.min(cells.len()) } else { 0 };
+            let c1 = if line == end.0 { (end.1 + 1).min(cells.len()) } else { cells.len() };
+            if c0 >= c1 {
+                continue;
+            }
+            let mut tmp = String::new();
+            push_cells_trimmed(self, &mut tmp, &cells[c0..c1]);
+            let trimmed = tmp.trim_end();
+            if !out.is_empty() && !trimmed.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+        out.trim().to_string()
     }
 
     /// Extract a rectangular/block selection (rows start..=end, columns min..=max).
@@ -2626,11 +5146,279 @@ impl Terminal {
     }
 }
 
+fn decode_png_rgba_full(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || w.checked_mul(h)? > 16_000_000 {
+        return None;
+    }
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut v = Vec::with_capacity(w * h * 4);
+            for c in bytes.chunks_exact(3) {
+                v.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            v
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut v = Vec::with_capacity(w * h * 4);
+            for c in bytes.chunks_exact(2) {
+                v.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+            v
+        }
+        png::ColorType::Grayscale => {
+            let mut v = Vec::with_capacity(w * h * 4);
+            for &c in bytes {
+                v.extend_from_slice(&[c, c, c, 255]);
+            }
+            v
+        }
+        _ => return None,
+    };
+    if rgba.len() != w * h * 4 {
+        return None;
+    }
+    Some((w, h, rgba))
+}
+
+/// Resolve a kitty transmission medium into raw image payload bytes.
+/// t=d: direct payload; t=f: regular file path; t=s: POSIX shared memory.
+fn kitty_resolve_payload(c: &KittyCtrl, bytes: &[u8]) -> Option<Vec<u8>> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    match c.medium {
+        'd' => Some(bytes.to_vec()),
+        'f' => {
+            if bytes.contains(&0) || bytes.is_empty() || bytes.len() > 4096 {
+                return None;
+            }
+            let raw_path = String::from_utf8_lossy(bytes).into_owned();
+            let path = std::fs::canonicalize(&raw_path).ok()?;
+            let path = path.to_string_lossy().into_owned();
+            for bad in ["/proc", "/sys", "/dev", "/run"] {
+                if path == bad || path.starts_with(&format!("{}/", bad)) {
+                    return None;
+                }
+            }
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let size = if c.payload_size > 0 { c.payload_size } else { meta.len().saturating_sub(c.payload_offset as u64) as usize };
+            if size == 0 || size > LIMIT || c.payload_offset > LIMIT {
+                return None;
+            }
+            if c.payload_offset as u64 + size as u64 > meta.len() {
+                return None;
+            }
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(&path).ok()?;
+            f.seek(SeekFrom::Start(c.payload_offset as u64)).ok()?;
+            let mut out = vec![0u8; size];
+            let mut got = 0usize;
+            while got < size {
+                let n = f.read(&mut out[got..]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            if got != size {
+                return None;
+            }
+            Some(out)
+        }
+        't' => {
+            if bytes.contains(&0) || bytes.is_empty() || bytes.len() > 4096 {
+                return None;
+            }
+            let raw_path = String::from_utf8_lossy(bytes).into_owned();
+            if !raw_path.contains("tty-graphics-protocol") {
+                return None;
+            }
+            let temp_roots = {
+                let mut roots = vec!["/tmp".to_string(), "/dev/shm".to_string(), "/var/tmp".to_string()];
+                if let Ok(t) = std::env::var("TMPDIR") {
+                    if !t.is_empty() && t != "/tmp" {
+                        roots.push(t);
+                    }
+                }
+                roots
+            };
+            let in_temp = |p: &str| temp_roots.iter().any(|root| p == root || p.starts_with(&format!("{}/", root.trim_end_matches('/'))));
+            if !in_temp(&raw_path) {
+                return None;
+            }
+            let canonical = std::fs::canonicalize(&raw_path).ok()?;
+            let canonical_s = canonical.to_string_lossy().into_owned();
+            if !in_temp(&canonical_s) || !canonical_s.contains("tty-graphics-protocol") {
+                return None;
+            }
+            let meta = std::fs::metadata(&canonical).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let size = if c.payload_size > 0 { c.payload_size } else { meta.len().saturating_sub(c.payload_offset as u64) as usize };
+            if size == 0 || size > LIMIT || c.payload_offset > LIMIT || c.payload_offset as u64 + size as u64 > meta.len() {
+                return None;
+            }
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(&canonical).ok()?;
+            f.seek(SeekFrom::Start(c.payload_offset as u64)).ok()?;
+            let mut out = vec![0u8; size];
+            let mut got = 0usize;
+            while got < size {
+                let n = f.read(&mut out[got..]).ok()?;
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            let _ = std::fs::remove_file(&raw_path);
+            if got != size {
+                return None;
+            }
+            Some(out)
+        }
+        's' => {
+            if bytes.is_empty() || bytes.contains(&0) || bytes.len() > 255 {
+                return None;
+            }
+            let name = std::ffi::CString::new(bytes).ok()?;
+            let size = if c.payload_size > 0 { c.payload_size } else { 0 };
+            let off = c.payload_offset;
+            if size > LIMIT || off > LIMIT {
+                return None;
+            }
+            unsafe {
+                let fd = libc::shm_open(name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0);
+                if fd < 0 {
+                    return None;
+                }
+                libc::shm_unlink(name.as_ptr());
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    libc::close(fd);
+                    return None;
+                }
+                let total = st.st_size.max(0) as usize;
+                if off > total {
+                    libc::close(fd);
+                    return None;
+                }
+                let want = if size > 0 { size } else { total - off };
+                if want == 0 || want > LIMIT || off + want > total {
+                    libc::close(fd);
+                    return None;
+                }
+                if libc::lseek(fd, off as libc::off_t, libc::SEEK_SET) < 0 {
+                    libc::close(fd);
+                    return None;
+                }
+                let mut out = vec![0u8; want];
+                let mut got = 0usize;
+                while got < want {
+                    let n = libc::read(fd, out[got..].as_mut_ptr() as *mut libc::c_void, want - got);
+                    if n <= 0 {
+                        break;
+                    }
+                    got += n as usize;
+                }
+                libc::close(fd);
+                if got != want {
+                    return None;
+                }
+                Some(out)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn decoded_png_dims(data: &[u8]) -> Option<(usize, usize)> {
     let dec = png::Decoder::new(std::io::Cursor::new(data));
     let reader = dec.read_info().ok()?;
     let info = reader.info();
     Some((info.width as usize, info.height as usize))
+}
+
+/// Validate/convert kitty graphics payload into a PNG buffer plus source
+/// dimensions. Supports f=100 (PNG), f=24 (RGB), f=32 (RGBA), f=8 (indexed)
+/// and f=16 (indexed + alpha).
+fn kitty_image_bytes(c: &KittyCtrl, bytes: &[u8], palette: &[u32; 256]) -> Option<(Vec<u8>, usize, usize)> {
+    match c.fmt {
+        100 => {
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return None;
+            }
+            let (w, h) = decoded_png_dims(bytes)?;
+            if w == 0 || h == 0 || w > 8192 || h > 8192 {
+                return None;
+            }
+            Some((bytes.to_vec(), w, h))
+        }
+        24 | 32 => {
+            let (w, h) = (c.width, c.height);
+            let channels = if c.fmt == 32 { 4 } else { 3 };
+            if w == 0 || h == 0 || w > 8192 || h > 8192 || w.checked_mul(h)?.checked_mul(channels)? > 16_000_000 {
+                return None;
+            }
+            let pixels = w * h;
+            if bytes.len() < pixels * channels {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(pixels * 4);
+            if channels == 4 {
+                rgba.extend_from_slice(&bytes[..pixels * 4]);
+            } else {
+                for px in bytes[..pixels * 3].chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            let png = encode_png_rgba(w, h, &rgba)?;
+            Some((png, w, h))
+        }
+        8 | 16 => {
+            let (w, h) = (c.width, c.height);
+            let channels = if c.fmt == 16 { 2 } else { 1 };
+            if w == 0 || h == 0 || w > 8192 || h > 8192 || w.checked_mul(h)?.checked_mul(channels)? > 16_000_000 {
+                return None;
+            }
+            let pixels = w * h;
+            if bytes.len() < pixels * channels {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(pixels * 4);
+            for i in 0..pixels {
+                let idx = bytes[i * channels] as usize;
+                let c = palette[idx];
+                let a = if channels == 2 { bytes[i * 2 + 1] } else { 255 };
+                rgba.extend_from_slice(&[((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8, a]);
+            }
+            let png = encode_png_rgba(w, h, &rgba)?;
+            Some((png, w, h))
+        }
+        _ => None,
+    }
+}
+
+/// Destination cell dimensions for a kitty placement, defaulting from the
+/// effective (optionally cropped) source rectangle.
+fn kitty_cell_dims(c: &KittyCtrl, w: usize, h: usize) -> (usize, usize) {
+    let sx = c.src_x.min(w);
+    let sy = c.src_y.min(h);
+    let sw = if c.src_w == 0 { w.saturating_sub(sx) } else { c.src_w.min(w.saturating_sub(sx)) };
+    let sh = if c.src_h == 0 { h.saturating_sub(sy) } else { c.src_h.min(h.saturating_sub(sy)) };
+    let cols = if c.cols > 0 { c.cols } else { (sw.max(1) / 8).max(1) };
+    let rows = if c.rows > 0 { c.rows } else { (sh.max(1) / 16).max(1) };
+    (cols.clamp(1, 4096), rows.clamp(1, 4096))
 }
 
 fn encode_png_rgba(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
@@ -2734,9 +5522,17 @@ fn decode_sixel(body: &[u8]) -> Option<Vec<u8>> {
                         *v = num(&mut i, body).unwrap_or(0) as f32;
                     }
                     if kind == 2 {
-                        let r = (vals[0] * 255.0 / 100.0).clamp(0.0, 255.0) as u8;
-                        let g = (vals[1] * 255.0 / 100.0).clamp(0.0, 255.0) as u8;
-                        let bl = (vals[2] * 255.0 / 100.0).clamp(0.0, 255.0) as u8;
+                        let full24 = vals.iter().any(|v| *v > 100.0);
+                        let conv = |v: f32| -> u8 {
+                            if full24 {
+                                v.clamp(0.0, 255.0) as u8
+                            } else {
+                                (v * 255.0 / 100.0).clamp(0.0, 255.0) as u8
+                            }
+                        };
+                        let r = conv(vals[0]);
+                        let g = conv(vals[1]);
+                        let bl = conv(vals[2]);
                         palette[n] = ((r as u32) << 16) | ((g as u32) << 8) | bl as u32;
                     } else if kind == 1 {
                         let (r, g, bl) = hls_to_rgb(vals[0], vals[1] / 100.0, vals[2] / 100.0);
@@ -2864,32 +5660,183 @@ fn push_cells_trimmed(term: &Terminal, out: &mut String, cells: &[Cell]) {
 }
 
 fn is_regional_indicator(c: char) -> bool {
-    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+    crate::unicode_tables::is_gcb_regional_indicator(c)
 }
 
-/// Indic virama/linker marks: a consonant following one joins the previous
-/// cell's cluster (conjunct), instead of starting a new cell.
-fn is_virama(c: char) -> bool {
-    matches!(
-        c,
-        '\u{094D}' // Devanagari
-            | '\u{09CD}' // Bengali
-            | '\u{0A4D}' // Gurmukhi
-            | '\u{0ACD}' // Gujarati
-            | '\u{0B4D}' // Oriya
-            | '\u{0BCD}' // Tamil
-            | '\u{0C4D}' // Telugu
-            | '\u{0CCD}' // Kannada
-            | '\u{0D4D}' // Malayalam
-            | '\u{0F84}' // Tibetan halanta
-            | '\u{11046}' // Brahmi virama
-            | '\u{11133}' // Chakma virama
-            | '\u{111C0}' // Sharada virama
-            | '\u{11241}' // Grantha virama
-            | '\u{11722}' // Ahom virama
-            | '\u{1BAA}' // Balinese adeg adeg
-            | '\u{A98B}' // Javanese pangkon
-    )
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+fn is_emoji_tag(c: char) -> bool {
+    ('\u{E0020}'..='\u{E007F}').contains(&c)
+}
+
+/// Combining marks and format extenders that attach to the preceding cell
+/// even when a font/width table reports a non-zero width.
+fn is_grapheme_extend(c: char) -> bool {
+    crate::unicode_tables::is_gcb_extend(c)
+        || crate::unicode_tables::is_gcb_zwj(c)
+        || is_variation_selector(c)
+        || is_emoji_tag(c)
+        || c == '\u{200C}'
+}
+
+/// UAX #29 Prepend characters: join to the following character, not the previous one.
+fn is_grapheme_prepend(c: char) -> bool {
+    crate::unicode_tables::is_gcb_prepend(c)
+}
+
+fn hangul_joins(prev: char, next: char) -> bool {
+    let (a, b) = (crate::unicode_tables::hangul_class(prev), crate::unicode_tables::hangul_class(next));
+    matches!((a, b), (1, 1 | 2 | 4 | 5) | (2 | 4, 2 | 3) | (3 | 5, 3))
+}
+
+fn is_extended_pictographic(c: char) -> bool {
+    crate::unicode_tables::is_extended_pictographic(c)
+}
+
+fn is_indic_consonant(c: char) -> bool {
+    crate::unicode_tables::is_incb_consonant(c)
+}
+
+fn cluster_last_base(prev: &str) -> Option<char> {
+    prev.chars()
+        .rev()
+        .find(|c| !is_grapheme_extend(*c) && !is_spacing_mark(*c))
+}
+
+fn prev_ends_ep_zwj(prev: &str) -> bool {
+    let mut it = prev.chars().rev();
+    if it.next() != Some('\u{200D}') {
+        return false;
+    }
+    for c in it {
+        if is_grapheme_extend(c)
+            || is_spacing_mark(c)
+            || is_emoji_tag(c)
+            || matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
+        {
+            continue;
+        }
+        return is_extended_pictographic(c);
+    }
+    false
+}
+
+fn prev_has_indic_linker_context(prev: &str) -> bool {
+    let mut saw_linker = false;
+    let mut saw_consonant = false;
+    for c in prev.chars().rev() {
+        if c == '\u{200C}' {
+            return false;
+        }
+        if crate::unicode_tables::is_incb_linker(c) {
+            saw_linker = true;
+            continue;
+        }
+        if c == '\u{200D}'
+            || is_grapheme_extend(c)
+            || is_spacing_mark(c)
+            || crate::unicode_tables::is_incb_extend(c)
+            || c.width() == Some(0)
+        {
+            continue;
+        }
+        if is_indic_consonant(c) {
+            saw_consonant = true;
+        }
+        break;
+    }
+    saw_linker && saw_consonant
+}
+
+/// Whether `c` continues the previous cluster according to the UAX #29 rules
+/// that apply to cell storage (except Prepend/Control/CR/LF handled elsewhere).
+fn should_join_prev(prev: &str, c: char) -> bool {
+    if is_grapheme_extend(c) || is_spacing_mark(c) || c == '\u{20E3}' {
+        return true;
+    }
+    if matches!(c, '\u{1F3FB}'..='\u{1F3FF}') {
+        return true;
+    }
+    if is_regional_indicator(c) {
+        let tail = prev.chars().rev().take_while(|ch| is_regional_indicator(*ch)).count();
+        if tail % 2 == 1 {
+            return true;
+        }
+    }
+    let Some(last) = cluster_last_base(prev) else { return false };
+    if hangul_joins(last, c) {
+        return true;
+    }
+    if is_extended_pictographic(c) && prev_ends_ep_zwj(prev) {
+        return true;
+    }
+    if is_indic_consonant(c) && prev_has_indic_linker_context(prev) {
+        return true;
+    }
+    false
+}
+
+fn is_spacing_mark(c: char) -> bool {
+    crate::unicode_tables::is_gcb_spacing_mark(c)
+}
+
+/// Split a string into extended grapheme clusters (for UI width/truncation).
+pub fn split_graphemes(s: &str) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    if s.is_ascii() {
+        return s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]).collect();
+    }
+    let boundaries: Vec<usize> = s.char_indices().map(|(i, _)| i).skip(1).collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for boundary in boundaries {
+        let prev = &s[start..boundary];
+        let next_ch = s[boundary..].chars().next().unwrap();
+        let joins = prev.chars().all(is_grapheme_prepend) || should_join_prev(prev, next_ch);
+        if !joins {
+            out.push(&s[start..boundary]);
+            start = boundary;
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// Cell width for one grapheme cluster (wide emoji/ZWJ/keycap/RI/Hangul).
+pub fn grapheme_width(cluster: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    if cluster.is_ascii() {
+        return cluster
+            .chars()
+            .map(|c| if c.is_ascii_control() { 0 } else { 1 })
+            .sum();
+    }
+    let chars: Vec<char> = cluster.chars().collect();
+    let base = chars
+        .iter()
+        .copied()
+        .find(|c| !is_grapheme_prepend(*c) && c.width().unwrap_or(0) > 0);
+    let has_zwj = chars.contains(&'\u{200D}');
+    let has_keycap = chars.contains(&'\u{20E3}');
+    let has_vs16 = chars.contains(&'\u{FE0F}');
+    let ri_count = chars.iter().filter(|c| is_regional_indicator(**c)).count();
+    if let Some(b) = base {
+        if (has_zwj && is_extended_pictographic(b)) || has_keycap || ri_count >= 2 {
+            return 2;
+        }
+        if has_vs16 && is_extended_pictographic(b) {
+            return 2;
+        }
+        if crate::unicode_tables::hangul_class(b) != 0 {
+            return 2;
+        }
+        return b.width().unwrap_or(1).max(1).min(2);
+    }
+    1
 }
 
 fn compose_mark(base: char, mark: char) -> Option<char> {
@@ -3452,14 +6399,195 @@ mod extra_tests {
     }
 
     #[test]
+    fn extended_grapheme_clusters() {
+        // Spacing vowel sign attaches to the consonant cell.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\u{915}\u{93E}");
+        assert_eq!(t.cursor(), (1, 0));
+        let cell = t.line_cells(0).unwrap()[0];
+        assert_eq!(t.cluster_text(&cell), "\u{915}\u{93E}");
+
+        // Indic conjunct with nukta, virama and ZWJ stays one cluster.
+        let (mut t, mut p) = term(10, 2);
+        let seq = "\u{915}\u{93C}\u{94D}\u{200D}\u{937}";
+        run(&mut t, &mut p, seq);
+        assert_eq!(t.cursor(), (1, 0));
+        let cell = t.line_cells(0).unwrap()[0];
+        assert_eq!(t.cluster_text(&cell), seq);
+
+        // ZWNJ breaks the conjunct: the next consonant starts a new cell.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\u{915}\u{94D}\u{200C}\u{937}");
+        assert_eq!(t.cursor(), (2, 0));
+
+        // Keycap and emoji tag sequences attach extenders to the base cell.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "1\u{FE0F}\u{20E3}");
+        let cell = t.line_cells(0).unwrap()[0];
+        assert_eq!(t.cluster_text(&cell), "1\u{FE0F}\u{20E3}");
+        assert_eq!(t.cursor(), (2, 0));
+
+        let (mut t, mut p) = term(10, 2);
+        let tag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        run(&mut t, &mut p, tag);
+        let cell = t.line_cells(0).unwrap()[0];
+        assert_eq!(t.cluster_text(&cell), tag);
+
+        // Regional indicators pair into flag clusters, then start a new pair.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\u{1F1FA}\u{1F1F8}\u{1F1EC}\u{1F1E7}");
+        let clusters: Vec<String> = t
+            .line_cells(0)
+            .unwrap()
+            .iter()
+            .filter(|c| !c.is_widecont() && (c.cluster != 0 || c.ch() != ' '))
+            .map(|c| t.cluster_text(c))
+            .collect();
+        assert_eq!(clusters, vec!["\u{1F1FA}\u{1F1F8}", "\u{1F1EC}\u{1F1E7}"]);
+    }
+
+    #[test]
+    fn wide_cluster_upgrade_preserves_neighbors() {
+        // Emoji presentation selector widens a narrow heart cell and shifts 'b'.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "a\u{2764}\u{FE0F}b");
+        assert_eq!(t.cursor(), (4, 0));
+        let cells = t.line_cells(0).unwrap();
+        assert_eq!(cells[0].ch(), 'a');
+        assert!(cells[1].is_wide());
+        assert_eq!(t.cluster_text(&cells[1]), "\u{2764}\u{FE0F}");
+        assert!(cells[2].is_widecont());
+        assert_eq!(cells[3].ch(), 'b');
+
+        // Keycap sequence upgrades the digit cell to wide.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "1\u{FE0F}\u{20E3}x");
+        assert_eq!(t.cursor(), (3, 0));
+        let cells = t.line_cells(0).unwrap();
+        assert!(cells[0].is_wide());
+        assert!(cells[1].is_widecont());
+        assert_eq!(cells[2].ch(), 'x');
+
+        // Regional indicator pair becomes a 2-cell flag cluster.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\u{1F1FA}\u{1F1F8}x");
+        assert_eq!(t.cursor(), (3, 0));
+        let cells = t.line_cells(0).unwrap();
+        assert!(cells[0].is_wide());
+        assert!(cells[1].is_widecont());
+        assert_eq!(cells[2].ch(), 'x');
+
+        // Combining accent stays narrow.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "e\u{301}x");
+        assert_eq!(t.cursor(), (2, 0));
+        let cells = t.line_cells(0).unwrap();
+        assert!(!cells[0].is_wide());
+        assert_eq!(cells[1].ch(), 'x');
+    }
+
+    #[test]
     fn osc133_prompt_marks() {
         let (mut t, mut p) = term(20, 4);
         run(&mut t, &mut p, "\x1b]133;A\x07$ ls\r\n\x1b]133;D;1\x07");
         assert!(t.prompt_marks.iter().any(|m| m.kind == 'A'));
         assert!(t.prompt_marks.iter().any(|m| m.kind == 'D'));
+        assert_eq!(t.prompt_marks.iter().find(|m| m.kind == 'D').unwrap().exit_code, Some(1));
         let before = t.prompt_marks.len();
         t.clear_scrollback();
         assert!(t.prompt_marks.len() <= before);
+    }
+
+    #[test]
+    fn osc133_failed_command_navigation() {
+        let (mut t, mut p) = term(30, 6);
+        run(
+            &mut t,
+            &mut p,
+            "\x1b]133;A\x07$ true\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ false\r\n\x1b]133;D;127\x07\x1b]133;A\x07$ ok\r\n\x1b]133;D;0\x07",
+        );
+        let d_lines: Vec<(usize, Option<i32>)> = t
+            .prompt_marks
+            .iter()
+            .filter(|m| m.kind == 'D')
+            .map(|m| (m.line, m.exit_code))
+            .collect();
+        assert_eq!(d_lines.len(), 3);
+        assert_eq!(d_lines[0].1, Some(0));
+        assert_eq!(d_lines[1].1, Some(127));
+        assert_eq!(d_lines[2].1, Some(0));
+        let a_lines: Vec<usize> = t.prompt_marks.iter().filter(|m| m.kind == 'A').map(|m| m.line).collect();
+        let failed_prompt = a_lines[1];
+        let entries = t.prompt_entries();
+        assert_eq!(prompt_entry_target(&entries, 0, true, true).map(|e| e.prompt_line), Some(failed_prompt));
+        assert_eq!(prompt_entry_target(&entries, usize::MAX, false, true).map(|e| e.prompt_line), Some(failed_prompt));
+        assert_eq!(prompt_entry_target(&entries, 0, true, false).map(|e| e.prompt_line), Some(a_lines[1]));
+    }
+
+    #[test]
+    fn decaln_decstr_xtversion_and_xtgettcap() {
+        let (mut t, mut p) = term(12, 3);
+        run(&mut t, &mut p, "hello");
+        t.feed(&mut p, b"\x1b#8");
+        assert_eq!(t.screen().row(0)[0].ch(), 'E');
+        assert_eq!(t.cursor(), (0, 0));
+        t.feed(&mut p, b"\x1b[?1h\x1b[4h\x1b[2;3r\x1b[1;31mX");
+        t.feed(&mut p, b"\x1b[!p");
+        assert!(!t.screen().origin && !t.screen().insert && t.screen().autowrap);
+        assert_eq!((t.screen().scroll_top, t.screen().scroll_bottom), (0, 2));
+        t.replies.clear();
+        t.feed(&mut p, b"\x1b[>q");
+        let r = String::from_utf8_lossy(&t.replies).into_owned();
+        assert!(r.contains("\x1bP>|vesper "), "{:?}", r);
+        t.replies.clear();
+        // XTGETTCAP TN -> hex 544E, reply hex "vesper" = 766573706572
+        t.feed(&mut p, b"\x1bP+q544E\x1b\\");
+        let r = String::from_utf8_lossy(&t.replies).into_owned();
+        assert!(r.contains("1+r544E=766573706572"), "{:?}", r);
+        t.replies.clear();
+        t.feed(&mut p, b"\x1bP+q4E4F\x1b\\");
+        let r = String::from_utf8_lossy(&t.replies).into_owned();
+        assert!(r.contains("0+r4E4F"), "{:?}", r);
+    }
+
+    #[test]
+    fn marks_progress_iterm2_inline_and_notifications() {
+        let (mut t, mut p) = term(20, 6);
+        run(&mut t, &mut p, "\x1b]9;4;1;42\x07");
+        assert_eq!(t.progress, Some((1, 42)));
+        run(&mut t, &mut p, "\x1b]1337;SetMark\x07");
+        assert_eq!(t.marks.len(), 1);
+        assert_eq!(mark_jump_target(&t.marks, 0, true), None);
+        assert_eq!(mark_jump_target(&t.marks, 1, false), Some(t.marks[0]));
+        run(&mut t, &mut p, "\x1b]1337;Notify=title;body\x07");
+        assert!(t.notifications.iter().any(|(a, b)| a == "title" && b == "body"));
+        let rgba = [255u8, 0, 0, 255].repeat(4);
+        let png = encode_png_rgba(2, 2, &rgba).unwrap();
+        let seq = format!("\x1b]1337;File=inline=1;width=32;height=32:{}\x07", base64_encode(&png));
+        run(&mut t, &mut p, &seq);
+        assert_eq!(t.images.len(), 1);
+        assert_eq!((t.images[0].cell_w, t.images[0].cell_h), (4, 2));
+        run(&mut t, &mut p, "\x1b]9;4;0\x07");
+        assert_eq!(t.progress, None);
+    }
+
+    #[test]
+    fn dcs_decrqss_and_styled_underline_state() {
+        let (mut t, mut p) = term(20, 6);
+        run(&mut t, &mut p, "\x1b[2;5r");
+        t.feed(&mut p, b"\x1bP$qr\x1b\\");
+        assert!(String::from_utf8_lossy(&t.replies).contains("\x1bP1$r2;5r\x1b\\"));
+        t.replies.clear();
+        t.feed(&mut p, b"\x1bP$qm\x1b\\");
+        assert!(String::from_utf8_lossy(&t.replies).contains("\x1bP1$r0m\x1b\\"));
+        t.replies.clear();
+        t.feed(&mut p, b"\x1bP$qZ\x1b\\");
+        assert_eq!(t.replies, b"\x1bP0$r\x1b\\");
+        run(&mut t, &mut p, "\x1b[4:3;58;2;1;2;3mX");
+        let cell = t.line_cells(t.scrollback.len()).unwrap()[t.cursor().1.min(19)];
+        assert!(cell.attrs() & A_UNDERLINE != 0);
+        assert_eq!((cell.ul_color >> UL_STYLE_SHIFT) & 0xF, 3);
+        assert_eq!(cell.ul_color & 0x00ff_ffff, 0x010203);
     }
 
     #[test]
@@ -3486,6 +6614,133 @@ mod extra_tests {
     }
 
     #[test]
+    fn uax29_hangul_prepend_and_zwj_boundaries() {
+        let (mut t, mut p) = term(10, 2);
+        let hangul = "\u{1100}\u{1161}\u{11A8}";
+        run(&mut t, &mut p, hangul);
+        let clusters: Vec<String> = t
+            .line_cells(0)
+            .unwrap()
+            .iter()
+            .filter(|c| !c.is_widecont() && (c.cluster != 0 || c.ch() != ' '))
+            .map(|c| t.cluster_text(c))
+            .collect();
+        assert_eq!(clusters, vec![hangul]);
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\u{AC00}\u{11A8}");
+        let cell = t.line_cells(0).unwrap()[0];
+        assert_eq!(t.cluster_text(&cell), "\u{AC00}\u{11A8}");
+
+        // Prepend joins the following visible character, keeping its width.
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\u{0600}1");
+        assert_eq!(t.cursor(), (1, 0));
+        let cell = t.line_cells(0).unwrap()[0];
+        assert_eq!(t.cluster_text(&cell), "\u{0600}1");
+        assert_eq!(cell.ch(), '1');
+
+        // ZWJ joins the previous cluster, but a following non-pictographic
+        // character starts a new cluster (GB11).
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "a\u{200D}b");
+        assert_eq!(t.cursor(), (2, 0));
+        let clusters: Vec<String> = t
+            .line_cells(0)
+            .unwrap()
+            .iter()
+            .filter(|c| !c.is_widecont() && (c.cluster != 0 || c.ch() != ' '))
+            .map(|c| t.cluster_text(c))
+            .collect();
+        assert_eq!(clusters, vec!["a\u{200D}", "b"]);
+
+        // Emoji ZWJ sequence still joins after ZWJ because the base is Extended_Pictographic.
+        let (mut t, mut p) = term(10, 2);
+        let fam = "\u{1F468}\u{200D}\u{1F469}";
+        run(&mut t, &mut p, fam);
+        let clusters: Vec<String> = t
+            .line_cells(0)
+            .unwrap()
+            .iter()
+            .filter(|c| !c.is_widecont() && (c.cluster != 0 || c.ch() != ' '))
+            .map(|c| t.cluster_text(c))
+            .collect();
+        assert_eq!(clusters, vec![fam]);
+    }
+
+    #[test]
+    fn osc133_output_blocks_and_navigation() {
+        let (mut t, mut p) = term(30, 8);
+        run(
+            &mut t,
+            &mut p,
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hello one\r\nhello two\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07err line\r\n\x1b]133;D;1\x07",
+        );
+        let entries = t.prompt_entries();
+        assert_eq!(entries.len(), 2);
+        let out0 = t.prompt_output_text(&entries[0]);
+        assert_eq!(out0, "hello one\nhello two");
+        let out1 = t.prompt_output_text(&entries[1]);
+        assert_eq!(out1, "err line");
+        let first = prompt_output_target(&entries, 0, true).unwrap();
+        assert_eq!(first.output_line, entries[0].output_line);
+        let next = prompt_output_target(&entries, entries[0].output_line.unwrap(), true).unwrap();
+        assert_eq!(next.output_line, entries[1].output_line);
+        let prev = prompt_output_target(&entries, entries[1].output_line.unwrap(), false).unwrap();
+        assert_eq!(prev.output_line, entries[0].output_line);
+    }
+
+    #[test]
+    fn osc133_rich_prompt_metadata_and_entries() {
+        let (mut t, mut p) = term(30, 6);
+        t.tick_animations(100);
+        run(
+            &mut t,
+            &mut p,
+            "\x1b]133;A;aid=7;cwd=/home/u/proj;user=alice;host=box\x07$ \x1b]133;B\x07ls -la\r\n\x1b]133;C\x07out\r\n",
+        );
+        t.tick_animations(350);
+        run(&mut t, &mut p, "\x1b]133;D;0\x07");
+        let entries = t.prompt_entries();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.aid, Some(7));
+        assert_eq!(e.cwd.as_deref(), Some("/home/u/proj"));
+        assert_eq!(e.user.as_deref(), Some("alice"));
+        assert_eq!(e.host.as_deref(), Some("box"));
+        assert_eq!(e.cmdline.as_deref(), Some("ls -la"));
+        assert_eq!(e.exit_code, Some(0));
+        assert!(!e.failed());
+        assert_eq!(e.duration_ms(), Some(250));
+        assert!(e.output_line.is_some());
+        assert!(e.end_line.is_some());
+
+        // Explicit cmdline metadata, failed exit and navigation helpers.
+        t.tick_animations(400);
+        run(
+            &mut t,
+            &mut p,
+            "\x1b]133;A;aid=8\x07$ \x1b]133;B\x07false\x1b]133;C;cmdline=false\x07\x1b]133;D;2\x07",
+        );
+        let entries = t.prompt_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].aid, Some(8));
+        assert_eq!(entries[1].cmdline.as_deref(), Some("false"));
+        assert_eq!(entries[1].exit_code, Some(2));
+        assert!(entries[1].failed());
+        let failed = prompt_entry_target(&entries, 0, true, true).unwrap();
+        assert_eq!(failed.prompt_line, entries[1].prompt_line);
+        assert_eq!(failed.cmdline.as_deref(), Some("false"));
+        let next = prompt_entry_target(&entries, entries[0].prompt_line, true, false).unwrap();
+        assert_eq!(next.prompt_line, entries[1].prompt_line);
+        let prev = prompt_entry_target(&entries, entries[1].prompt_line, false, false).unwrap();
+        assert_eq!(prev.prompt_line, entries[0].prompt_line);
+        assert_eq!(
+            prompt_entry_target(&entries, 0, true, true).map(|e| e.prompt_line),
+            Some(entries[1].prompt_line)
+        );
+    }
+
+    #[test]
     fn zwj_and_emoji_cluster_storage() {
         let mut t = Terminal::new(10, 2, 4096);
         let mut p = Parser::new();
@@ -3495,6 +6750,302 @@ mod extra_tests {
         assert!(cell.cluster != 0);
         assert_eq!(t.cluster_text(&cell), fam);
         assert_eq!(t.cursor(), (2, 0));
+    }
+
+    #[test]
+    fn kitty_graphics_chunked_raw_crops_placements_and_delete() {
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+        let png = encode_png_rgba(2, 2, &rgba).unwrap();
+        let b64 = base64_encode(&png);
+        let mut split = (b64.len() / 8) * 4;
+        if split == 0 || split >= b64.len() {
+            split = b64.len() / 2;
+        }
+        let mut t = Terminal::new(20, 8, 4096);
+        let mut p = Parser::new();
+        let seq = format!(
+            "\x1b_Ga=t,f=100,i=7,m=1;{}\x1b\\\x1b_Gm=0;{}\x1b\\",
+            &b64[..split],
+            &b64[split..]
+        );
+        t.feed(&mut p, seq.as_bytes());
+        assert_eq!(t.images.len(), 0);
+        assert_eq!(t.image_data.len(), 1);
+        assert_eq!(t.image_ids.get(&7), Some(&1));
+
+        // Place existing image with crop, custom size, placement id and z.
+        t.feed(&mut p, b"\x1b_Ga=p,i=7,p=9,c=4,r=2,x=1,y=0,w=1,h=1,z=-3;\x1b\\");
+        assert_eq!(t.images.len(), 1);
+        let img = &t.images[0];
+        assert_eq!((img.id, img.placement_id, img.data_id), (7, 9, 1));
+        assert_eq!((img.cell_w, img.cell_h, img.z), (4, 2, -3));
+        assert_eq!((img.src_x, img.src_y, img.src_w, img.src_h), (1, 0, 1, 1));
+
+        // Second placement without p gets default cells from the image.
+        t.feed(&mut p, b"\x1b_Ga=p,i=7,p=10;\x1b\\");
+        assert_eq!(t.images.len(), 2);
+        assert_eq!(t.images[1].cell_w, 1);
+
+        // Delete one placement by placement id.
+        t.feed(&mut p, b"\x1b_Ga=d,d=p,i=7,p=10;\x1b\\");
+        assert_eq!(t.images.len(), 1);
+
+        // Raw RGB upload (transmit only) converts to PNG.
+        let raw = [255u8, 0, 0, 0, 0, 255];
+        let seq = format!("\x1b_Ga=t,f=24,i=8,s=2,v=1;{}\x1b\\", base64_encode(&raw));
+        t.feed(&mut p, seq.as_bytes());
+        assert_eq!(t.image_data.len(), 2);
+        assert_eq!(decoded_png_dims(&t.image_data[1]), Some((2, 1)));
+        assert_eq!(t.image_ids.get(&8), Some(&2));
+
+        // Uppercase delete specifier removes image data too.
+        t.feed(&mut p, b"\x1b_Ga=d,d=I,i=8;\x1b\\");
+        assert!(!t.image_ids.contains_key(&8));
+        assert!(t.image_data[1].is_empty());
+
+        // d=a removes placements while keeping transmitted data.
+        t.feed(&mut p, b"\x1b_Ga=d,d=a;\x1b\\");
+        assert!(t.images.is_empty());
+        assert_eq!(t.image_data.len(), 2);
+        assert!(!t.image_data[0].is_empty());
+    }
+
+    #[test]
+    fn kitty_graphics_cursor_delete_and_rgba() {
+        let mut t = Terminal::new(20, 8, 4096);
+        let mut p = Parser::new();
+        let seq = format!(
+            "\x1b_Ga=T,f=32,i=12,s=1,v=1,c=2,r=1;{}\x1b\\",
+            base64_encode(&[10, 20, 30, 128])
+        );
+        t.feed(&mut p, seq.as_bytes());
+        assert_eq!(t.images.len(), 1);
+        assert_eq!(decoded_png_dims(&t.image_data[0]), Some((1, 1)));
+        t.feed(&mut p, b"\x1b_Ga=d,d=c;\x1b\\");
+        assert!(t.images.is_empty());
+        assert_eq!(t.image_ids.get(&12), Some(&1));
+    }
+
+    #[test]
+    fn kitty_animation_frames_control_and_query() {
+        let mut t = Terminal::new(20, 8, 4096);
+        let mut p = Parser::new();
+        let red = [255u8, 0, 0, 255].repeat(4);
+        t.feed(&mut p, format!("\x1b_Ga=t,f=32,i=20,s=2,v=2;{}\x1b\\", base64_encode(&red)).as_bytes());
+        assert_eq!(t.image_ids.get(&20), Some(&1));
+        t.replies.clear();
+        t.feed(&mut p, b"\x1b_Ga=q,i=20,e=f,r=1,X=1;\x1b\\");
+        let reply = String::from_utf8_lossy(&t.replies).into_owned();
+        assert!(reply.contains("e=f") && reply.contains("r=1") && reply.contains(";OK"), "{:?}", reply);
+        t.replies.clear();
+        t.feed(&mut p, b"\x1b_Ga=q,i=20,e=T,U=1;\x1b\\");
+        let reply = String::from_utf8_lossy(&t.replies).into_owned();
+        assert!(reply.contains("e=T") && reply.contains("U=1"), "{:?}", reply);
+
+        // Frame 2: 1x1 green rectangle at (1,0) composed over transparent root.
+        let green = [0u8, 255, 0, 255];
+        t.feed(&mut p, format!("\x1b_Ga=f,i=20,f=32,s=1,v=1,x=1,y=0,z=100;{}\x1b\\", base64_encode(&green)).as_bytes());
+        let anim = t.image_anims.get(&1).expect("animation");
+        assert_eq!(anim.frames.len(), 2);
+        assert_eq!(anim.gaps[1], 100);
+        let (fw, fh, rgba) = decode_png_rgba_full(&anim.frames[1]).unwrap();
+        assert_eq!((fw, fh), (2, 2));
+        assert_eq!((rgba[4], rgba[5], rgba[6]), (0, 255, 0));
+        assert_eq!(rgba[7], 255);
+
+        // Frame 3 composed over previous frame c=2 keeps green at (1,0), sets blue at (0,0).
+        let blue = [0u8, 0, 255, 255];
+        t.feed(&mut p, format!("\x1b_Ga=f,i=20,f=32,s=1,v=1,x=0,y=0,c=2,z=100;{}\x1b\\", base64_encode(&blue)).as_bytes());
+        let anim = t.image_anims.get(&1).unwrap();
+        assert_eq!(anim.frames.len(), 3);
+        let (_, _, rgba) = decode_png_rgba_full(&anim.frames[2]).unwrap();
+        assert_eq!((rgba[0], rgba[1], rgba[2]), (0, 0, 255));
+        assert_eq!((rgba[4], rgba[5], rgba[6]), (0, 255, 0));
+
+        // Client-driven current frame + terminal-driven loop with gaps.
+        t.feed(&mut p, b"\x1b_Ga=a,i=20,c=2;\x1b\\");
+        assert_eq!(t.image_anims[&1].current, 1);
+        t.feed(&mut p, b"\x1b_Ga=a,i=20,r=2,z=100;\x1b\\");
+        t.feed(&mut p, b"\x1b_Ga=a,i=20,s=3;\x1b\\");
+        assert!(t.image_anims[&1].playing);
+        assert!(!t.tick_animations(50));
+        assert_eq!(t.image_anims[&1].current, 1);
+        assert!(t.tick_animations(150));
+        assert_eq!(t.image_anims[&1].current, 2);
+        assert!(t.next_animation_deadline().is_some());
+        assert!(t.tick_animations(260));
+        assert_eq!(t.image_anims[&1].current, 0);
+        t.feed(&mut p, b"\x1b_Ga=a,i=20,s=1;\x1b\\");
+        assert!(!t.image_anims[&1].playing);
+        let (_, _, root_zero) = decode_png_rgba_full(t.image_frame_bytes(1).unwrap()).unwrap();
+        assert_eq!((root_zero[0], root_zero[1], root_zero[2]), (255, 0, 0));
+
+        // Deleting data drops animation state too.
+        t.feed(&mut p, b"\x1b_Ga=d,d=I,i=20;\x1b\\");
+        assert!(!t.image_anims.contains_key(&1));
+    }
+
+    #[test]
+    fn kitty_indexed_tempfile_numbers_relative_and_msb_placeholders() {
+        let mut t = Terminal::new(20, 8, 4096);
+        let mut p = Parser::new();
+        // Indexed formats f=8 and f=16 use the terminal palette.
+        t.feed(&mut p, format!("\x1b_Ga=t,f=8,i=1,s=2,v=1;{}\x1b\\", base64_encode(&[1u8, 15])).as_bytes());
+        t.feed(&mut p, format!("\x1b_Ga=t,f=16,i=2,s=1,v=1;{}\x1b\\", base64_encode(&[1u8, 128])).as_bytes());
+        let (_, _, px8) = decode_png_rgba_full(&t.image_data[0]).unwrap();
+        let pal1 = default_palette_rgb(1);
+        assert_eq!((px8[0], px8[1], px8[2], px8[3]), (((pal1 >> 16) & 0xff) as u8, ((pal1 >> 8) & 0xff) as u8, (pal1 & 0xff) as u8, 255));
+        let (_, _, px16) = decode_png_rgba_full(&t.image_data[1]).unwrap();
+        assert_eq!(px16[3], 128);
+
+        // Temporary-file medium t=t: only known temp dirs + marker path, then unlinked.
+        let rgba = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+        let png = encode_png_rgba(2, 2, &rgba).unwrap();
+        let path = std::env::temp_dir().join(format!("vesper-tty-graphics-protocol-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        let path_bytes = path.to_string_lossy().as_bytes().to_vec();
+        t.feed(&mut p, format!("\x1b_Gf=100,i=3,t=t;{}\x1b\\", base64_encode(&path_bytes)).as_bytes());
+        assert_eq!(t.image_ids.get(&3), Some(&3));
+        assert!(!path.exists(), "temporary file should be deleted");
+        let bad = std::env::temp_dir().join(format!("vesper-not-allowed-{}.png", std::process::id()));
+        std::fs::write(&bad, &png).unwrap();
+        let bad_bytes = bad.to_string_lossy().as_bytes().to_vec();
+        t.feed(&mut p, format!("\x1b_Gf=100,i=4,t=t;{}\x1b\\", base64_encode(&bad_bytes)).as_bytes());
+        assert!(!t.image_ids.contains_key(&4));
+        assert!(bad.exists(), "non-marker temp file must not be deleted");
+        let _ = std::fs::remove_file(&bad);
+
+        // Image numbers: creation returns i=<new id>,I=<num>, later commands target newest.
+        t.replies.clear();
+        let px = [10u8, 20, 30, 255];
+        t.feed(&mut p, format!("\x1b_Ga=t,f=32,I=99,s=1,v=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        let reply = String::from_utf8_lossy(&t.replies).into_owned();
+        assert!(reply.contains("I=99") && reply.contains(";OK"), "{:?}", reply);
+        let num_id = t.image_numbers[&99];
+        assert!(reply.contains(&format!("i={}", num_id)), "{:?}", reply);
+        t.feed(&mut p, b"\x1b_Ga=p,I=99,c=2,r=1;\x1b\\");
+        assert_eq!(t.images.last().map(|i| i.id), Some(num_id));
+        t.feed(&mut p, format!("\x1b_Ga=t,f=32,I=99,s=1,v=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        let num_id2 = t.image_numbers[&99];
+        assert_ne!(num_id, num_id2);
+        t.feed(&mut p, b"\x1b_Ga=d,d=p,I=99;\x1b\\");
+        assert!(!t.images.iter().any(|i| i.id == num_id2));
+
+        // Relative placements: P/Q parent lookup + H/V cell offsets, cascade delete.
+        t.feed(&mut p, format!("\x1b_Ga=T,f=32,i=50,p=1,s=1,v=1,c=1,r=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        t.feed(&mut p, format!("\x1b_Ga=t,f=32,i=60,s=1,v=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        t.feed(&mut p, b"\x1b_Ga=p,i=60,p=2,P=50,Q=1,H=3,V=2,c=1,r=1;\x1b\\");
+        let rel = t.images.iter().find(|i| i.id == 60 && i.placement_id == 2).unwrap();
+        let parent = t.images.iter().find(|i| i.id == 50 && i.placement_id == 1).unwrap();
+        let resolved = t.resolved_images(0, t.rows());
+        let rimg = resolved.iter().find(|i| i.id == 60 && i.placement_id == 2).unwrap();
+        assert_eq!(rimg.line, parent.line + 2);
+        assert_eq!(rimg.col, parent.col + 3);
+        assert_eq!(rel.rel_h, 3);
+        t.feed(&mut p, b"\x1b_Ga=d,d=p,i=50,p=1;\x1b\\");
+        assert!(!t.images.iter().any(|i| i.id == 60 && i.placement_id == 2));
+
+        // Placeholder MSB third diacritic plus virtual placement dimensions.
+        let big_id = 42u32 + (2 << 24);
+        t.feed(&mut p, format!("\x1b_Ga=t,f=32,i={},s=1,v=1;{}\x1b\\", big_id, base64_encode(&px)).as_bytes());
+        t.feed(&mut p, format!("\x1b_Ga=p,U=1,i={};\x1b\\", big_id).as_bytes());
+        let d0 = char::from_u32(KITTY_ROWCOL_DIACRITICS[0]).unwrap();
+        let d1 = char::from_u32(KITTY_ROWCOL_DIACRITICS[1]).unwrap();
+        let d2 = char::from_u32(KITTY_ROWCOL_DIACRITICS[2]).unwrap();
+        t.feed(&mut p, b"\x1b[2J\x1b[H\x1b[38;2;0;0;42m");
+        let seq = format!("\u{10EEEE}{d0}{d0}{d2}\u{10EEEE}{d0}{d1}{d2}");
+        t.feed(&mut p, seq.as_bytes());
+        let ph = t.placeholder_images(0, t.rows());
+        assert!(ph.iter().any(|i| i.id == big_id && i.cell_w == 2 && i.cell_h == 1), "{:?}", ph);
+    }
+
+    #[test]
+    fn kitty_file_shm_and_unicode_placeholders() {
+        let rgba = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+        let png = encode_png_rgba(2, 2, &rgba).unwrap();
+        let mut t = Terminal::new(12, 4, 4096);
+        let mut p = Parser::new();
+
+        // File transmission (regular PNG under temp dir).
+        let path = std::env::temp_dir().join(format!("vesper-kitty-test-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        let path_bytes = path.to_string_lossy().as_bytes().to_vec();
+        t.feed(&mut p, format!("\x1b_Gf=100,i=30,t=f;{}\x1b\\", base64_encode(&path_bytes)).as_bytes());
+        assert_eq!(t.image_ids.get(&30), Some(&1));
+        assert_eq!(decoded_png_dims(&t.image_data[0]), Some((2, 2)));
+
+        // Sensitive device/sys paths are refused.
+        t.feed(&mut p, format!("\x1b_Gf=100,i=31,t=f;{}\x1b\\", base64_encode(b"/proc/self/cmdline")).as_bytes());
+        assert!(!t.image_ids.contains_key(&31));
+
+        // Shared-memory transmission.
+        let shm_name = format!("/vesper-kitty-test-{}", std::process::id());
+        let cname = std::ffi::CString::new(shm_name.as_str()).unwrap();
+        unsafe {
+            let fd = libc::shm_open(cname.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600);
+            assert!(fd >= 0);
+            let mut off = 0usize;
+            while off < png.len() {
+                let n = libc::write(fd, png[off..].as_ptr() as *const libc::c_void, png.len() - off);
+                assert!(n > 0);
+                off += n as usize;
+            }
+            libc::close(fd);
+        }
+        t.feed(&mut p, format!("\x1b_Gf=100,i=32,t=s;{}\x1b\\", base64_encode(shm_name.as_bytes())).as_bytes());
+        assert_eq!(t.image_ids.get(&32), Some(&2));
+        unsafe {
+            let fd = libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0);
+            assert!(fd < 0, "terminal should unlink shm object");
+        }
+        let _ = std::fs::remove_file(&path);
+
+        // Unicode placeholder grid with virtual placement, diacritics and underline placement id.
+        t.feed(&mut p, b"\x1b_Ga=p,U=1,i=30,p=9,c=2,r=2;\x1b\\");
+        let d0 = char::from_u32(KITTY_ROWCOL_DIACRITICS[0]).unwrap();
+        let d1 = char::from_u32(KITTY_ROWCOL_DIACRITICS[1]).unwrap();
+        let seq = format!(
+            "\x1b[H\x1b[38;2;0;0;30m\x1b[58;2;0;0;9m\
+             \u{10EEEE}{d0}{d0}\u{10EEEE}{d0}{d1}\r\n\
+             \u{10EEEE}{d1}{d0}\u{10EEEE}{d1}{d1}"
+        );
+        t.feed(&mut p, seq.as_bytes());
+        let cells = t.line_cells(0).unwrap();
+        assert_eq!(cells[0].ch(), '\u{10EEEE}');
+        let ph = t.placeholder_images(0, t.rows());
+        assert_eq!(ph.len(), 1);
+        assert_eq!((ph[0].id, ph[0].placement_id, ph[0].data_id), (30, 9, 1));
+        assert_eq!((ph[0].line, ph[0].col, ph[0].cell_w, ph[0].cell_h), (0, 0, 2, 2));
+    }
+
+    #[test]
+    fn kitty_transient_hints_and_24bit_sixel_palette() {
+        let mut t = Terminal::new(20, 8, 4096);
+        let mut p = Parser::new();
+        let px = [1u8, 2, 3, 255];
+        t.feed(&mut p, format!("\x1b_Ga=t,f=32,i=40,s=1,v=1,N=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        assert!(t.image_is_transient(1));
+        t.feed(&mut p, format!("\x1b_Ga=f,i=40,f=32,s=1,v=1,N=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        t.feed(&mut p, b"\x1b_Ga=a,i=40,c=2;\x1b\\");
+        assert!(t.image_is_transient(1));
+
+        // Non-transient root, frame composed over non-transient frame stays non-transient,
+        // then editing that frame with N=1 propagates the hint.
+        t.feed(&mut p, format!("\x1b_Ga=t,f=32,i=41,s=1,v=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        assert!(!t.image_is_transient(2));
+        t.feed(&mut p, format!("\x1b_Ga=f,i=41,f=32,s=1,v=1,x=0,y=0,c=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        t.feed(&mut p, b"\x1b_Ga=a,i=41,c=2;\x1b\\");
+        assert!(!t.image_is_transient(2));
+        t.feed(&mut p, format!("\x1b_Ga=f,i=41,f=32,s=1,v=1,x=0,y=0,r=2,N=1;{}\x1b\\", base64_encode(&px)).as_bytes());
+        assert!(t.image_is_transient(2));
+
+        // 24-bit sixel palette values (>100 are treated as raw 0..255).
+        let mut s = Terminal::new(20, 8, 4096);
+        let mut sp = Parser::new();
+        s.feed(&mut sp, b"\x1bPq#0;2;255;128;0#0~\x1b\\");
+        let png = &s.image_data[0];
+        let (_, _, rgba) = decode_png_rgba_full(png).unwrap();
+        assert_eq!((rgba[0], rgba[1], rgba[2], rgba[3]), (255, 128, 0, 255));
     }
 
     #[test]
@@ -3552,5 +7103,317 @@ mod extra_tests {
         // Helix (crossterm) emits a second 1049l on exit; it must be a no-op.
         t.feed(&mut p, b"\x1b[?1049l");
         assert_eq!(t.cursor(), moved);
+    }
+
+    #[test]
+    fn custom_tab_stops_export_and_use() {
+        let (mut t, mut p) = term(24, 3);
+        run(&mut t, &mut p, "\t");
+        assert_eq!(t.cursor().0, 8);
+        run(&mut t, &mut p, "\t");
+        assert_eq!(t.cursor().0, 16);
+        run(&mut t, &mut p, "\x1b[Z");
+        assert_eq!(t.cursor().0, 8);
+        run(&mut t, &mut p, "\x1b[2Z");
+        assert_eq!(t.cursor().0, 0);
+
+        // Clear all stops and install a custom one at column 5.
+        run(&mut t, &mut p, "\x1b[3g\x1b[1;5H\x1bH\x1b[1;1H\t");
+        assert_eq!(t.cursor().0, 4);
+        run(&mut t, &mut p, "\x1b[1;5H\x1b[g\x1b[1;1H\t");
+        assert_eq!(t.cursor().0, 23);
+    }
+
+    #[test]
+    fn rectangular_erase_fill_copy() {
+        let (mut t, mut p) = term(6, 4);
+        run(&mut t, &mut p, "abcdef\r\nghijkl\r\nmnopqr\r\nstuvwx");
+        run(&mut t, &mut p, "\x1b[2;2;3;4$z");
+        let row = |t: &Terminal, y: usize| -> String {
+            (0..6).map(|x| t.screen().cell(x, y).ch()).collect()
+        };
+        assert_eq!(row(&t, 0), "abcdef");
+        assert_eq!(row(&t, 1), "g   kl");
+        assert_eq!(row(&t, 2), "m   qr");
+        assert_eq!(row(&t, 3), "stuvwx");
+
+        run(&mut t, &mut p, "\x1b[35;1;5;1;6$x");
+        assert_eq!(row(&t, 0), "abcd##");
+
+        run(&mut t, &mut p, "\x1b[1;1;1;2;1;1;4;5;0$v");
+        assert_eq!(row(&t, 3), "stuvab");
+
+        // Erasing one half of a wide glyph removes the orphaned partner.
+        let (mut t, mut p) = term(6, 2);
+        run(&mut t, &mut p, "a界bc");
+        run(&mut t, &mut p, "\x1b[1;2;1;2$z");
+        let cells: Vec<char> = (0..6).map(|x| t.screen().cell(x, 0).ch()).collect();
+        assert_eq!(cells[0], 'a');
+        assert_eq!(cells[1], ' ');
+        assert_eq!(cells[2], ' ');
+        assert_eq!(cells[3], 'b');
+    }
+
+    #[test]
+    fn overline_and_decrqss_report() {
+        let (mut t, mut p) = term(10, 2);
+        run(&mut t, &mut p, "\x1b[53;58;2;1;2;3mA\x1b[55mB");
+        let a = t.screen().cell(0, 0);
+        let b = t.screen().cell(1, 0);
+        assert_ne!(a.ul_color & UL_OVERLINE, 0);
+        assert_eq!(a.ul_color & 0x00ff_ffff, 0x010203);
+        assert_eq!(b.ul_color & UL_OVERLINE, 0);
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[53m\x1bP$qm\x1b\\");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert!(r.contains("1$r") && r.contains(";53m"), "{:?}", r);
+        run(&mut t, &mut p, "\x1b[55m");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1bP$qm\x1b\\");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert!(!r.contains(";53m"), "{:?}", r);
+    }
+
+    #[test]
+    fn modes_decbkm_lnm_decnkm_and_decrqm() {
+        let (mut t, mut p) = term(10, 3);
+        run(&mut t, &mut p, "\x1b[?67h\x1b[20h\x1b[?66h");
+        assert!(t.backspace_bs && t.newline_mode && t.app_keypad);
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?67$p\x1b[?66$p\x1b[20$p");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert!(r.contains("\x1b[?67;1$y"), "{:?}", r);
+        assert!(r.contains("\x1b[?66;1$y"), "{:?}", r);
+        assert!(r.contains("\x1b[20;1$y"), "{:?}", r);
+        run(&mut t, &mut p, "\x1b[?67l\x1b[20l\x1b[?66l");
+        assert!(!t.backspace_bs && !t.newline_mode && !t.app_keypad);
+        run(&mut t, &mut p, "\x1b[?67h\x1b[!p");
+        assert!(!t.backspace_bs);
+    }
+
+    #[test]
+    fn osc22_pointer_shapes() {
+        let (mut t, mut p) = term(10, 3);
+        assert_eq!(t.pointer_shape, PointerShape::Default);
+        run(&mut t, &mut p, "\x1b]22;pointer\x1b\\");
+        assert_eq!(t.pointer_shape, PointerShape::Pointer);
+        run(&mut t, &mut p, "\x1b]22;xterm\x1b\\");
+        assert_eq!(t.pointer_shape, PointerShape::Text);
+        run(&mut t, &mut p, "\x1b]22;bogus\x1b\\");
+        assert_eq!(t.pointer_shape, PointerShape::Text);
+        run(&mut t, &mut p, "\x1b]22;crosshair\x1b\\");
+        assert_eq!(t.pointer_shape, PointerShape::Crosshair);
+        run(&mut t, &mut p, "\x1bc");
+        assert_eq!(t.pointer_shape, PointerShape::Default);
+    }
+
+    #[test]
+    fn title_stack_push_pop() {
+        let (mut t, mut p) = term(20, 3);
+        run(&mut t, &mut p, "\x1b]2;one\x07\x1b[22t\x1b]2;two\x07\x1b[22t\x1b]2;three\x07");
+        assert_eq!(t.title, "three");
+        run(&mut t, &mut p, "\x1b[23t");
+        assert_eq!(t.title, "two");
+        run(&mut t, &mut p, "\x1b[23t");
+        assert_eq!(t.title, "one");
+        run(&mut t, &mut p, "\x1b[23t");
+        assert_eq!(t.title, "one");
+        for i in 0..12 {
+            let seq = format!("\x1b]2;t{}\x07\x1b[22t", i);
+            run(&mut t, &mut p, &seq);
+        }
+        assert!(t.title_stack.len() <= 10);
+    }
+
+    #[test]
+    fn decrqcra_rect_checksum() {
+        let (mut t, mut p) = term(6, 3);
+        run(&mut t, &mut p, "ABC\r\nDEF");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[1;1;1;1;2;3*y");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert_eq!(r, "\x1bP1!~0195\x1b\\");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[2;1;1;1;1;1*y");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert_eq!(r, "\x1bP2!~0041\x1b\\");
+    }
+
+    #[test]
+    fn decsca_protection_selective_erase_and_decrqss() {
+        let (mut t, mut p) = term(10, 3);
+        run(&mut t, &mut p, "\x1b[1\"qAB\x1b[0m\x1b[0\"qCD");
+        assert_ne!(t.screen().cell(0, 0).ul_color & UL_PROTECTED, 0);
+        assert_ne!(t.screen().cell(1, 0).ul_color & UL_PROTECTED, 0);
+        assert_eq!(t.screen().cell(2, 0).ul_color & UL_PROTECTED, 0);
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[1\"q\x1bP$q\"q\x1b\\");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert!(r.contains("1$r1\"q"), "{:?}", r);
+
+        run(&mut t, &mut p, "\x1b[0\"q\x1b[2D\x1b[K");
+        let row0: String = (0..10).map(|x| t.screen().cell(x, 0).ch()).collect();
+        assert_eq!(&row0[..4], "AB  ");
+        run(&mut t, &mut p, "\r\nhello\x1b[2J");
+        let row0: String = (0..10).map(|x| t.screen().cell(x, 0).ch()).collect();
+        let row1: String = (0..10).map(|x| t.screen().cell(x, 1).ch()).collect();
+        assert_eq!(&row0[..2], "AB");
+        assert!(row1.chars().all(|c| c == ' '), "{:?}", row1);
+    }
+
+    #[test]
+    fn xtsave_xtrestore_private_modes() {
+        let (mut t, mut p) = term(10, 3);
+        run(&mut t, &mut p, "\x1b[?7h\x1b[?67h\x1b[?2004h\x1b[?7;67;2004s");
+        run(&mut t, &mut p, "\x1b[?7l\x1b[?67l\x1b[?2004l");
+        assert!(!t.screen().autowrap && !t.backspace_bs && !t.bracketed_paste);
+        run(&mut t, &mut p, "\x1b[?7;67;2004r");
+        assert!(t.screen().autowrap && t.backspace_bs && t.bracketed_paste);
+        run(&mut t, &mut p, "\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?7r");
+        assert!(!t.screen().autowrap);
+    }
+
+    #[test]
+    fn charsets_designation_shift_and_dec_graphics() {
+        let (mut t, mut p) = term(20, 2);
+        run(&mut t, &mut p, "\x1b(0lqk");
+        run(&mut t, &mut p, "\x0eAB");
+        run(&mut t, &mut p, "\x0fq");
+        run(&mut t, &mut p, "\x1b)Ax");
+        run(&mut t, &mut p, "\x0e#\x0f");
+        run(&mut t, &mut p, "\x1b*0\x1bNqZ");
+        let row: String = (0..10).map(|x| t.screen().cell(x, 0).ch()).collect();
+        assert_eq!(row, "┌─┐AB─│£─Z");
+        run(&mut t, &mut p, "\x1b(A\x1b7\x1b(B#\x1b8#");
+        assert_eq!(t.screen().cell(10, 0).ch(), '£');
+        run(&mut t, &mut p, "\x1bc#");
+        assert_eq!(t.screen().cell(0, 0).ch(), '#');
+    }
+
+    #[test]
+    fn decsera_preserves_protected_cells() {
+        let (mut t, mut p) = term(6, 2);
+        run(&mut t, &mut p, "\x1b[1\"qAB\x1b[0\"qCD\r\nEFGH");
+        run(&mut t, &mut p, "\x1b[1;1;2;6${");
+        let row0: String = (0..6).map(|x| t.screen().cell(x, 0).ch()).collect();
+        let row1: String = (0..6).map(|x| t.screen().cell(x, 1).ch()).collect();
+        assert_eq!(&row0[..2], "AB");
+        assert!(row0[2..].chars().all(|c| c == ' '), "{:?}", row0);
+        assert!(row1.chars().all(|c| c == ' '), "{:?}", row1);
+    }
+
+    #[test]
+    fn osc633_shell_integration_aliases() {
+        let (mut t, mut p) = term(30, 4);
+        run(&mut t, &mut p, "\x1b]633;A\x07$ \x1b]633;B\x07echo hi\r\n\x1b]633;C\x07ok\r\n\x1b]633;D;0\x07");
+        let kinds: Vec<char> = t.prompt_marks.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, vec!['A', 'B', 'C', 'D']);
+        let entries = t.prompt_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].cmdline.as_deref(), Some("echo hi"));
+        assert_eq!(entries[0].exit_code, Some(0));
+    }
+
+    #[test]
+    fn xtqmodkeys_query() {
+        let (mut t, mut p) = term(10, 2);
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?4m");
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[>4;0m");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[>4;2m\x1b[?4m");
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[>4;2m");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[>4;0m\x1b[?4m");
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[>4;0m");
+    }
+
+    #[test]
+    fn iterm2_user_vars_and_badge_format() {
+        let (mut t, mut p) = term(12, 2);
+        run(&mut t, &mut p, "\x1b]1337;SetUserVar=foo=aGVsbG8=\x07");
+        assert_eq!(t.user_vars, vec![("foo".to_string(), "hello".to_string())]);
+        assert_eq!(t.user_vars_text(), "foo=hello\n");
+        run(&mut t, &mut p, "\x1b]2;work\x07\x1b]7;file:///tmp\x07");
+        run(&mut t, &mut p, "\x1b]1337;SetBadgeFormat=W1wodXNlci5mb28pQFwoc2Vzc2lvbi5uYW1lKV0=\x07");
+        assert_eq!(t.badge_text().as_deref(), Some("[hello@work]"));
+        run(&mut t, &mut p, "\x1b]1337;SetUserVar=foo=d29ybGQ=\x07");
+        assert_eq!(t.badge_text().as_deref(), Some("[world@work]"));
+        run(&mut t, &mut p, "\x1b]1337;SetBadgeFormat=\x07");
+        assert_eq!(t.badge_text(), None);
+    }
+
+    #[test]
+    fn left_right_margins_declrmm_decslrm() {
+        let (mut t, mut p) = term(10, 3);
+        run(&mut t, &mut p, "ABCDEFGHIJ\x1b[1;1H\x1b[?69h\x1b[2;8s");
+        assert_eq!(t.cursor(), (1, 0));
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?69$p");
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[?69;1$y");
+        run(&mut t, &mut p, "\r");
+        assert_eq!(t.cursor(), (1, 0));
+        run(&mut t, &mut p, "\t");
+        assert_eq!(t.cursor(), (7, 0));
+        run(&mut t, &mut p, "\x1b[99C");
+        assert_eq!(t.cursor(), (7, 0));
+        run(&mut t, &mut p, "\x1b[99D");
+        assert_eq!(t.cursor(), (1, 0));
+        run(&mut t, &mut p, "\x1b[3G");
+        assert_eq!(t.cursor(), (2, 0));
+        run(&mut t, &mut p, "\x1b[1;2H\x1b[K");
+        assert_eq!(t.screen().cell(0, 0).ch(), 'A');
+        for x in 1..=7 {
+            assert_eq!(t.screen().cell(x, 0).ch(), ' ', "x={}", x);
+        }
+        assert_eq!(t.screen().cell(8, 0).ch(), 'I');
+        assert_eq!(t.screen().cell(9, 0).ch(), 'J');
+        run(&mut t, &mut p, "\x1b[!p\x1b[1;1Habc\r");
+        assert_eq!(t.cursor(), (0, 0));
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?69$p");
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[?69;2$y");
+    }
+
+    #[test]
+    fn reverse_video_reverse_wrap_and_alt_scroll_modes() {
+        let (mut t, mut p) = term(4, 2);
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?1007$p");
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[?1007;1$y");
+        run(&mut t, &mut p, "\x1b[?1007l");
+        assert!(!t.alternate_scroll);
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?1007$p\x1b[?5h\x1b[?45h");
+        assert!(t.reverse_video && t.reverse_wrap);
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[?1007;2$y");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?5$p\x1b[?45$p");
+        assert_eq!(String::from_utf8_lossy(&t.replies), "\x1b[?5;1$y\x1b[?45;1$y");
+        run(&mut t, &mut p, "ab\r\ncd\x1b[2;1H\x08");
+        assert_eq!(t.cursor(), (3, 0));
+        run(&mut t, &mut p, "\x1b[?45l\x1b[2;1H\x08");
+        assert_eq!(t.cursor(), (0, 1));
+        run(&mut t, &mut p, "\x1b[!p");
+        assert!(!t.reverse_video && !t.reverse_wrap && t.alternate_scroll);
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[?1007$p\x1b[?5$p");
+        assert!(String::from_utf8_lossy(&t.replies).contains("?1007;1$y"));
+        assert!(String::from_utf8_lossy(&t.replies).contains("?5;2$y"));
+    }
+
+    #[test]
+    fn xtwinops_extended_reports_and_window_title() {
+        let (mut t, mut p) = term(20, 5);
+        t.set_cell_pixels(9, 17);
+        run(&mut t, &mut p, "\x1b]2;My Window\x07");
+        t.replies.clear();
+        run(&mut t, &mut p, "\x1b[15t\x1b[16t\x1b[19t\x1b[20t\x1b[21t");
+        let r = String::from_utf8_lossy(&t.replies);
+        assert!(r.contains("\x1b[5;85;180t"), "{:?}", r);
+        assert!(r.contains("\x1b[6;17;9t"), "{:?}", r);
+        assert!(r.contains("\x1b[9;5;20t"), "{:?}", r);
+        assert!(r.contains("\x1b]LMy Window\x1b\\"), "{:?}", r);
+        assert!(r.contains("\x1b]lMy Window\x1b\\"), "{:?}", r);
     }
 }

@@ -1,14 +1,17 @@
 #![allow(non_upper_case_globals)]
 mod config;
+mod a11y;
 mod font;
 mod input;
 mod math;
 mod pty;
 mod render;
+mod session;
 mod smart;
 mod syscolor;
 mod term;
 mod tree;
+mod unicode_tables;
 mod url;
 mod util;
 mod wayland;
@@ -29,6 +32,12 @@ fn usage() -> &'static str {
         "      --app-id ID         Alias for --class\n",
         "      --check-config      Validate configuration and exit\n",
         "      --restore           Restore layout saved on exit (tabs/panes/cwds)\n",
+        "      --daemon            Run the persistent session daemon\n",
+        "  -s, --session NAME      Attach or create a persistent daemon session\n",
+        "      --list-sessions     List daemon sessions\n",
+        "      --kill-session NAME Kill a daemon session\n",
+        "      --rename-session OLD=NEW Rename a daemon session\n",
+        "      --new-session       Start a window attached to a fresh named session\n",
     )
 }
 
@@ -36,6 +45,20 @@ fn parse_geometry(v: &str) -> Option<(i32, i32)> {
     let (w, h) = v.split_once(['x', 'X'])?;
     let (w, h) = (w.trim().parse::<i32>().ok()?, h.trim().parse::<i32>().ok()?);
     (w >= 200 && h >= 100).then_some((w, h))
+}
+
+fn parse_rename_spec(spec: &str) -> Result<(String, String), String> {
+    let Some((old, new)) = spec.split_once('=') else {
+        return Err("--rename-session expects OLD=NEW".into());
+    };
+    let (old, new) = (old.trim(), new.trim());
+    if old.is_empty() || new.is_empty() {
+        return Err("--rename-session requires non-empty OLD and NEW names".into());
+    }
+    if old == new {
+        return Err("--rename-session OLD and NEW must differ".into());
+    }
+    Ok((old.to_string(), new.to_string()))
 }
 
 fn main() {
@@ -49,11 +72,17 @@ fn main() {
     let mut app_id: Option<String> = None;
     let mut check_config = false;
     let mut restore = false;
+    let mut session: Option<String> = None;
+    let mut daemon = false;
+    let mut list_sessions = false;
+    let mut kill_session: Option<String> = None;
+    let mut rename_session: Option<String> = None;
+    let mut new_session = false;
     let mut i = 0usize;
     while i < args.len() {
         let raw = &args[i];
         let (flag, inline) = match raw.split_once('=') {
-            Some((f, v)) if matches!(f, "--config" | "--cwd" | "--command" | "--geometry" | "--title" | "--class" | "--app-id") => (f, Some(v.to_string())),
+            Some((f, v)) if matches!(f, "--config" | "--cwd" | "--command" | "--geometry" | "--title" | "--class" | "--app-id" | "--session" | "-s" | "--kill-session" | "--rename-session") => (f, Some(v.to_string())),
             _ => (raw.as_str(), None),
         };
         match flag {
@@ -68,7 +97,10 @@ fn main() {
             "--fullscreen" => fullscreen = true,
             "--check-config" => check_config = true,
             "--restore" => restore = true,
-            "--config" | "--cwd" | "-d" | "--command" | "-e" | "--geometry" | "--title" | "--class" | "--app-id" => {
+            "--daemon" => daemon = true,
+            "--list-sessions" => list_sessions = true,
+            "--new-session" => new_session = true,
+            "--config" | "--cwd" | "-d" | "--command" | "-e" | "--geometry" | "--title" | "--class" | "--app-id" | "--session" | "-s" | "--kill-session" | "--rename-session" => {
                 let val = match inline {
                     Some(v) => v,
                     None => {
@@ -88,6 +120,9 @@ fn main() {
                     "--command" | "-e" => command = Some(val),
                     "--title" => title = Some(val),
                     "--class" | "--app-id" => app_id = Some(val),
+                    "--session" | "-s" => session = Some(val),
+                    "--kill-session" => kill_session = Some(val),
+                    "--rename-session" => rename_session = Some(val),
                     "--geometry" => match parse_geometry(&val) {
                         Some(g) => geometry = Some(g),
                         None => {
@@ -106,6 +141,76 @@ fn main() {
         }
         i += 1;
     }
+    if let Some(s) = &session {
+        if s.trim().is_empty() {
+            eprintln!("vesper: --session requires a non-empty name");
+            std::process::exit(2);
+        }
+    }
+    if daemon {
+        if let Err(e) = session::daemon_main() {
+            eprintln!("vesper: daemon: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    if list_sessions {
+        match session::list_sessions_default() {
+            Ok(list) if list.is_empty() => println!("no sessions"),
+            Ok(list) => {
+                for l in list {
+                    println!("{}", l);
+                }
+            }
+            Err(e) => {
+                eprintln!("vesper: session daemon unavailable: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(spec) = rename_session {
+        let (old, new) = match parse_rename_spec(&spec) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("vesper: {}", e);
+                std::process::exit(2);
+            }
+        };
+        match session::rename_session(&old, &new) {
+            Ok(true) => println!("renamed {} -> {}", old, new),
+            Ok(false) => {
+                eprintln!("vesper: rename failed for {}", old);
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("vesper: session daemon unavailable: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if new_session && session.is_none() {
+        session = Some(format!("s{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+    }
+    if let Some(name) = kill_session {
+        if name.trim().is_empty() {
+            eprintln!("vesper: --kill-session requires a non-empty name");
+            std::process::exit(2);
+        }
+        match session::kill_session(&name) {
+            Ok(true) => println!("killed {}", name),
+            Ok(false) => {
+                eprintln!("vesper: session not found: {}", name);
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("vesper: session daemon unavailable: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if check_config {
         let cfg = config::Config::load_with(config.as_deref(), cwd.as_deref(), command.as_deref());
         if cfg.diagnostics.is_empty() {
@@ -123,8 +228,26 @@ fn main() {
         title.as_deref(),
         app_id.as_deref(),
         restore,
+        session.as_deref(),
     ) {
         eprintln!("vesper: {}", e);
         std::process::exit(1);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_spec_validation() {
+        assert_eq!(parse_rename_spec("old=new"), Ok(("old".into(), "new".into())));
+        assert_eq!(parse_rename_spec(" old = new "), Ok(("old".into(), "new".into())));
+        assert_eq!(parse_rename_spec("a=b=c").unwrap(), ("a".into(), "b=c".into()));
+        assert!(parse_rename_spec("old").is_err());
+        assert!(parse_rename_spec("=new").is_err());
+        assert!(parse_rename_spec("old=").is_err());
+        assert!(parse_rename_spec("same=same").is_err());
     }
 }

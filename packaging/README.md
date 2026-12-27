@@ -8,5 +8,7 @@
   `dpkg-buildpackage -b -us -uc` (or use it as a reference for a distro package).
   `rules` builds with `cargo --locked` and runs the test suite.
 
+All recipes also install Bash/Zsh/Fish completions from `packaging/completions/` and
+the AppStream metainfo file `packaging/vesper.metainfo.xml`.
 All recipes install the same files as the Arch package; keep the file lists in
 sync when adding assets.
