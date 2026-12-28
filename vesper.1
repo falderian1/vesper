@@ -57,8 +57,9 @@ font_bold_italic, font_size (6..96, default 18), alpha (0.1..1.0, default 0.92),
 padding (0..64, default 8), pane_gap (0..64, default 1), margin (0..64, default 0),
 tab_bar (auto|always|never, default auto), inactive_dim (true|false), focus_follow_mouse
 (true|false), line_height (0.8..2.0, default 1.0),
-theme (auto|dark|light, default auto), scheme (default|flexoki|vscode|kanso|gruvbox|solarized|dracula|nord|catppuccin-mocha|tokyo-night, aliases
-kanagawa; default default), scale (0.5..4.0 or auto), scrollback_kb (0..65536,
+theme (auto|dark|light, default auto), scheme (one of 40 premade schemes,
+see --theme-preview for the full list; aliases kanagawa, night-owl, winter;
+default default), scale (0.5..4.0 or auto), scrollback_kb (0..65536,
 default 1024), shell, cursor_blink, bell, scrollbar, confirm_close,
 search_scope (pane|all), copy_on_select (true|false), osc52_write (true|false),
 screen_reader (true|false, speak focused controls/status/notifications via spd-say),
@@ -68,7 +69,7 @@ title, app_id/class, key_repeat_rate (0..500), key_repeat_delay (0..10000), and
 \fBkey_<command-id> = chord\fR keybinding overrides (ids include detach-pane, detach-tab,
 merge-tab, pane-move-tab, pane-next-tab, pane-prev-tab, select-all, clear-scrollback,
 reset-terminal, prompt-prev, prompt-next, prompt-prev-failed, prompt-next-failed,
-prompt-first, prompt-last, prompt-copy-command, prompt-copy-output, prompt-prev-output, prompt-next-output, prompt-copy-cwd, detach-session, new-session-window, list-sessions, attach-session, equalize-splits, mark-prev, mark-next, move-tab-left, move-tab-right, copy-line, close-other-panes, close-other-tabs, close-tab, pick-tab, cycle-scheme, toggle-tab-bar, toggle-dnd, dismiss-toasts, toggle-broadcast-input, resize-pane-left, resize-pane-right, resize-pane-up, resize-pane-down, copy-user-vars, scheme-gruvbox, scheme-solarized, scheme-dracula, scheme-nord, scheme-catppuccin-mocha, scheme-tokyo-night,
+prompt-first, prompt-last, prompt-copy-command, prompt-copy-output, prompt-prev-output, prompt-next-output, prompt-copy-cwd, detach-session, new-session-window, list-sessions, attach-session, equalize-splits, mark-prev, mark-next, move-tab-left, move-tab-right, copy-line, close-other-panes, close-other-tabs, close-tab, pick-tab, cycle-scheme, toggle-tab-bar, toggle-dnd, dismiss-toasts, toggle-broadcast-input, resize-pane-left, resize-pane-right, resize-pane-up, resize-pane-down, copy-user-vars, scheme-gruvbox, scheme-solarized, scheme-dracula, scheme-nord, scheme-catppuccin-mocha, scheme-tokyo-night, and 30 more scheme-<id> community themes (see --theme-preview),
 search-clear, swap-pane-prev, swap-pane-next, last-tab, rename-tab,
 search-regex, search-case, search-word, search-scope, clear-notifications,
 keybindings, export-scrollback).

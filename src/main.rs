@@ -32,6 +32,7 @@ fn usage() -> &'static str {
         "      --app-id ID         Alias for --class\n",
         "      --check-config      Validate configuration and exit\n",
         "      --restore           Restore layout saved on exit (tabs/panes/cwds)\n",
+        "      --theme-preview     Print ANSI preview of all color schemes and exit\n",
         "      --daemon            Run the persistent session daemon\n",
         "  -s, --session NAME      Attach or create a persistent daemon session\n",
         "      --list-sessions     List daemon sessions\n",
@@ -39,6 +40,39 @@ fn usage() -> &'static str {
         "      --rename-session OLD=NEW Rename a daemon session\n",
         "      --new-session       Start a window attached to a fresh named session\n",
     )
+}
+
+fn print_theme_previews() {
+    fn fg(c: u32) -> String { format!("\x1b[38;2;{};{};{}m", c >> 16 & 255, c >> 8 & 255, c & 255) }
+    fn bg(c: u32) -> String { format!("\x1b[48;2;{};{};{}m", c >> 16 & 255, c >> 8 & 255, c & 255) }
+    fn pad(s: &str) -> String { format!("{:<64}", s) }
+    let reset = "\x1b[0m";
+    let tail = " ".repeat(28) + reset;
+    for (i, scheme) in config::Scheme::ALL.iter().enumerate() {
+        for dark in [true, false] {
+            let t = render::Theme::new_with_scheme(255, dark, *scheme);
+            let b = bg(t.bg);
+            let head = pad(&format!(" {} · {} · {}", scheme.name(),
+                if dark { "dark" } else { "light" }, i + 1));
+            println!("{}{}{}{reset}", bg(t.border), fg(t.ui_active_fg), head);
+            println!("{b}{}user@vesper {}~/wisp {}$ cargo build {}--release{tail}",
+                fg(t.palette[2]), fg(t.palette[4]), fg(t.fg), fg(t.palette[6]));
+            println!("{b}{}fn main() {}println!({}\"hello, themes\"{});{tail}",
+                fg(t.palette[5]), fg(t.palette[4]), fg(t.palette[2]), fg(t.palette[4]));
+            println!("{b}{}  - outdated palette  {}+ 30 new themes{tail}",
+                fg(t.palette[1]), fg(t.palette[2]));
+            println!("{} {} selected text sample{reset}", bg(t.selection), fg(t.fg));
+            let mut sw = String::new();
+            for c in &t.palette[..16] {
+                sw.push_str(&fg(*c));
+                sw.push_str("\u{2588}\u{2588}");
+            }
+            println!("{b}{sw}{tail}");
+            println!("{}{}{}{reset}", bg(t.ui_bg), fg(t.ui_fg),
+                pad("  tab bar · status · accent"));
+        }
+        println!();
+    }
 }
 
 fn parse_geometry(v: &str) -> Option<(i32, i32)> {
@@ -71,6 +105,7 @@ fn main() {
     let mut title: Option<String> = None;
     let mut app_id: Option<String> = None;
     let mut check_config = false;
+    let mut theme_preview = false;
     let mut restore = false;
     let mut session: Option<String> = None;
     let mut daemon = false;
@@ -96,6 +131,7 @@ fn main() {
             }
             "--fullscreen" => fullscreen = true,
             "--check-config" => check_config = true,
+            "--theme-preview" => theme_preview = true,
             "--restore" => restore = true,
             "--daemon" => daemon = true,
             "--list-sessions" => list_sessions = true,
@@ -209,6 +245,10 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        return;
+    }
+    if theme_preview {
+        print_theme_previews();
         return;
     }
     if check_config {

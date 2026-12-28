@@ -333,6 +333,36 @@ enum Cmd {
     SchemeNord,
     SchemeCatppuccinMocha,
     SchemeTokyoNight,
+    SchemeMelange,
+    SchemeEverforest,
+    SchemeRosePine,
+    SchemeRailscasts,
+    SchemeMonokai,
+    SchemeHorizon,
+    SchemeAyu,
+    SchemeTomorrow,
+    SchemeNightfox,
+    SchemeCobalt2,
+    SchemeSynthwave,
+    SchemeShadesOfPurple,
+    SchemeOceanic,
+    SchemePalenight,
+    SchemeNightOwl,
+    SchemeMoonlight,
+    SchemeAndromeda,
+    SchemePoimandres,
+    SchemeVesper,
+    SchemeCyberdream,
+    SchemeBluloco,
+    SchemeWinter,
+    SchemeSpaceduck,
+    SchemeLaserwave,
+    SchemeGithub,
+    SchemeMaterial,
+    SchemeVitesse,
+    SchemeSelenized,
+    SchemeModus,
+    SchemeEquinox,
     Fullscreen,
     Maximize,
     Minimize,
@@ -433,6 +463,36 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "scheme-nord", label: "Color scheme: nord", key: "", cmd: Cmd::SchemeNord },
     CmdInfo { id: "scheme-catppuccin-mocha", label: "Color scheme: catppuccin mocha", key: "", cmd: Cmd::SchemeCatppuccinMocha },
     CmdInfo { id: "scheme-tokyo-night", label: "Color scheme: tokyo night", key: "", cmd: Cmd::SchemeTokyoNight },
+    CmdInfo { id: "scheme-melange", label: "Color scheme: melange", key: "", cmd: Cmd::SchemeMelange },
+    CmdInfo { id: "scheme-everforest", label: "Color scheme: everforest", key: "", cmd: Cmd::SchemeEverforest },
+    CmdInfo { id: "scheme-rosepine", label: "Color scheme: rose pine", key: "", cmd: Cmd::SchemeRosePine },
+    CmdInfo { id: "scheme-railscasts", label: "Color scheme: railscasts", key: "", cmd: Cmd::SchemeRailscasts },
+    CmdInfo { id: "scheme-monokai", label: "Color scheme: monokai", key: "", cmd: Cmd::SchemeMonokai },
+    CmdInfo { id: "scheme-horizon", label: "Color scheme: horizon", key: "", cmd: Cmd::SchemeHorizon },
+    CmdInfo { id: "scheme-ayu", label: "Color scheme: ayu", key: "", cmd: Cmd::SchemeAyu },
+    CmdInfo { id: "scheme-tomorrow", label: "Color scheme: tomorrow night", key: "", cmd: Cmd::SchemeTomorrow },
+    CmdInfo { id: "scheme-nightfox", label: "Color scheme: nightfox", key: "", cmd: Cmd::SchemeNightfox },
+    CmdInfo { id: "scheme-cobalt2", label: "Color scheme: cobalt2", key: "", cmd: Cmd::SchemeCobalt2 },
+    CmdInfo { id: "scheme-synthwave", label: "Color scheme: synthwave", key: "", cmd: Cmd::SchemeSynthwave },
+    CmdInfo { id: "scheme-shades-of-purple", label: "Color scheme: shades of purple", key: "", cmd: Cmd::SchemeShadesOfPurple },
+    CmdInfo { id: "scheme-oceanic", label: "Color scheme: oceanic next", key: "", cmd: Cmd::SchemeOceanic },
+    CmdInfo { id: "scheme-palenight", label: "Color scheme: palenight", key: "", cmd: Cmd::SchemePalenight },
+    CmdInfo { id: "scheme-nightowl", label: "Color scheme: night owl", key: "", cmd: Cmd::SchemeNightOwl },
+    CmdInfo { id: "scheme-moonlight", label: "Color scheme: moonlight", key: "", cmd: Cmd::SchemeMoonlight },
+    CmdInfo { id: "scheme-andromeda", label: "Color scheme: andromeda", key: "", cmd: Cmd::SchemeAndromeda },
+    CmdInfo { id: "scheme-poimandres", label: "Color scheme: poimandres", key: "", cmd: Cmd::SchemePoimandres },
+    CmdInfo { id: "scheme-vesper", label: "Color scheme: vesper", key: "", cmd: Cmd::SchemeVesper },
+    CmdInfo { id: "scheme-cyberdream", label: "Color scheme: cyberdream", key: "", cmd: Cmd::SchemeCyberdream },
+    CmdInfo { id: "scheme-bluloco", label: "Color scheme: bluloco", key: "", cmd: Cmd::SchemeBluloco },
+    CmdInfo { id: "scheme-winter-is-coming", label: "Color scheme: winter is coming", key: "", cmd: Cmd::SchemeWinter },
+    CmdInfo { id: "scheme-spaceduck", label: "Color scheme: spaceduck", key: "", cmd: Cmd::SchemeSpaceduck },
+    CmdInfo { id: "scheme-laserwave", label: "Color scheme: laserwave", key: "", cmd: Cmd::SchemeLaserwave },
+    CmdInfo { id: "scheme-github", label: "Color scheme: github", key: "", cmd: Cmd::SchemeGithub },
+    CmdInfo { id: "scheme-material", label: "Color scheme: material darker", key: "", cmd: Cmd::SchemeMaterial },
+    CmdInfo { id: "scheme-vitesse", label: "Color scheme: vitesse", key: "", cmd: Cmd::SchemeVitesse },
+    CmdInfo { id: "scheme-selenized", label: "Color scheme: selenized", key: "", cmd: Cmd::SchemeSelenized },
+    CmdInfo { id: "scheme-modus", label: "Color scheme: modus", key: "", cmd: Cmd::SchemeModus },
+    CmdInfo { id: "scheme-equinox", label: "Color scheme: equinox", key: "", cmd: Cmd::SchemeEquinox },
     CmdInfo { id: "url-hints", label: "URL hints", key: "ctrl+shift+o", cmd: Cmd::UrlHints },
     CmdInfo { id: "smart-select", label: "Expand smart selection", key: "ctrl+shift+u", cmd: Cmd::SmartSelect },
     CmdInfo { id: "action-menu", label: "Smart action menu at cursor", key: "ctrl+shift+m", cmd: Cmd::ActionMenu },
@@ -511,18 +571,7 @@ const CMD_TABLE: &[CmdInfo] = &[
     CmdInfo { id: "quit", label: "Quit vesper", key: "ctrl+shift+q", cmd: Cmd::Quit },
 ];
 
-const SCHEME_CYCLE: [Scheme; 10] = [
-    Scheme::Default,
-    Scheme::Flexoki,
-    Scheme::Vscode,
-    Scheme::Kanso,
-    Scheme::Gruvbox,
-    Scheme::Solarized,
-    Scheme::Dracula,
-    Scheme::Nord,
-    Scheme::CatppuccinMocha,
-    Scheme::TokyoNight,
-];
+const SCHEME_CYCLE: [Scheme; 40] = Scheme::ALL;
 
 fn next_scheme(scheme: Scheme) -> Scheme {
     let i = SCHEME_CYCLE.iter().position(|s| *s == scheme).unwrap_or(0);
@@ -530,18 +579,7 @@ fn next_scheme(scheme: Scheme) -> Scheme {
 }
 
 fn scheme_name(scheme: Scheme) -> &'static str {
-    match scheme {
-        Scheme::Default => "default",
-        Scheme::Flexoki => "flexoki",
-        Scheme::Vscode => "vscode",
-        Scheme::Kanso => "kanso",
-        Scheme::Gruvbox => "gruvbox",
-        Scheme::Solarized => "solarized",
-        Scheme::Dracula => "dracula",
-        Scheme::Nord => "nord",
-        Scheme::CatppuccinMocha => "catppuccin-mocha",
-        Scheme::TokyoNight => "tokyo-night",
-    }
+    scheme.name()
 }
 
 fn toggled_tab_bar(visible: bool) -> crate::config::TabBarPref {
@@ -5963,18 +6001,7 @@ impl App {
             theme_sig = sig_mix(theme_sig, t.selection as u64);
             theme_sig = sig_mix(theme_sig, t.alpha as u64);
             theme_sig = sig_mix(theme_sig, t.dark as u64);
-            theme_sig = sig_mix(theme_sig, match self.renderer.scheme {
-                Scheme::Default => 0,
-                Scheme::Flexoki => 1,
-                Scheme::Vscode => 2,
-                Scheme::Kanso => 3,
-                Scheme::Gruvbox => 4,
-                Scheme::Solarized => 5,
-                Scheme::Dracula => 6,
-                Scheme::Nord => 7,
-                Scheme::CatppuccinMocha => 8,
-                Scheme::TokyoNight => 9,
-            });
+            theme_sig = sig_mix(theme_sig, self.renderer.scheme as u64);
             theme_sig = sig_mix(theme_sig, self.renderer.fonts.cell_w as u64);
             theme_sig = sig_mix(theme_sig, self.renderer.fonts.cell_h as u64);
             theme_sig = sig_mix(theme_sig, self.renderer.fonts.baseline as u64);
@@ -7973,19 +8000,7 @@ impl App {
                 ThemePref::Light => "light",
             }
             .into(),
-            SettingId::Scheme => match self.cfg.scheme {
-                Scheme::Default => "default",
-                Scheme::Flexoki => "flexoki",
-                Scheme::Vscode => "vscode",
-                Scheme::Kanso => "kanso",
-                Scheme::Gruvbox => "gruvbox",
-                Scheme::Solarized => "solarized",
-                Scheme::Dracula => "dracula",
-                Scheme::Nord => "nord",
-                Scheme::CatppuccinMocha => "catppuccin-mocha",
-                Scheme::TokyoNight => "tokyo-night",
-            }
-            .into(),
+            SettingId::Scheme => self.cfg.scheme.name().into(),
             SettingId::SearchScope => if self.cfg.search_all { "all" } else { "pane" }.into(),
             SettingId::CursorBlink => self.cfg.cursor_blink.to_string(),
             SettingId::Bell => self.cfg.bell.to_string(),
@@ -8090,18 +8105,7 @@ impl App {
                 }
             }
             SettingId::Scheme => {
-                let next = match self.cfg.scheme {
-                    Scheme::Default => Scheme::Flexoki,
-                    Scheme::Flexoki => Scheme::Vscode,
-                    Scheme::Vscode => Scheme::Kanso,
-                    Scheme::Kanso => Scheme::Gruvbox,
-                    Scheme::Gruvbox => Scheme::Solarized,
-                    Scheme::Solarized => Scheme::Dracula,
-                    Scheme::Dracula => Scheme::Nord,
-                    Scheme::Nord => Scheme::CatppuccinMocha,
-                    Scheme::CatppuccinMocha => Scheme::TokyoNight,
-                    Scheme::TokyoNight => Scheme::Default,
-                };
+                let next = next_scheme(self.cfg.scheme);
                 self.cfg.scheme = next;
                 self.renderer.set_scheme(next);
             }
@@ -9716,6 +9720,36 @@ impl App {
             Cmd::SchemeNord => { self.cfg.scheme = Scheme::Nord; self.renderer.set_scheme(Scheme::Nord); self.persist_setting("scheme", "nord"); self.needs_render = true; }
             Cmd::SchemeCatppuccinMocha => { self.cfg.scheme = Scheme::CatppuccinMocha; self.renderer.set_scheme(Scheme::CatppuccinMocha); self.persist_setting("scheme", "catppuccin-mocha"); self.needs_render = true; }
             Cmd::SchemeTokyoNight => { self.cfg.scheme = Scheme::TokyoNight; self.renderer.set_scheme(Scheme::TokyoNight); self.persist_setting("scheme", "tokyo-night"); self.needs_render = true; }
+            Cmd::SchemeMelange => { self.cfg.scheme = Scheme::Melange; self.renderer.set_scheme(Scheme::Melange); self.persist_setting("scheme", "melange"); self.needs_render = true; }
+            Cmd::SchemeEverforest => { self.cfg.scheme = Scheme::Everforest; self.renderer.set_scheme(Scheme::Everforest); self.persist_setting("scheme", "everforest"); self.needs_render = true; }
+            Cmd::SchemeRosePine => { self.cfg.scheme = Scheme::RosePine; self.renderer.set_scheme(Scheme::RosePine); self.persist_setting("scheme", "rosepine"); self.needs_render = true; }
+            Cmd::SchemeRailscasts => { self.cfg.scheme = Scheme::Railscasts; self.renderer.set_scheme(Scheme::Railscasts); self.persist_setting("scheme", "railscasts"); self.needs_render = true; }
+            Cmd::SchemeMonokai => { self.cfg.scheme = Scheme::Monokai; self.renderer.set_scheme(Scheme::Monokai); self.persist_setting("scheme", "monokai"); self.needs_render = true; }
+            Cmd::SchemeHorizon => { self.cfg.scheme = Scheme::Horizon; self.renderer.set_scheme(Scheme::Horizon); self.persist_setting("scheme", "horizon"); self.needs_render = true; }
+            Cmd::SchemeAyu => { self.cfg.scheme = Scheme::Ayu; self.renderer.set_scheme(Scheme::Ayu); self.persist_setting("scheme", "ayu"); self.needs_render = true; }
+            Cmd::SchemeTomorrow => { self.cfg.scheme = Scheme::Tomorrow; self.renderer.set_scheme(Scheme::Tomorrow); self.persist_setting("scheme", "tomorrow"); self.needs_render = true; }
+            Cmd::SchemeNightfox => { self.cfg.scheme = Scheme::Nightfox; self.renderer.set_scheme(Scheme::Nightfox); self.persist_setting("scheme", "nightfox"); self.needs_render = true; }
+            Cmd::SchemeCobalt2 => { self.cfg.scheme = Scheme::Cobalt2; self.renderer.set_scheme(Scheme::Cobalt2); self.persist_setting("scheme", "cobalt2"); self.needs_render = true; }
+            Cmd::SchemeSynthwave => { self.cfg.scheme = Scheme::Synthwave; self.renderer.set_scheme(Scheme::Synthwave); self.persist_setting("scheme", "synthwave"); self.needs_render = true; }
+            Cmd::SchemeShadesOfPurple => { self.cfg.scheme = Scheme::ShadesOfPurple; self.renderer.set_scheme(Scheme::ShadesOfPurple); self.persist_setting("scheme", "shades-of-purple"); self.needs_render = true; }
+            Cmd::SchemeOceanic => { self.cfg.scheme = Scheme::Oceanic; self.renderer.set_scheme(Scheme::Oceanic); self.persist_setting("scheme", "oceanic"); self.needs_render = true; }
+            Cmd::SchemePalenight => { self.cfg.scheme = Scheme::Palenight; self.renderer.set_scheme(Scheme::Palenight); self.persist_setting("scheme", "palenight"); self.needs_render = true; }
+            Cmd::SchemeNightOwl => { self.cfg.scheme = Scheme::NightOwl; self.renderer.set_scheme(Scheme::NightOwl); self.persist_setting("scheme", "nightowl"); self.needs_render = true; }
+            Cmd::SchemeMoonlight => { self.cfg.scheme = Scheme::Moonlight; self.renderer.set_scheme(Scheme::Moonlight); self.persist_setting("scheme", "moonlight"); self.needs_render = true; }
+            Cmd::SchemeAndromeda => { self.cfg.scheme = Scheme::Andromeda; self.renderer.set_scheme(Scheme::Andromeda); self.persist_setting("scheme", "andromeda"); self.needs_render = true; }
+            Cmd::SchemePoimandres => { self.cfg.scheme = Scheme::Poimandres; self.renderer.set_scheme(Scheme::Poimandres); self.persist_setting("scheme", "poimandres"); self.needs_render = true; }
+            Cmd::SchemeVesper => { self.cfg.scheme = Scheme::Vesper; self.renderer.set_scheme(Scheme::Vesper); self.persist_setting("scheme", "vesper"); self.needs_render = true; }
+            Cmd::SchemeCyberdream => { self.cfg.scheme = Scheme::Cyberdream; self.renderer.set_scheme(Scheme::Cyberdream); self.persist_setting("scheme", "cyberdream"); self.needs_render = true; }
+            Cmd::SchemeBluloco => { self.cfg.scheme = Scheme::Bluloco; self.renderer.set_scheme(Scheme::Bluloco); self.persist_setting("scheme", "bluloco"); self.needs_render = true; }
+            Cmd::SchemeWinter => { self.cfg.scheme = Scheme::Winter; self.renderer.set_scheme(Scheme::Winter); self.persist_setting("scheme", "winter-is-coming"); self.needs_render = true; }
+            Cmd::SchemeSpaceduck => { self.cfg.scheme = Scheme::Spaceduck; self.renderer.set_scheme(Scheme::Spaceduck); self.persist_setting("scheme", "spaceduck"); self.needs_render = true; }
+            Cmd::SchemeLaserwave => { self.cfg.scheme = Scheme::Laserwave; self.renderer.set_scheme(Scheme::Laserwave); self.persist_setting("scheme", "laserwave"); self.needs_render = true; }
+            Cmd::SchemeGithub => { self.cfg.scheme = Scheme::Github; self.renderer.set_scheme(Scheme::Github); self.persist_setting("scheme", "github"); self.needs_render = true; }
+            Cmd::SchemeMaterial => { self.cfg.scheme = Scheme::Material; self.renderer.set_scheme(Scheme::Material); self.persist_setting("scheme", "material"); self.needs_render = true; }
+            Cmd::SchemeVitesse => { self.cfg.scheme = Scheme::Vitesse; self.renderer.set_scheme(Scheme::Vitesse); self.persist_setting("scheme", "vitesse"); self.needs_render = true; }
+            Cmd::SchemeSelenized => { self.cfg.scheme = Scheme::Selenized; self.renderer.set_scheme(Scheme::Selenized); self.persist_setting("scheme", "selenized"); self.needs_render = true; }
+            Cmd::SchemeModus => { self.cfg.scheme = Scheme::Modus; self.renderer.set_scheme(Scheme::Modus); self.persist_setting("scheme", "modus"); self.needs_render = true; }
+            Cmd::SchemeEquinox => { self.cfg.scheme = Scheme::Equinox; self.renderer.set_scheme(Scheme::Equinox); self.persist_setting("scheme", "equinox"); self.needs_render = true; }
             Cmd::UrlHints => self.enter_url_mode(),
             Cmd::SmartSelect => self.extend_selection_keyboard(),
             Cmd::ActionMenu => self.open_action_menu_at_cursor(),
@@ -14053,7 +14087,8 @@ mod extra_tests {
     fn polish_helpers_cycle_tabbar_palette_and_selection() {
         assert_eq!(next_scheme(Scheme::Default), Scheme::Flexoki);
         assert_eq!(next_scheme(Scheme::Kanso), Scheme::Gruvbox);
-        assert_eq!(next_scheme(Scheme::TokyoNight), Scheme::Default);
+        assert_eq!(next_scheme(Scheme::TokyoNight), Scheme::Melange);
+        assert_eq!(next_scheme(Scheme::Equinox), Scheme::Default);
         assert_eq!(scheme_name(Scheme::CatppuccinMocha), "catppuccin-mocha");
         let always = crate::config::TabBarPref::Always;
         assert!(toggled_tab_bar(true) != always);
@@ -14082,7 +14117,7 @@ mod extra_tests {
 
     #[test]
     fn palette_selected_row_contrasts_with_panel() {
-        for scheme in [Scheme::Default, Scheme::Flexoki, Scheme::Vscode, Scheme::Kanso, Scheme::Gruvbox, Scheme::Solarized, Scheme::Dracula, Scheme::Nord, Scheme::CatppuccinMocha, Scheme::TokyoNight] {
+        for scheme in Scheme::ALL {
             for dark in [true, false] {
                 let t = render::Theme::new_with_scheme(255, dark, scheme);
                 assert_ne!(

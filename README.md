@@ -42,9 +42,11 @@ protocol replies).
   cursors on CSD edges); CSD edge drag starts `xdg_toplevel.resize`.
 - Primary selection (`zwp_primary_selection_device_manager_v1`) + middle-click paste.
 - Transparency: premultiplied ARGB buffer with configurable background alpha.
-- Dark and light themes, plus premade color schemes `default`, `flexoki`, `vscode`,
-  `kanso`, `gruvbox`, `solarized`, `dracula`, `nord`, `catppuccin-mocha`, and
-  `tokyo-night` (each with dark and light palettes). Default `theme = auto` follows the desktop
+- Dark and light themes, plus 40 premade color schemes (`default`, `flexoki`,
+  `gruvbox`, `dracula`, `nord`, `tokyo-night`, and 30 popular community themes
+  like `everforest`, `monokai`, `ayu`, `nightfox`, `github`, `modus`; full
+  list: run `vesper --theme-preview`). Each has dark and light palettes.
+  Default `theme = auto` follows the desktop
   color scheme through the XDG portal and updates live; `Ctrl+Shift+L` toggles manual
   dark/light, `Ctrl+Shift+A` returns to auto. Schemes switch via config `scheme`,
   `VESPER_SCHEME`, or command palette.
@@ -326,7 +328,8 @@ disables; ids: `new-tab`, `close-pane`, `split-lr`, `split-tb`, `split-auto`,
 `search`, `copy-mode`, `copy`, `paste`, `zoom-in`, `zoom-out`, `zoom-reset`, `palette`,
 `scheme-default`, `scheme-flexoki`, `scheme-vscode`, `scheme-kanso`,
 `scheme-gruvbox`, `scheme-solarized`, `scheme-dracula`, `scheme-nord`,
-`scheme-catppuccin-mocha`, `scheme-tokyo-night`, `fullscreen`,
+`scheme-catppuccin-mocha`, `scheme-tokyo-night`, plus 30 more `scheme-<id>`
+community themes (full list: `vesper --theme-preview`), `fullscreen`,
 `maximize`, `minimize`, `config-errors`, `reload-config`, `merge-tab`,
 `pane-move-tab`, `pane-next-tab`, `pane-prev-tab`, `detach-pane`, `detach-tab`,
 `select-all`, `clear-scrollback`, `reset-terminal`, `prompt-prev`, `prompt-next`,
