@@ -64,14 +64,15 @@ protocol replies).
   (Appearance/Terminal/Layout/Input/Colors/Keybindings), toggles, sliders, color
   swatches/presets, theme preview, editable values (font variants, ligatures, osc52,
   scale, geometry, app_id), keybinding capture and reset, keyboard focus ring and
-  clickable controls. Tab strip exposes a `≡` main menu and `»` overflow menu; focused
-  pane shows a compact toolbar (split/zoom/close); search shows a panel with toggle
+  clickable controls. Tab strip exposes a `≡` main menu (split/zoom/close pane actions
+  live there) and `»` overflow menu; search shows a panel with toggle
   buttons and clickable results; copy mode has a toolbar; confirmation/error dialogs and
   notification history are centered modals (`c` or palette `clear-notifications` clears
   all, `d` toggles do-not-disturb); OSC notifications show dismissible toasts. Do not
   disturb (`toggle-dnd` or main menu) suppresses desktop `notify-send` popups and toasts
   while still recording notification history, and marks tab titles with `☾`.
-  Hover tooltips cover chrome/dialogs and selected rows use accent focus borders.
+  Hover tooltips (after a 3s delay) cover chrome/dialogs and selected rows use
+  accent focus borders.
 - Search (`Ctrl+Shift+F`): type query, live match count and highlight (Unicode
   case-insensitive by default, joins soft wraps, maps wide cells), Enter/Down next,
   Up previous, Esc close; palette commands toggle regex (`search-regex`), case

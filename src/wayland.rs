@@ -763,8 +763,6 @@ enum DialogAction {
     PrefsColorPreset(u32),
     NotifRow(usize),
     RenameAccept,
-    PaneCommand(Cmd),
-    PaneMore,
 }
 
 struct CopyEditState {
@@ -1281,6 +1279,8 @@ pub struct App {
     tab_rename: Option<TabRenameState>,
     error_panel: Option<ErrorPanel>,
     hover_hint: Option<String>,
+    hover_since: u64,
+    tooltip_shown: bool,
     tooltip_at: (f64, f64),
     recent_commands: Vec<Cmd>,
     broadcast_input: bool,
@@ -4331,77 +4331,12 @@ impl App {
         (hits, plus, overflow_rect)
     }
 
-    fn pane_toolbar_layout(&self) -> Option<(Rect, Vec<(Rect, &'static str, DialogAction, &'static str)>)> {
-        let id = self.focus_id();
-        let rect = *self.pane_rects.get(&id)?;
-        let inner = self.inner_rect(rect);
-        let ch = self.renderer.cell_h().max(1) as i32;
-        let btn_h = (ch + self.px(2)).max(self.px(16));
-        let btn_w = (btn_h + self.px(2)).max(self.px(18));
-        let gap = self.px(2).max(1);
-        let n = 5;
-        let total = btn_w * n + gap * (n - 1);
-        if inner.w < total + self.px(10) || inner.h < btn_h + self.px(4) {
-            return None;
-        }
-        let bar_h = btn_h + self.px(2);
-        let x = inner.x + inner.w - total - self.px(4);
-        let y = inner.y + self.px(2);
-        let bar = Rect::new(x - self.px(2), y - self.px(1), total + self.px(4), bar_h);
-        let items: [(&'static str, DialogAction, &'static str); 5] = [
-            ("H", DialogAction::PaneCommand(Cmd::SplitLr), "Split left / right"),
-            ("V", DialogAction::PaneCommand(Cmd::SplitTb), "Split top / bottom"),
-            ("Z", DialogAction::PaneCommand(Cmd::PaneZoom), "Toggle pane zoom"),
-            ("X", DialogAction::PaneCommand(Cmd::ClosePane), "Close pane"),
-            ("...", DialogAction::PaneMore, "More actions"),
-        ];
-        let mut out = Vec::new();
-        for (i, (label, act, tip)) in items.into_iter().enumerate() {
-            let r = Rect::new(x + i as i32 * (btn_w + gap), y, btn_w, btn_h);
-            out.push((r, label, act, tip));
-        }
-        Some((bar, out))
-    }
-
-    fn draw_pane_toolbar(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
-        let Some((bar, buttons)) = self.pane_toolbar_layout() else { return };
-        let full = Rect::new(0, 0, bw as i32, bh as i32);
-        let bg = self.renderer.theme.surface2;
-        let fg = self.renderer.theme.ui_fg;
-        let accent = self.renderer.theme.accent;
-        let sel_bg = palette_selected_bg(&self.renderer.theme);
-        render::blend_rect(pixels, bw, bh, full, bar, bg, 235);
-        render::draw_border(pixels, bw, bh, full, bar, self.renderer.theme.hairline, self.px(1).max(1));
-        let ch = self.renderer.cell_h() as i32;
-        let cw = self.renderer.cell_w() as i32;
-        for (r, label, _act, _tip) in buttons {
-            let hover = r.contains(self.pointer_pos.0, self.pointer_pos.1);
-            if hover {
-                render::fill_rect_opaque(pixels, bw, bh, full, r, sel_bg);
-            }
-            let tw = display_width(label) as i32 * cw;
-            let tx = r.x + ((r.w - tw) / 2).max(0);
-            self.renderer.draw_ui_text(pixels, bw, bh, r, tx, r.y + (r.h - ch) / 2 + self.renderer.fonts.baseline, label, 0, if hover { accent } else { fg });
-        }
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            if tab.zoomed {
-                let zw = display_width("ZOOM") as i32 * cw + self.px(8);
-                let zr = Rect::new(bar.x - zw - self.px(4), bar.y, zw, bar.h);
-                render::fill_rect_opaque(pixels, bw, bh, full, zr, accent);
-                self.renderer.draw_ui_text(pixels, bw, bh, zr, zr.x + self.px(4), zr.y + (zr.h - ch) / 2 + self.renderer.fonts.baseline, "ZOOM", 0, self.renderer.theme.ui_active_fg);
-            }
-        }
-    }
-
     fn toasts_layout(&self, bw: i32, bh: i32) -> Vec<(Rect, u64)> {
         let ch = self.renderer.cell_h().max(1) as i32;
         let pad = self.px(8);
         let w = self.px(300).min(bw - self.px(20)).max(self.px(160));
         let h = ch * 2 + pad * 2 + self.px(4);
-        let top = self
-            .pane_toolbar_layout()
-            .map(|(bar, _)| bar.y + bar.h)
-            .unwrap_or(self.tab_bar_h);
+        let top = self.tab_bar_h;
         let mut y = top + self.px(8);
         let mut out = Vec::new();
         for t in self.toasts.iter().rev().take(3) {
@@ -4514,14 +4449,6 @@ impl App {
                 if no.contains(px, py) { return Some("Cancel".into()); }
             }
         }
-        if let Some((bar, buttons)) = self.pane_toolbar_layout() {
-            for (r, _label, _act, tip) in buttons {
-                if r.contains(px, py) {
-                    return Some(tip.to_string());
-                }
-            }
-            if bar.contains(px, py) { return Some("Pane controls".into()); }
-        }
         if let Some((panel, buttons)) = self.copy_toolbar_layout(self.buf_size().0, self.buf_size().1) {
             if panel.contains(px, py) {
                 for (r, act, label, _) in buttons {
@@ -4593,12 +4520,17 @@ impl App {
         let (px, py) = self.pointer_pos;
         let hint = if px < 0.0 || py < 0.0 { None } else { self.tooltip_text_at(px, py) };
         if hint != self.hover_hint {
+            self.tooltip_shown = false;
+            self.hover_since = if hint.is_some() { now_ms(self.start) } else { 0 };
             self.hover_hint = hint;
             self.tooltip_at = (px, py);
         }
     }
 
     fn draw_tooltip(&mut self, pixels: &mut [u32], bw: usize, bh: usize) {
+        if !self.tooltip_shown {
+            return;
+        }
         let Some(text) = self.hover_hint.clone() else { return };
         if self.error_panel.is_some()
             || self.fatal_error.is_some()
@@ -6011,7 +5943,7 @@ impl App {
             && self.error_panel.is_none()
             && self.fatal_error.is_none()
             && self.toasts.is_empty()
-            && self.hover_hint.is_none()
+            && !self.tooltip_shown
             && self.status_bar_text().is_none();
         let bell_now = now_ms(self.start) < self.bell_flash_at;
         let panes_plain = rects.iter().all(|(id, _)| {
@@ -6333,7 +6265,6 @@ impl App {
                     render::draw_border(pixels, bw, bh, full, *rect, col, t);
                 }
             }
-            self.draw_pane_toolbar(pixels, bw, bh);
             if self.copy_mode && self.copy_edit.is_none() {
                 self.draw_copy_toolbar(pixels, bw, bh);
             }
@@ -7641,11 +7572,6 @@ impl App {
             if cwd.is_empty() { String::new() } else { format!(", cwd {}", cwd) }
         );
         t.push(1, Role::Terminal, title, None, desc, true, false);
-        if let Some((_, buttons)) = self.pane_toolbar_layout() {
-            for (_, _, _, tip) in buttons {
-                t.push(2, Role::Button, tip, None, "", false, false);
-            }
-        }
         if let Some((msg, _)) = &self.status_msg {
             t.push(1, Role::Status, msg.clone(), None, "", false, false);
         }
@@ -7686,6 +7612,7 @@ impl App {
             NavItem::Cmd(Cmd::SplitLr),
             NavItem::Cmd(Cmd::SplitTb),
             NavItem::Cmd(Cmd::PaneZoom),
+            NavItem::Cmd(Cmd::ClosePane),
             NavItem::Cmd(Cmd::CopyMode),
             NavItem::Cmd(Cmd::Cheatsheet),
             NavItem::Cmd(Cmd::Notifications),
@@ -9271,11 +9198,6 @@ impl App {
                     }
                     self.needs_render = true;
                 }
-            }
-            DialogAction::PaneCommand(cmd) => { self.run_command(cmd); self.needs_render = true; }
-            DialogAction::PaneMore => {
-                let (px, py) = self.pointer_pos;
-                self.open_main_menu(px, py);
             }
         }
     }
@@ -10973,6 +10895,14 @@ impl App {
                 self.needs_render = true;
             }
         }
+        if self.hover_hint.is_some()
+            && !self.tooltip_shown
+            && self.hover_since != 0
+            && now >= self.hover_since + 3000
+        {
+            self.tooltip_shown = true;
+            self.needs_render = true;
+        }
         if self.bell_flash_at != 0 && now >= self.bell_flash_at {
             self.bell_flash_at = 0;
             self.needs_render = true;
@@ -11089,6 +11019,10 @@ impl App {
         }
         if self.bell_flash_at != 0 {
             d = Some(d.map(|x| x.min(self.bell_flash_at)).unwrap_or(self.bell_flash_at));
+        }
+        if self.hover_hint.is_some() && !self.tooltip_shown && self.hover_since != 0 {
+            let due = self.hover_since + 3000;
+            d = Some(d.map(|x| x.min(due)).unwrap_or(due));
         }
         if self.idle_trim_at != 0 {
             d = Some(d.map(|x| x.min(self.idle_trim_at)).unwrap_or(self.idle_trim_at));
@@ -12102,14 +12036,6 @@ impl App {
                 }
                 return;
             }
-            if button == 272 || button == 273 {
-                if let Some((_bar, buttons)) = self.pane_toolbar_layout() {
-                    if let Some((_r, _label, action, _tip)) = buttons.into_iter().find(|(r, _, _, _)| r.contains(px, py)) {
-                        self.handle_action_dialog(action);
-                        return;
-                    }
-                }
-            }
             let Some(id) = self.pane_at(px, py) else {
                 self.pointer_down = false;
                 return;
@@ -12968,6 +12894,8 @@ fn run_window(cfg: Config, initial: Option<DetachedWindow>, activation_token: Op
         tab_rename: None,
         error_panel: None,
         hover_hint: None,
+        hover_since: 0,
+        tooltip_shown: false,
         tooltip_at: (0.0, 0.0),
         recent_commands: Vec::new(),
         broadcast_input: false,
@@ -13655,6 +13583,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 }
                 if state.hover_hint.is_some() {
                     state.hover_hint = None;
+                    state.hover_since = 0;
+                    state.tooltip_shown = false;
                     state.needs_render = true;
                 }
                 state.prefs_drag = None;

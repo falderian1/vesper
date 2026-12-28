@@ -739,6 +739,22 @@ fn resolve_term(theme: &Theme, term: &Terminal, packed: u32, default_rgb: u32) -
             let row_y = pane.y + y as i32 * chh;
             let baseline_y = row_y + self.fonts.baseline;
 
+            // Partial repaints reuse the previous frame. Clear the row
+            // to the pane base first: base cells skip their bg fill
+            // below, so without this glyph alpha-blending compounds
+            // over the previous frame's glyphs every blink toggle.
+            if only_rows.is_some() {
+                fill_rect(
+                    buf,
+                    bw,
+                    bh,
+                    clip,
+                    Rect::new(pane.x, row_y, cw * cols as i32, chh),
+                    bg_default,
+                    base_bg_alpha,
+                );
+            }
+
             // --- Backgrounds ---
             for x in 0..cols.min(line.len()) {
                 let cell = line[x];
@@ -1334,6 +1350,7 @@ mod tests {
         let (cols, rows) = (24usize, 4usize);
         let (bw, bh) = (cw * cols, ch * rows);
         let mut r = Renderer::with_test_font(cw, ch, 12, 235, true);
+        r.ligatures = false;
         let mut term = Terminal::new(cols, rows, 4096);
         let mut p = vte::Parser::new();
         term.feed(&mut p, b"ab\x1b[5mX\x1b[0m\r\ncd");
