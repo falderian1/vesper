@@ -7,11 +7,7 @@
 
 pkgname=vesper
 _root="${startdir:-$PWD}"
-pkgver=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$_root/Cargo.toml" | head -n 1)
-if [[ -z $pkgver ]]; then
-  echo "PKGBUILD: failed to read version from Cargo.toml" >&2
-  exit 1
-fi
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Lightweight Wayland-native terminal emulator in Rust"
 arch=('x86_64' 'aarch64')
@@ -30,6 +26,13 @@ fi
 
 build() {
   cd "$_root"
+  local cargo_ver
+  cargo_ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+  if [[ -z $cargo_ver || $cargo_ver != "$pkgver" ]]; then
+    printf '==> ERROR: PKGBUILD pkgver=%s, Cargo.toml version=%s\n' \
+      "$pkgver" "${cargo_ver:-<none>}" >&2
+    exit 1
+  fi
   # .cargo/config.toml already sets the ICF frame-pointer flags; don't duplicate them.
   cargo build --release --locked
 }
