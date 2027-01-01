@@ -426,3 +426,28 @@ See `DESIGN.md` § "Budget vs measured" for build size and RSS numbers.
 - Scrollback cap default 1 MB (max 64 MB) adds up to ~1 MiB over idle RSS when full;
   reflow streams source rows through two passes and only holds one output chunk per
   logical line.
+
+## Releasing
+
+Releases are tag-triggered by `.github/workflows/release.yml`:
+
+```sh
+scripts/release.sh          # bump patch, test, commit, tag vX.Y.Z, push
+scripts/release.sh minor
+scripts/release.sh 0.3.0
+scripts/release.sh --no-push
+```
+
+The script updates `PKGBUILD`, `Cargo.toml`, and `Cargo.lock`, runs
+`cargo test --locked`, creates a release commit, tags `vX.Y.Z`, and pushes the
+branch and tag atomically. The workflow then builds the package, `.sha256`,
+and `pakt.json`.
+
+Enable the local pre-push guard once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+It refuses `master` pushes unless the matching `v<pkgver>` tag is included,
+so forgotten version bumps cannot silently skip a release.
